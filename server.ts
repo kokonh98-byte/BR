@@ -21,6 +21,9 @@ import {
   MARKET_STATIONS,
 } from './src/data/worldLayout.ts';
 import {
+  canEnterAdminPanel,
+  getRankPower,
+  hasAnyCommandPermission,
   hasStaffPermission,
   isStaffRank,
   isSuperStaffRank,
@@ -236,13 +239,28 @@ function requireAdminPerm(perm: AdminCommandPermission): express.RequestHandler 
   };
 }
 
+function requireAnyAdminPerm(perms: AdminCommandPermission[]): express.RequestHandler {
+  return (req, res, next) => {
+    if (perms.some(p => hasAdminSessionPerm(req, p))) {
+      next();
+      return;
+    }
+    res.status(403).json({ error: 'Permission denied for this Admin Panel section.' });
+  };
+}
+
+function canCtxAffectTarget(ctx: AdminSessionContext, targetRank: UserRank): boolean {
+  if (ctx.isMaster || isSuperStaffRank(ctx.rank)) return true;
+  return getRankPower(ctx.rank) > getRankPower(targetRank);
+}
+
 function requireSuperStaff(req: express.Request, res: express.Response, next: express.NextFunction) {
   const ctx = getAdminCtx(req);
   if (ctx.isMaster || isSuperStaffRank(ctx.rank)) {
     next();
     return;
   }
-  res.status(403).json({ error: 'Only Owner, Developer, or Master Admin can perform this action.' });
+  res.status(403).json({ error: 'Only Owner or Master Admin can perform this action.' });
 }
 
 async function commitAdminMutation(res: express.Response): Promise<boolean> {
@@ -1249,7 +1267,7 @@ app.post('/api/admin/logout', requireAdmin, async (req, res) => {
   res.json({ success: true });
 });
 
-app.get('/api/admin/audit-logs', requireAdmin, (_req, res) => {
+app.get('/api/admin/audit-logs', requireAdmin, requireAnyAdminPerm(['tab_dashboard', 'tab_players']), (_req, res) => {
   res.json({ logs: store.getAdminAuditLogs() });
 });
 
@@ -1266,11 +1284,11 @@ app.get('/api/admin/me', requireAdmin, (req, res) => {
   });
 });
 
-app.get('/api/admin/stats', requireAdmin, (_req, res) => {
+app.get('/api/admin/stats', requireAdmin, requireAnyAdminPerm(['tab_dashboard', 'tab_players']), (_req, res) => {
   res.json(store.getAdminStats(onlineUsers.size));
 });
 
-app.get('/api/admin/world-state', requireAdmin, (_req, res) => {
+app.get('/api/admin/world-state', requireAdmin, requireAnyAdminPerm(['tab_world', 'tab_dashboard', 'tab_trades']), (_req, res) => {
   const allRacePlayers: Array<RacePlayer & { roomId: RaceLobbyId }> = [];
   for (const [roomId, lobby] of raceLobbies.entries()) {
     for (const p of lobby.players.values()) {
@@ -1290,19 +1308,19 @@ app.get('/api/admin/world-state', requireAdmin, (_req, res) => {
   });
 });
 
-app.get('/api/admin/trades', requireAdmin, (_req, res) => {
+app.get('/api/admin/trades', requireAdmin, requireAnyAdminPerm(['tab_trades', 'tab_dashboard']), (_req, res) => {
   res.json({ trades: store.getTradeLogs() });
 });
 
-app.get('/api/admin/game-logs', requireAdmin, (_req, res) => {
+app.get('/api/admin/game-logs', requireAdmin, requireAnyAdminPerm(['tab_trades', 'tab_dashboard']), (_req, res) => {
   res.json({ logs: store.getGameLogs() });
 });
 
-app.get('/api/admin/levels', requireAdmin, (_req, res) => {
+app.get('/api/admin/levels', requireAdmin, requireAdminPerm('tab_levels'), (_req, res) => {
   res.json({ levels: store.getAllLevelsForAdmin() });
 });
 
-app.post('/api/admin/levels/update', requireAdmin, async (req, res) => {
+app.post('/api/admin/levels/update', requireAdmin, requireAdminPerm('tab_levels'), async (req, res) => {
   const levelId = String(req.body?.levelId || '');
   const r = store.setLevelFlags(levelId, {
     topRated: typeof req.body?.topRated === 'boolean' ? req.body.topRated : undefined,
@@ -1318,7 +1336,7 @@ app.post('/api/admin/levels/update', requireAdmin, async (req, res) => {
   res.json(r);
 });
 
-app.post('/api/admin/levels/delete', requireAdmin, async (req, res) => {
+app.post('/api/admin/levels/delete', requireAdmin, requireAdminPerm('tab_levels'), async (req, res) => {
   const levelId = String(req.body?.levelId || '');
   const r = store.adminDeleteLevel(levelId);
   if ('error' in r) {
@@ -1330,7 +1348,7 @@ app.post('/api/admin/levels/delete', requireAdmin, async (req, res) => {
   res.json(r);
 });
 
-app.get('/api/admin/rooms', requireAdmin, (_req, res) => {
+app.get('/api/admin/rooms', requireAdmin, requireAnyAdminPerm(['tab_world', 'tab_dashboard']), (_req, res) => {
   res.json({
     roomCounts: getRoomCounts(),
     lockedRooms: store.getLockedRooms(),
@@ -1420,7 +1438,7 @@ app.post('/api/admin/rooms/unban-user', requireAdmin, requireAdminPerm('ban'), a
   res.json(r);
 });
 
-app.post('/api/admin/rooms/toggle-lock', requireAdmin, async (req, res) => {
+app.post('/api/admin/rooms/toggle-lock', requireAdmin, requireAdminPerm('tab_world'), async (req, res) => {
   const roomId = String(req.body?.roomId || '').trim();
   if (!roomId) {
     res.status(400).json({ error: 'roomId is required' });
@@ -1482,7 +1500,7 @@ app.post('/api/admin/rooms/toggle-lock', requireAdmin, async (req, res) => {
   res.json(r);
 });
 
-app.get('/api/admin/market-offers', requireAdmin, (_req, res) => {
+app.get('/api/admin/market-offers', requireAdmin, requireAnyAdminPerm(['tab_trades', 'tab_world']), (_req, res) => {
   res.json({
     offers: [...marketOffers.values()].map(toPublicOffer),
     traders: [...marketTraders.values()],
@@ -1496,7 +1514,7 @@ app.post('/api/admin/chat/clear', requireAdmin, requireAdminPerm('clear'), async
   res.json({ success: true });
 });
 
-app.post('/api/admin/event/bonus-online', requireAdmin, async (req, res) => {
+app.post('/api/admin/event/bonus-online', requireAdmin, requireAnyAdminPerm(['tab_world', 'addcoins']), async (req, res) => {
   const gold = Math.max(0, Math.floor(Number(req.body?.gold) || 0));
   const blue = Math.max(0, Math.floor(Number(req.body?.blue) || 0));
   const packs = Math.max(0, Math.floor(Number(req.body?.packs) || 0));
@@ -1519,21 +1537,24 @@ app.post('/api/admin/event/bonus-online', requireAdmin, async (req, res) => {
   res.json({ success: true, count: Object.keys(updated).length });
 });
 
-app.get('/api/admin/players', requireAdmin, (_req, res) => {
+app.get('/api/admin/players', requireAdmin, requireAdminPerm('tab_players'), (_req, res) => {
   res.json(store.getAllPlayers());
 });
 
-app.post('/api/admin/player/update', requireAdmin, async (req, res) => {
+app.post('/api/admin/player/update', requireAdmin, requireAdminPerm('tab_players'), async (req, res) => {
   const uname = String(req.body?.username || '');
   const ctx = getAdminCtx(req);
   const existing = store.resolvePlayer(uname);
-  if (existing && isSuperStaffRank(existing.rank) && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
-    res.status(403).json({ error: 'Only Owner, Developer, or Master Admin can modify a Developer/Owner account.' });
+  if (existing && !canCtxAffectTarget(ctx, existing.rank)) {
+    res.status(403).json({ error: 'Insufficient rank: cannot edit a player of equal or higher rank.' });
     return;
   }
   const reqRank = req.body?.rank;
-  if ((reqRank === 'developer' || reqRank === 'owner' || req.body?.adminPermissions !== undefined) && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
-    res.status(403).json({ error: 'Only Owner, Developer, or Master Admin can assign Owner/Developer ranks or Admin permissions.' });
+  const changingRankOrPerms =
+    (reqRank !== undefined && existing && reqRank !== existing.rank) ||
+    req.body?.adminPermissions !== undefined;
+  if (changingRankOrPerms && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
+    res.status(403).json({ error: 'Only Owner or Master Admin can assign ranks or Admin permissions.' });
     return;
   }
   const r = store.updatePlayerFull(uname, req.body || {});
@@ -1605,8 +1626,8 @@ app.post('/api/admin/command', requireAdmin, async (req, res) => {
 
 app.post('/api/world/admin/player-action', requireAuth, async (req, res) => {
   const actor = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
-  if (!isStaffRank(actor.rank)) {
-    res.status(403).json({ error: 'Staff rank required.' });
+  if (!isStaffRank(actor.rank) && !hasAnyCommandPermission(actor)) {
+    res.status(403).json({ error: 'Staff rank or command permission required.' });
     return;
   }
   const action = String(req.body?.action || '').trim();
@@ -1616,7 +1637,6 @@ app.post('/api/world/admin/player-action', requireAuth, async (req, res) => {
     res.status(404).json({ error: 'Target player not found.' });
     return;
   }
-  const isTargetSuper = isSuperStaffRank(target.rank);
   const actorSuper = isSuperStaffRank(actor.rank);
 
   const permMap: Record<string, AdminCommandPermission> = {
@@ -1645,8 +1665,8 @@ app.post('/api/world/admin/player-action', requireAuth, async (req, res) => {
     return;
   }
   const destructive = action !== 'give_item' && action !== 'add_coins' && action !== 'add_diamonds' && action !== 'give_trust';
-  if (destructive && isTargetSuper && !actorSuper) {
-    res.status(403).json({ error: 'Cannot perform destructive actions on a Developer or Owner.' });
+  if (destructive && !actorSuper && getRankPower(actor.rank) <= getRankPower(target.rank)) {
+    res.status(403).json({ error: 'Insufficient rank: cannot moderate a user of equal or higher rank.' });
     return;
   }
 
@@ -1748,8 +1768,8 @@ app.post('/api/admin/player/revoke-item', requireAdmin, requireAdminPerm('remove
   const qty = Math.max(1, Math.min(100, Math.floor(Number(req.body?.qty) || 1)));
   const ctx = getAdminCtx(req);
   const target = store.resolvePlayer(uname);
-  if (target && isSuperStaffRank(target.rank) && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
-    res.status(403).json({ error: 'Cannot remove items from a Developer or Owner.' });
+  if (target && !canCtxAffectTarget(ctx, target.rank)) {
+    res.status(403).json({ error: 'Insufficient rank: cannot remove items from a user of equal or higher rank.' });
     return;
   }
   const r = store.revokeItemFromPlayer(uname, kind, itemId, qty);
@@ -1785,6 +1805,12 @@ app.post('/api/admin/player/give-coins', requireAdmin, async (req, res) => {
     res.status(403).json({ error: 'Permission denied: missing "removediamonds" permission.' });
     return;
   }
+  const ctx = getAdminCtx(req);
+  const target = store.resolvePlayer(uname);
+  if ((g < 0 || b < 0) && target && !canCtxAffectTarget(ctx, target.rank)) {
+    res.status(403).json({ error: 'Insufficient rank: cannot deduct currency from a user of equal or higher rank.' });
+    return;
+  }
   const r = store.giveCoins(uname, g, b);
   if ('error' in r) {
     res.status(400).json(r);
@@ -1801,8 +1827,8 @@ app.post('/api/admin/player/toggle-mute', requireAdmin, requireAdminPerm('mute')
   const uname = String(req.body?.username || '');
   const ctx = getAdminCtx(req);
   const target = store.resolvePlayer(uname);
-  if (target && isSuperStaffRank(target.rank) && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
-    res.status(403).json({ error: 'Cannot mute a Developer or Owner.' });
+  if (target && !canCtxAffectTarget(ctx, target.rank)) {
+    res.status(403).json({ error: 'Insufficient rank: cannot mute a user of equal or higher rank.' });
     return;
   }
   const r = store.toggleMute(uname);
@@ -1822,8 +1848,8 @@ app.post('/api/admin/player/toggle-ban', requireAdmin, requireAdminPerm('ban'), 
   const uname = String(req.body?.username || '');
   const ctx = getAdminCtx(req);
   const target = store.resolvePlayer(uname);
-  if (target && isSuperStaffRank(target.rank) && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
-    res.status(403).json({ error: 'Cannot ban a Developer or Owner.' });
+  if (target && !canCtxAffectTarget(ctx, target.rank)) {
+    res.status(403).json({ error: 'Insufficient rank: cannot ban a user of equal or higher rank.' });
     return;
   }
   const r = store.toggleBan(uname);
@@ -1844,8 +1870,8 @@ app.post('/api/admin/player/kick', requireAdmin, requireAdminPerm('kick'), (req,
   const uname = String(req.body?.username || '');
   const ctx = getAdminCtx(req);
   const target = store.resolvePlayer(uname);
-  if (target && isSuperStaffRank(target.rank) && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
-    res.status(403).json({ error: 'Cannot kick a Developer or Owner.' });
+  if (target && !canCtxAffectTarget(ctx, target.rank)) {
+    res.status(403).json({ error: 'Insufficient rank: cannot kick a user of equal or higher rank.' });
     return;
   }
   const reason = String(req.body?.reason || 'Kicked from server by administrator.');
@@ -1867,7 +1893,7 @@ app.post('/api/admin/player/delete', requireAdmin, requireSuperStaff, async (req
   res.json(r);
 });
 
-app.get('/api/admin/player/details/:username', requireAdmin, (req, res) => {
+app.get('/api/admin/player/details/:username', requireAdmin, requireAdminPerm('tab_players'), (req, res) => {
   const uname = decodeURIComponent(String(req.params.username || ''));
   const r = store.getPlayerActivityDetails(uname);
   if ('error' in r) {
@@ -1877,15 +1903,23 @@ app.get('/api/admin/player/details/:username', requireAdmin, (req, res) => {
   res.json(r);
 });
 
-app.get('/api/admin/banned-ips', requireAdmin, (_req, res) => {
+app.get('/api/admin/banned-ips', requireAdmin, requireAdminPerm('tab_players'), (_req, res) => {
   res.json({ bannedIps: store.getBannedIps() });
 });
 
-app.post('/api/admin/player/ip-ban', requireAdmin, async (req, res) => {
+app.post('/api/admin/player/ip-ban', requireAdmin, requireAdminPerm('ban'), async (req, res) => {
   const rawIp = String(req.body?.ip || '').trim();
   const uname = String(req.body?.username || '').trim();
   const reason = String(req.body?.reason || '').trim() || 'IP Banned by administrator.';
   const alsoBanAccount = req.body?.alsoBanAccount !== false;
+  const ctx = getAdminCtx(req);
+  if (uname) {
+    const target = store.resolvePlayer(uname);
+    if (target && !canCtxAffectTarget(ctx, target.rank)) {
+      res.status(403).json({ error: 'Insufficient rank: cannot IP-ban a user of equal or higher rank.' });
+      return;
+    }
+  }
 
   let targetIp = normalizeClientIp(rawIp);
   if (!targetIp && uname) {
@@ -1942,7 +1976,7 @@ app.post('/api/admin/player/ip-ban', requireAdmin, async (req, res) => {
   res.json({ success: true, bannedIp: targetIp, bannedIps: r.bannedIps, kickedCount });
 });
 
-app.post('/api/admin/player/ip-unban', requireAdmin, async (req, res) => {
+app.post('/api/admin/player/ip-unban', requireAdmin, requireAdminPerm('ban'), async (req, res) => {
   const ip = String(req.body?.ip || '').trim();
   const r = store.unbanIp(ip);
   if ('error' in r) {
@@ -1954,7 +1988,7 @@ app.post('/api/admin/player/ip-unban', requireAdmin, async (req, res) => {
   res.json(r);
 });
 
-app.post('/api/admin/report/resolve', requireAdmin, async (req, res) => {
+app.post('/api/admin/report/resolve', requireAdmin, requireAdminPerm('tab_dashboard'), async (req, res) => {
   const id = String(req.body?.id || '');
   const r = store.resolveReport(id);
   store.recordAdminAudit('report.resolve', getAdminActor(req), `Resolved player report ${id}`, id);
@@ -1962,7 +1996,7 @@ app.post('/api/admin/report/resolve', requireAdmin, async (req, res) => {
   res.json(r);
 });
 
-app.post('/api/admin/item/upsert', requireAdmin, async (req, res) => {
+app.post('/api/admin/item/upsert', requireAdmin, requireAdminPerm('tab_items'), async (req, res) => {
   const kind = String(req.body?.kind || '');
   const id = String(req.body?.id || '');
   const price = Number(req.body?.price || 0);
@@ -1978,7 +2012,7 @@ app.post('/api/admin/item/upsert', requireAdmin, async (req, res) => {
   res.json(r);
 });
 
-app.post('/api/admin/upload-png', requireAdmin, async (req, res) => {
+app.post('/api/admin/upload-png', requireAdmin, requireAdminPerm('tab_items'), async (req, res) => {
   const dataUrl = String(req.body?.dataUrl || '');
   const prefixRaw = String(req.body?.prefix || 'asset')
     .toLowerCase()
@@ -2007,7 +2041,7 @@ app.post('/api/admin/upload-png', requireAdmin, async (req, res) => {
   }
 });
 
-app.post('/api/admin/catalog/add-item', requireAdmin, async (req, res) => {
+app.post('/api/admin/catalog/add-item', requireAdmin, requireAdminPerm('tab_items'), async (req, res) => {
   const r = store.adminUpsertCatalogItem(req.body || {});
   if ('error' in r) {
     res.status(400).json(r);
@@ -2024,7 +2058,7 @@ app.post('/api/admin/catalog/add-item', requireAdmin, async (req, res) => {
   res.json(r);
 });
 
-app.post('/api/admin/catalog/update-offset', requireAdmin, async (req, res) => {
+app.post('/api/admin/catalog/update-offset', requireAdmin, requireAdminPerm('tab_items'), async (req, res) => {
   const kind = String(req.body?.kind || '');
   const id = String(req.body?.id || '');
   const r = store.adminUpdateItemOffset(kind, id, {
@@ -2049,7 +2083,7 @@ app.post('/api/admin/catalog/update-offset', requireAdmin, async (req, res) => {
   res.json(r);
 });
 
-app.post('/api/admin/catalog/toggle-not-for-sale', requireAdmin, async (req, res) => {
+app.post('/api/admin/catalog/toggle-not-for-sale', requireAdmin, requireAdminPerm('tab_items'), async (req, res) => {
   const kind = String(req.body?.kind || '');
   const id = String(req.body?.id || '');
   const r = store.toggleItemNotForSale(kind, id);
@@ -2063,11 +2097,11 @@ app.post('/api/admin/catalog/toggle-not-for-sale', requireAdmin, async (req, res
   res.json(r);
 });
 
-app.get('/api/admin/catalog/export', requireAdmin, (_req, res) => {
+app.get('/api/admin/catalog/export', requireAdmin, requireAdminPerm('tab_items'), (_req, res) => {
   res.json(store.exportCatalogBundle());
 });
 
-app.post('/api/admin/catalog/import', requireAdmin, async (req, res) => {
+app.post('/api/admin/catalog/import', requireAdmin, requireAdminPerm('tab_items'), async (req, res) => {
   const mode = req.body?.mode === 'replace' ? 'replace' : 'merge';
   const r = store.importCatalogBundle(req.body?.bundle || req.body?.data, mode);
   if ('error' in r) {
@@ -2080,7 +2114,7 @@ app.post('/api/admin/catalog/import', requireAdmin, async (req, res) => {
   res.json(r);
 });
 
-app.post('/api/admin/catalog/remove-item', requireAdmin, async (req, res) => {
+app.post('/api/admin/catalog/remove-item', requireAdmin, requireAdminPerm('tab_items'), async (req, res) => {
   const kind = String(req.body?.kind || '');
   const id = String(req.body?.id || '');
   const r = store.adminRemoveCatalogItem(kind, id);
@@ -2098,7 +2132,7 @@ app.post('/api/admin/catalog/remove-item', requireAdmin, async (req, res) => {
   res.json({ success: true, affectedCount: r.affectedUsers.length, catalog: r.catalog });
 });
 
-app.post('/api/admin/force-reload', requireAdmin, (req, res) => {
+app.post('/api/admin/force-reload', requireAdmin, requireAnyAdminPerm(['tab_world', 'tab_items', 'tab_settings']), (req, res) => {
   store.recordAdminAudit('system.force_reload', getAdminActor(req), `Broadcasted force reload (${io.engine.clientsCount} sockets).`);
   io.emit('catalog:sync', store.getCatalogSync());
   io.emit('system:force_reload', { ts: Date.now() });
@@ -2116,11 +2150,11 @@ app.post('/api/admin/announce', requireAdmin, requireAdminPerm('alert'), (req, r
   res.json({ success: true });
 });
 
-app.get('/api/admin/settings', requireAdmin, (_req, res) => {
+app.get('/api/admin/settings', requireAdmin, requireAdminPerm('tab_settings'), (_req, res) => {
   res.json(store.getSettings());
 });
 
-app.post('/api/admin/settings/update', requireAdmin, async (req, res) => {
+app.post('/api/admin/settings/update', requireAdmin, requireAdminPerm('tab_settings'), async (req, res) => {
   const r = store.updateSettings(req.body || {});
   store.recordAdminAudit('settings.update', getAdminActor(req), 'Updated global server economy & access settings.');
   if (!(await commitAdminMutation(res))) return;
@@ -2134,7 +2168,7 @@ app.post('/api/admin/settings/update', requireAdmin, async (req, res) => {
   res.json(r);
 });
 
-app.post('/api/admin/world/station-lock', requireAdmin, async (req, res) => {
+app.post('/api/admin/world/station-lock', requireAdmin, requireAdminPerm('tab_world'), async (req, res) => {
   const station = String(req.body?.station || '').trim() as OpenWorldStationKey;
   const validKeys: OpenWorldStationKey[] = ['minirace', 'slots', 'wheel', 'dice', 'roulette', 'coinflip', 'bank', 'bar'];
   if (!validKeys.includes(station)) {
@@ -2148,7 +2182,7 @@ app.post('/api/admin/world/station-lock', requireAdmin, async (req, res) => {
   res.json({ ...r, worldConfig: getWorldConfigPayload() });
 });
 
-app.get('/api/admin/db/export', requireAdmin, (_req, res) => {
+app.get('/api/admin/db/export', requireAdmin, requireAdminPerm('tab_settings'), (_req, res) => {
   res.json(store.exportDB());
 });
 
@@ -2170,11 +2204,11 @@ app.post('/api/admin/db/reset', requireAdmin, requireSuperStaff, async (req, res
   res.json(r);
 });
 
-app.get('/api/admin/supabase/status', requireAdmin, (_req, res) => {
+app.get('/api/admin/supabase/status', requireAdmin, requireAdminPerm('tab_settings'), (_req, res) => {
   res.json(store.getDbStatus());
 });
 
-app.post('/api/admin/supabase/migrate', requireAdmin, async (_req, res) => {
+app.post('/api/admin/supabase/migrate', requireAdmin, requireAdminPerm('tab_settings'), async (_req, res) => {
   const result = await store.migrateLocalToSupabase();
   if (!result.ok) {
     res.status(400).json(result);
@@ -2184,7 +2218,7 @@ app.post('/api/admin/supabase/migrate', requireAdmin, async (_req, res) => {
   res.json(result);
 });
 
-app.post('/api/admin/supabase/reload', requireAdmin, async (_req, res) => {
+app.post('/api/admin/supabase/reload', requireAdmin, requireAdminPerm('tab_settings'), async (_req, res) => {
   const status = await store.reloadFromSupabase();
   io.emit('catalog:sync', store.getCatalogSync());
   res.json({ ok: status.connected, status });
@@ -2193,11 +2227,11 @@ app.post('/api/admin/supabase/reload', requireAdmin, async (_req, res) => {
 // ---------- ADMIN BOT CONTROL & MONITORING ROUTES (SEPARATED) ----------
 let botsEngine!: ReturnType<typeof createBotsEngine>;
 
-app.get('/api/admin/bots/state', requireAdmin, (_req, res) => {
+app.get('/api/admin/bots/state', requireAdmin, requireAnyAdminPerm(['tab_bot_monitor', 'tab_market_bot', 'tab_minigame_bots']), (_req, res) => {
   res.json(botsEngine.getAdminBotsPayload());
 });
 
-app.post('/api/admin/bots/market/config', requireAdmin, async (req, res) => {
+app.post('/api/admin/bots/market/config', requireAdmin, requireAdminPerm('tab_market_bot'), async (req, res) => {
   store.updateMarketBotConfig(req.body || {});
   store.recordAdminAudit('bots.market_config', getAdminActor(req), 'Updated Marketplace Bot config & valuation rules.');
   if (!(await commitAdminMutation(res))) return;
@@ -2205,7 +2239,7 @@ app.post('/api/admin/bots/market/config', requireAdmin, async (req, res) => {
   res.json(botsEngine.getAdminBotsPayload());
 });
 
-app.post('/api/admin/bots/minigames/config', requireAdmin, async (req, res) => {
+app.post('/api/admin/bots/minigames/config', requireAdmin, requireAdminPerm('tab_minigame_bots'), async (req, res) => {
   const gameKind = normalizeMiniGameKind(req.body?.gameKind);
   store.updateMiniGameBotConfig(gameKind, req.body || {});
   store.recordAdminAudit('bots.minigame_config', getAdminActor(req), `Updated ${gameKind} bot config.`, gameKind);
@@ -2214,7 +2248,7 @@ app.post('/api/admin/bots/minigames/config', requireAdmin, async (req, res) => {
   res.json(botsEngine.getAdminBotsPayload());
 });
 
-app.post('/api/admin/bots/inventory', requireAdmin, async (req, res) => {
+app.post('/api/admin/bots/inventory', requireAdmin, requireAnyAdminPerm(['tab_market_bot', 'tab_minigame_bots']), async (req, res) => {
   const username = String(req.body?.username || '').trim();
   const action = String(req.body?.action || '').trim();
   const target = store.userByUsername(username);
@@ -2242,7 +2276,7 @@ app.post('/api/admin/bots/inventory', requireAdmin, async (req, res) => {
   res.json(botsEngine.getAdminBotsPayload());
 });
 
-app.post('/api/admin/bots/command', requireAdmin, (req, res) => {
+app.post('/api/admin/bots/command', requireAdmin, requireAnyAdminPerm(['tab_bot_monitor', 'tab_market_bot', 'tab_minigame_bots']), (req, res) => {
   const r = botsEngine.executeCommand(req.body || {});
   if (r && 'error' in r && r.error) {
     res.status(400).json(r);
@@ -2252,7 +2286,7 @@ app.post('/api/admin/bots/command', requireAdmin, (req, res) => {
   res.json({ ...(r || {}), state: botsEngine.getAdminBotsPayload() });
 });
 
-app.post('/api/admin/bots/logs/clear', requireAdmin, async (req, res) => {
+app.post('/api/admin/bots/logs/clear', requireAdmin, requireAnyAdminPerm(['tab_bot_monitor', 'tab_market_bot', 'tab_minigame_bots']), async (req, res) => {
   store.clearBotLogs();
   store.recordAdminAudit('bots.logs_clear', getAdminActor(req), 'Cleared Bot Monitoring logs.');
   if (!(await commitAdminMutation(res))) return;
@@ -4334,12 +4368,12 @@ io.on('connection', socket => {
     const tok = String(payload?.adminToken || '');
     const admin = await store.adminByTokenAsync(tok);
     const u = !admin ? await store.userByTokenAsync(tok) : null;
-    if (!admin && !isStaffRank(u?.rank)) {
+    if (!admin && !canEnterAdminPanel(u)) {
       socket.emit('admin:auth_error', { message: 'Invalid admin token' });
       return;
     }
     const extSock = socket as typeof socket & { isAdminSocket?: boolean; adminActorName?: string };
-    extSock.isAdminSocket = Boolean(admin?.isMaster || isSuperStaffRank(admin?.rank || u?.rank) || hasStaffPermission(admin || u, 'admin_panel'));
+    extSock.isAdminSocket = Boolean(admin?.isMaster || canEnterAdminPanel(admin || u));
     extSock.adminActorName = admin?.actor || u?.username || 'ADMIN';
     socket.join('admin:monitors');
     socket.emit('admin:auth_ok');
@@ -4350,7 +4384,7 @@ io.on('connection', socket => {
     const isAdm = (socket as typeof socket & { isAdminSocket?: boolean }).isAdminSocket;
     const uname = (socket as typeof socket & { username?: string }).username;
     const u = uname ? store.userByUsername(uname) : null;
-    if (!isAdm && !isStaffRank(u?.rank)) return;
+    if (!isAdm && !canEnterAdminPanel(u)) return;
     const offerId = String(payload?.offerId || '');
     const offer = marketOffers.get(offerId);
     if (!offer) {
@@ -4370,7 +4404,7 @@ io.on('connection', socket => {
     const isAdm = (socket as typeof socket & { isAdminSocket?: boolean }).isAdminSocket;
     const uname = (socket as typeof socket & { username?: string }).username;
     const u = uname ? store.userByUsername(uname) : null;
-    if (!isAdm && !isStaffRank(u?.rank)) return;
+    if (!isAdm && !canEnterAdminPanel(u)) return;
 
     const offerId = String(payload?.offerId || '');
     const offer = marketOffers.get(offerId);
@@ -4452,7 +4486,7 @@ io.on('connection', socket => {
     const uname = (socket as typeof socket & { username?: string }).username;
     const isAdminSock = (socket as typeof socket & { isAdminSocket?: boolean }).isAdminSocket;
     const adminUser = uname ? store.userByUsername(uname) : null;
-    if (!isAdminSock && !isStaffRank(adminUser?.rank)) return;
+    if (!isAdminSock && !isStaffRank(adminUser?.rank) && !hasAnyCommandPermission(adminUser)) return;
 
     const action = payload?.action;
     if (action !== 'mute' && action !== 'kick') return;
@@ -4464,8 +4498,8 @@ io.on('connection', socket => {
     const targetRaw = String(payload?.targetUsername || '').trim();
     if (!targetRaw) return;
     const targetUser = store.resolvePlayer(targetRaw);
-    if (targetUser && isSuperStaffRank(targetUser.rank) && !isAdminSock && !isSuperStaffRank(adminUser?.rank)) {
-      socket.emit('market:error', { message: 'Only Owner/Developer can moderate senior staff.' });
+    if (targetUser && !isAdminSock && !isSuperStaffRank(adminUser?.rank) && getRankPower(adminUser?.rank) <= getRankPower(targetUser.rank)) {
+      socket.emit('market:error', { message: 'Insufficient rank to moderate a user of equal or higher rank.' });
       return;
     }
     const targetName = targetUser?.username || targetRaw;

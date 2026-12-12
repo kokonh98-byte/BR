@@ -18,7 +18,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { DOGS, getSkinCardTheme, getSkinDef, subscribeCatalog, xpForNextLevel } from '../data/catalog';
-import { isStaffRank, type UserProfile } from '../types/game';
+import { canEnterAdminPanel, type UserProfile } from '../types/game';
 import { drawRunnerCharacter } from '../utils/drawCharacter';
 import { drawScenery } from '../utils/drawScenery';
 import { requestLandscapeFullscreen } from '../hooks/usePWAInstall';
@@ -415,7 +415,7 @@ export function MainMenu({
 
         {/* RIGHT COLUMN */}
         <div className="w-full sm:w-[230px] md:w-[265px] lg:absolute lg:right-5 lg:top-20 lg:w-[295px] flex flex-col gap-2 [@media(max-height:500px)]:gap-1.5 pointer-events-auto">
-          {isStaffRank(user.rank) && onOpenAdminPanel && (
+          {canEnterAdminPanel(user) && onOpenAdminPanel && (
             <button
               onClick={() => { sound.click(); onOpenAdminPanel(); }}
               className="arcade-btn h-10 [@media(max-height:500px)]:h-9 px-4 rounded-xl bg-gradient-to-r from-rose-600 via-red-600 to-amber-500 border-[3px] border-white text-white font-display text-sm font-extrabold flex items-center justify-center gap-2 shadow-xl cursor-pointer"

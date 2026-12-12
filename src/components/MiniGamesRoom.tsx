@@ -29,6 +29,7 @@ import {
 } from '../data/catalog';
 import {
   isStaffRank,
+  isVipOrAboveRank,
   type MiniGameChatMessage,
   type MiniGameKind,
   type MiniGamePlazaPlayer,
@@ -320,7 +321,7 @@ export function MiniGamesRoom({
       if (!p.jumping && p.y <= 1) {
         sound.jump();
         p.jumping = true;
-        p.vy = user.rank === 'vip' || isStaffRank(user.rank) ? 14.5 : 11.2;
+        p.vy = isVipOrAboveRank(user.rank) ? 14.5 : 11.2;
         p.flipAngle = 0.05;
       }
     };
@@ -571,13 +572,35 @@ export function MiniGamesRoom({
           });
           flyCtx.restore();
 
-          const prefix = pl.rank === 'owner' ? '[OWNER]' : pl.rank === 'developer' ? '[DEV]' : '[ADMIN]';
+          const rankLabelMap: Record<string, string> = {
+            owner: '[OWNER]',
+            developer: '[DEV]',
+            admin: '[ADMIN]',
+            'co-admin': '[CO-ADMIN]',
+            moderator: '[MOD]',
+            helper: '[HELPER]',
+            donator: '[DONATOR]',
+            'vip+': '[VIP+]',
+            vip: '[VIP]',
+          };
+          const rankColorMap: Record<string, string> = {
+            owner: '#f59e0b',
+            developer: '#22d3ee',
+            admin: '#f43f5e',
+            'co-admin': '#fb923c',
+            moderator: '#38bdf8',
+            helper: '#34d399',
+            donator: '#f472b6',
+            'vip+': '#fde047',
+            vip: '#fbbf24',
+          };
+          const prefix = rankLabelMap[pl.rank || 'player'] || '[STAFF]';
           const tag = `${prefix} ${pl.username}${pl.playerId ? ` #${pl.playerId}` : ''}`;
           flyCtx.font = 'bold 11px sans-serif';
           const tw = flyCtx.measureText(tag).width + 12;
           const tagY = sy - 80;
           flyCtx.fillStyle = isMe ? 'rgba(251, 191, 36, 0.94)' : 'rgba(15, 23, 42, 0.9)';
-          flyCtx.strokeStyle = pl.rank === 'owner' ? '#f59e0b' : pl.rank === 'developer' ? '#22d3ee' : '#f43f5e';
+          flyCtx.strokeStyle = rankColorMap[pl.rank || 'player'] || '#f43f5e';
           flyCtx.lineWidth = 1.5;
           flyCtx.beginPath();
           flyCtx.roundRect(sx - tw / 2, tagY - 12, tw, 17, 6);
@@ -612,22 +635,35 @@ export function MiniGamesRoom({
           ctx.restore();
 
           // Nameplate above head
-          const staffLabel = pl.rank === 'owner' ? '[OWNER] ' : pl.rank === 'developer' ? '[DEV] ' : pl.rank === 'admin' ? '[ADMIN] ' : pl.rank === 'vip' ? '[VIP] ' : '';
+          const rankLabelMap: Record<string, string> = {
+            owner: '[OWNER] ',
+            developer: '[DEV] ',
+            admin: '[ADMIN] ',
+            'co-admin': '[CO-ADMIN] ',
+            moderator: '[MOD] ',
+            helper: '[HELPER] ',
+            donator: '[DONATOR] ',
+            'vip+': '[VIP+] ',
+            vip: '[VIP] ',
+          };
+          const rankColorMap: Record<string, string> = {
+            owner: '#f59e0b',
+            developer: '#22d3ee',
+            admin: '#f43f5e',
+            'co-admin': '#fb923c',
+            moderator: '#38bdf8',
+            helper: '#34d399',
+            donator: '#f472b6',
+            'vip+': '#fde047',
+            vip: '#fbbf24',
+          };
+          const staffLabel = rankLabelMap[pl.rank || 'player'] || '';
           const tag = `${staffLabel}${pl.username}${pl.playerId ? ` #${pl.playerId}` : ''}`;
           ctx.font = 'bold 11px sans-serif';
           const tw = ctx.measureText(tag).width + 12;
           const tagY = footY - 80;
           ctx.fillStyle = isMe ? 'rgba(251, 191, 36, 0.92)' : 'rgba(15, 23, 42, 0.85)';
-          ctx.strokeStyle =
-            pl.rank === 'owner'
-              ? '#f59e0b'
-              : pl.rank === 'developer'
-                ? '#22d3ee'
-                : pl.rank === 'admin'
-                  ? '#f43f5e'
-                  : pl.rank === 'vip'
-                    ? '#fbbf24'
-                    : '#38bdf8';
+          ctx.strokeStyle = rankColorMap[pl.rank || 'player'] || '#38bdf8';
           ctx.lineWidth = 1.5;
           ctx.beginPath();
           ctx.roundRect(pl.x - tw / 2, tagY - 12, tw, 17, 6);
@@ -1310,7 +1346,7 @@ export function MiniGamesRoom({
                       } else if (!p.jumping && p.y <= 1) {
                         sound.jump();
                         p.jumping = true;
-                        p.vy = user.rank === 'vip' || isStaffRank(user.rank) ? 14.5 : 11.2;
+                        p.vy = isVipOrAboveRank(user.rank) ? 14.5 : 11.2;
                         p.flipAngle = 0.05;
                       }
                     }}

@@ -22,6 +22,31 @@ export const RANK_STYLE_MAP: Record<
     badgeClass: 'bg-rose-500/25 border-rose-400/50 text-rose-200',
     textClass: 'text-rose-300',
   },
+  'co-admin': {
+    label: 'CO-ADMIN',
+    badgeClass: 'bg-orange-500/25 border-orange-400/50 text-orange-200',
+    textClass: 'text-orange-300',
+  },
+  moderator: {
+    label: 'MOD',
+    badgeClass: 'bg-sky-500/25 border-sky-400/50 text-sky-200',
+    textClass: 'text-sky-300',
+  },
+  helper: {
+    label: 'HELPER',
+    badgeClass: 'bg-emerald-500/25 border-emerald-400/50 text-emerald-200',
+    textClass: 'text-emerald-300',
+  },
+  donator: {
+    label: 'DONATOR',
+    badgeClass: 'bg-pink-500/25 border-pink-400/50 text-pink-200',
+    textClass: 'text-pink-300',
+  },
+  'vip+': {
+    label: 'VIP+',
+    badgeClass: 'bg-gradient-to-r from-amber-400/30 to-yellow-300/25 border-yellow-300/60 text-yellow-200',
+    textClass: 'text-yellow-300',
+  },
   vip: {
     label: 'VIP',
     badgeClass: 'bg-amber-500/20 border-amber-400/40 text-amber-300',

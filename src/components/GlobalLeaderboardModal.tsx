@@ -4,6 +4,7 @@ import type { GlobalLeaderboardEntry } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { SkinThumb } from './CharacterPreview';
+import { StaffRankBadge } from './RankBadge';
 
 interface GlobalLeaderboardModalProps {
   currentUsername: string;
@@ -198,16 +199,7 @@ export function GlobalLeaderboardModal({ currentUsername, onClose }: GlobalLeade
                       <div className="min-w-0">
                         <div className="font-display font-bold text-sm truncate flex items-center gap-1.5">
                           <span className="truncate">{entry.username}</span>
-                          {entry.playerRank === 'admin' && (
-                            <span className="px-1.5 py-0.5 rounded bg-rose-600 text-[9px] font-extrabold uppercase">
-                              ADMIN
-                            </span>
-                          )}
-                          {entry.playerRank === 'vip' && (
-                            <span className="px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 text-[9px] font-extrabold uppercase">
-                              VIP
-                            </span>
-                          )}
+                          <StaffRankBadge rank={entry.playerRank} compact />
                         </div>
                         <div className="text-[11px] text-slate-400 font-num">
                           Lv.{entry.level} · Best Run {entry.bestDistance}m

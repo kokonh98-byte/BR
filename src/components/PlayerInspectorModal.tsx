@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { DOGS, getBgDef, getItemDef, getSkinDef } from '../data/catalog';
 import {
+  hasAnyCommandPermission,
   hasStaffPermission,
   isStaffRank,
   type InspectedPlayerProfile,
@@ -391,7 +392,7 @@ export function PlayerInspectorModal({
                 </div>
               )}
 
-              {!isSelf && currentUser && isStaffRank(currentUser.rank) && token && (
+              {!isSelf && currentUser && (isStaffRank(currentUser.rank) || hasAnyCommandPermission(currentUser)) && token && (
                 <div className="rounded-xl bg-rose-950/35 border border-rose-500/40 p-2.5 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] font-display font-extrabold uppercase tracking-wider text-rose-300">

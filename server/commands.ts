@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import {
   ADMIN_COMMAND_PERMISSIONS,
+  getRankPower,
+  hasAnyCommandPermission,
   hasStaffPermission,
   isStaffRank,
   isSuperStaffRank,
@@ -82,7 +84,7 @@ function actorHasPerm(actor: CommandActor, perm: AdminCommandPermission): boolea
 
 function canAffectTarget(actor: CommandActor, targetRank: UserRank): boolean {
   if (actor.isMaster || isSuperStaffRank(actor.rank)) return true;
-  return !isSuperStaffRank(targetRank);
+  return getRankPower(actor.rank) > getRankPower(targetRank);
 }
 
 const KNOWN_STAFF_COMMANDS = new Set([
@@ -154,11 +156,11 @@ export function executeSlashCommand(
   }
 
   const { actor } = ctx;
-  if (!actor.isMaster && !isStaffRank(actor.rank)) {
+  if (!actor.isMaster && !isStaffRank(actor.rank) && !hasAnyCommandPermission(actor)) {
     return {
       handled: true,
       ok: false,
-      feedback: 'Only authorized Staff (Owner, Developer, or Admin) can use staff commands.',
+      feedback: 'Only authorized Staff or users with granted command permissions can use staff commands.',
     };
   }
 
@@ -248,7 +250,7 @@ export function executeSlashCommand(
       return { handled: true, ok: false, feedback: `Player "${idArg}" not found.` };
     }
     if (!canAffectTarget(actor, target.rank)) {
-      return { handled: true, ok: false, feedback: 'Insufficient rank: cannot kick a Developer or Owner.' };
+      return { handled: true, ok: false, feedback: 'Insufficient rank: cannot kick a user of equal or higher rank.' };
     }
     const reason = parts.slice(1).join(' ').trim() || `Kicked by ${actor.username}`;
     const kicked = actions.kickPlayer(target.username, reason);
@@ -276,7 +278,7 @@ export function executeSlashCommand(
       return { handled: true, ok: false, feedback: `Player "${idArg}" not found.` };
     }
     if (!canAffectTarget(actor, target.rank)) {
-      return { handled: true, ok: false, feedback: 'Insufficient rank: cannot mute a Developer or Owner.' };
+      return { handled: true, ok: false, feedback: 'Insufficient rank: cannot mute a user of equal or higher rank.' };
     }
     if ((cmd === 'mute' && !target.muted) || (cmd === 'unmute' && target.muted) || cmd === 'mute') {
       const res = store.toggleMute(target.username);
@@ -307,7 +309,7 @@ export function executeSlashCommand(
       return { handled: true, ok: false, feedback: `Player "${idArg}" not found.` };
     }
     if (!canAffectTarget(actor, target.rank)) {
-      return { handled: true, ok: false, feedback: 'Insufficient rank: cannot rewipe a Developer or Owner.' };
+      return { handled: true, ok: false, feedback: 'Insufficient rank: cannot rewipe a user of equal or higher rank.' };
     }
     const res = store.rewipePlayer(target.username);
     if ('error' in res) return { handled: true, ok: false, feedback: res.error || 'Failed to rewipe player.' };
@@ -336,7 +338,7 @@ export function executeSlashCommand(
       return { handled: true, ok: false, feedback: `Player "${idArg}" not found.` };
     }
     if (!isGive && !canAffectTarget(actor, target.rank)) {
-      return { handled: true, ok: false, feedback: 'Insufficient rank: cannot remove items from a Developer or Owner.' };
+      return { handled: true, ok: false, feedback: 'Insufficient rank: cannot remove items from a user of equal or higher rank.' };
     }
 
     let qty = 1;
@@ -408,7 +410,7 @@ export function executeSlashCommand(
     }
     const isRemove = cmd.startsWith('remove');
     if (isRemove && !canAffectTarget(actor, target.rank)) {
-      return { handled: true, ok: false, feedback: 'Insufficient rank: cannot deduct currency from a Developer or Owner.' };
+      return { handled: true, ok: false, feedback: 'Insufficient rank: cannot deduct currency from a user of equal or higher rank.' };
     }
     const isDiamonds = cmd.endsWith('diamonds');
     const maxAmt = isDiamonds ? 1_000_000 : 10_000_000;
@@ -455,7 +457,7 @@ export function executeSlashCommand(
       : 1;
     const isRemove = cmd.startsWith('remove');
     if ((isRemove || isScam) && !canAffectTarget(actor, target.rank)) {
-      return { handled: true, ok: false, feedback: 'Insufficient rank: cannot adjust trust/scam on a Developer or Owner.' };
+      return { handled: true, ok: false, feedback: 'Insufficient rank: cannot adjust trust/scam on a user of equal or higher rank.' };
     }
     const field = isScam ? 'scamPoints' : 'trustPoints';
     const r = store.adjustReputation(target.username, field, isRemove ? -amount : amount);

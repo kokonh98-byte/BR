@@ -55,7 +55,12 @@ import {
 } from '../data/catalog';
 import {
   ADMIN_COMMAND_PERMISSIONS,
-  isStaffRank,
+  ADMIN_PANEL_TAB_PERMISSIONS,
+  ALL_ADMIN_PERMISSION_KEYS,
+  ALL_USER_RANKS,
+  DEFAULT_RANK_PERMISSION_PRESETS,
+  canEnterAdminPanel,
+  hasAnyCommandPermission,
   isSuperStaffRank,
   type AdminAuditEntry,
   type AdminCommandPermission,
@@ -98,6 +103,7 @@ interface AdminPanelProps {
   onBack: () => void;
   playerToken?: string | null;
   userRank?: UserRank;
+  userPermissions?: AdminCommandPermission[];
   adminSession?: AdminSessionState | null;
   onAdminSessionChange?: (next: AdminSessionState | null) => void;
   onAdminActivity?: () => void;
@@ -257,6 +263,7 @@ export function AdminPanel({
   onBack,
   playerToken,
   userRank,
+  userPermissions,
   adminSession,
   onAdminSessionChange,
   onAdminActivity,
@@ -424,53 +431,108 @@ export function AdminPanel({
     window.setTimeout(() => setToast(prev => (prev === msg ? '' : prev)), 2800);
   }
 
-  const loadAll = useCallback(async (tok: string) => {
-    onAdminActivity?.();
-    const [st, pl, se, ws, tr, lv, mo, rm, gl, cat, dbs, aud, bots, bip] = await Promise.all([
-      apiFetch<AdminStats>('/api/admin/stats', { token: tok }),
-      apiFetch<AdminPlayerRow[]>('/api/admin/players', { token: tok }),
-      apiFetch<ServerSettings>('/api/admin/settings', { token: tok }),
-      apiFetch<WorldState>('/api/admin/world-state', { token: tok }),
-      apiFetch<{ trades: TradeLogEntry[] }>('/api/admin/trades', { token: tok }),
-      apiFetch<{ levels: CustomLevelData[] }>('/api/admin/levels', { token: tok }),
-      apiFetch<{ offers: MarketplaceOffer[] }>('/api/admin/market-offers', { token: tok }),
-      apiFetch<{ lockedRooms?: string[]; roomBans?: Record<string, string[]> }>('/api/admin/rooms', { token: tok }).catch(() => null),
-      apiFetch<{ logs: GameLogEntry[] }>('/api/admin/game-logs', { token: tok }).catch(() => ({ logs: [] })),
-      apiFetch<CatalogSyncPayload>('/api/catalog').catch(() => null),
-      apiFetch<{
-        mode: 'postgres' | 'supabase-rest' | 'memory-preview';
-        connected: boolean;
-        hasPostgresEnv: boolean;
-        hasRestEnv: boolean;
-        lastError: string | null;
-        counts: { profiles: number; userStreaks: number; customItems: number; customLevels: number };
-      }>('/api/admin/supabase/status', { token: tok }).catch(() => null),
-      apiFetch<{ logs: AdminAuditEntry[] }>('/api/admin/audit-logs', { token: tok }).catch(() => ({ logs: [] })),
-      apiFetch<AdminBotsStatePayload>('/api/admin/bots/state', { token: tok }).catch(() => null),
-      apiFetch<{ bannedIps: IpBanEntry[] }>('/api/admin/banned-ips', { token: tok }).catch(() => null),
-    ]);
-    if (cat) applyCatalogState(cat);
-    if (dbs) setDbStatus(dbs);
-    if (bots) setBotsState(bots);
-    setStats(st);
-    setPlayers(pl);
-    setGrantTarget(cur => (cur ? pl.find(x => x.username === cur.username) || cur : null));
-    setSettings({ ...se, guestEnabled: se.guestEnabled !== false });
-    setWorldState(ws);
-    setTradeLogs(tr.trades || []);
-    setAdminLevels(lv.levels || []);
-    setLiveOffers(mo.offers || []);
-    setGameLogs(gl?.logs || []);
-    setAuditLogs(aud?.logs || []);
-    setRoomBans(rm?.roomBans || ws?.roomBans || {});
-    setBannedIps(bip?.bannedIps || st?.bannedIps || []);
-  }, [onAdminActivity]);
+  const loadAll = useCallback(
+    async (
+      tok: string,
+      override?: { perms?: AdminCommandPermission[]; isUnrestricted?: boolean },
+    ) => {
+      onAdminActivity?.();
+      const effectiveUnrestricted =
+        override?.isUnrestricted ?? (isMasterSession || isSuperStaffRank(staffRank));
+      const effectivePerms = override?.perms ?? staffPerms;
+      const can = (p: AdminCommandPermission) =>
+        effectiveUnrestricted || effectivePerms.includes(p);
+      const canAny = (ps: AdminCommandPermission[]) =>
+        effectiveUnrestricted || ps.some(p => effectivePerms.includes(p));
+
+      const [st, pl, se, ws, tr, lv, mo, rm, gl, cat, dbs, aud, bots, bip] = await Promise.all([
+        canAny(['tab_dashboard', 'tab_players'])
+          ? apiFetch<AdminStats>('/api/admin/stats', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        can('tab_players')
+          ? apiFetch<AdminPlayerRow[]>('/api/admin/players', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        can('tab_settings')
+          ? apiFetch<ServerSettings>('/api/admin/settings', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        canAny(['tab_world', 'tab_dashboard', 'tab_trades'])
+          ? apiFetch<WorldState>('/api/admin/world-state', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        canAny(['tab_trades', 'tab_dashboard'])
+          ? apiFetch<{ trades: TradeLogEntry[] }>('/api/admin/trades', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        can('tab_levels')
+          ? apiFetch<{ levels: CustomLevelData[] }>('/api/admin/levels', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        canAny(['tab_trades', 'tab_world'])
+          ? apiFetch<{ offers: MarketplaceOffer[] }>('/api/admin/market-offers', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        canAny(['tab_world', 'tab_dashboard'])
+          ? apiFetch<{ lockedRooms?: string[]; roomBans?: Record<string, string[]> }>('/api/admin/rooms', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        canAny(['tab_trades', 'tab_dashboard'])
+          ? apiFetch<{ logs: GameLogEntry[] }>('/api/admin/game-logs', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        apiFetch<CatalogSyncPayload>('/api/catalog').catch(() => null),
+        can('tab_settings')
+          ? apiFetch<{
+              mode: 'postgres' | 'supabase-rest' | 'memory-preview';
+              connected: boolean;
+              hasPostgresEnv: boolean;
+              hasRestEnv: boolean;
+              lastError: string | null;
+              counts: { profiles: number; userStreaks: number; customItems: number; customLevels: number };
+            }>('/api/admin/supabase/status', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        canAny(['tab_dashboard', 'tab_players'])
+          ? apiFetch<{ logs: AdminAuditEntry[] }>('/api/admin/audit-logs', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        canAny(['tab_bot_monitor', 'tab_market_bot', 'tab_minigame_bots'])
+          ? apiFetch<AdminBotsStatePayload>('/api/admin/bots/state', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        can('tab_players')
+          ? apiFetch<{ bannedIps: IpBanEntry[] }>('/api/admin/banned-ips', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (cat) applyCatalogState(cat);
+      if (dbs) setDbStatus(dbs);
+      if (bots) setBotsState(bots);
+      if (st) setStats(st);
+      if (pl) {
+        setPlayers(pl);
+        setGrantTarget(cur => (cur ? pl.find(x => x.username === cur.username) || cur : null));
+      }
+      if (se) setSettings({ ...se, guestEnabled: se.guestEnabled !== false });
+      if (ws) setWorldState(ws);
+      if (tr) setTradeLogs(tr.trades || []);
+      if (lv) setAdminLevels(lv.levels || []);
+      if (mo) setLiveOffers(mo.offers || []);
+      if (gl) setGameLogs(gl.logs || []);
+      if (aud) setAuditLogs(aud.logs || []);
+      if (rm || ws) setRoomBans(rm?.roomBans || ws?.roomBans || {});
+      if (bip || st) setBannedIps(bip?.bannedIps || st?.bannedIps || []);
+    },
+    [onAdminActivity, isMasterSession, staffRank, staffPerms],
+  );
 
   function hasAdminPerm(perm?: AdminCommandPermission): boolean {
     if (isMasterSession || isSuperStaffRank(staffRank)) return true;
     if (!perm) return true;
     return staffPerms.includes(perm);
   }
+
+  const visibleTabs = ADMIN_PANEL_TAB_PERMISSIONS.filter(t => hasAdminPerm(t.key));
+  const hasConsoleCommands =
+    isMasterSession ||
+    isSuperStaffRank(staffRank) ||
+    hasAnyCommandPermission({ rank: staffRank, adminPermissions: staffPerms });
+
+  useEffect(() => {
+    if (!adminToken || visibleTabs.length === 0) return;
+    if (!visibleTabs.some(t => t.tabId === tab)) {
+      setTab(visibleTabs[0].tabId as typeof tab);
+    }
+  }, [adminToken, visibleTabs, tab]);
 
   // Resume active in-memory admin session across tab/screen switches within 10-minute idle limit
   useEffect(() => {
@@ -490,12 +552,18 @@ export function AdminPanel({
     }>('/api/admin/me', { token: adminSession.token })
       .then(me => {
         if (cancelled) return;
+        const resolvedRank = me.rank || 'owner';
+        const resolvedPerms = Array.isArray(me.permissions) ? me.permissions : [];
+        const resolvedMaster = Boolean(me.isMaster);
         if (me.actor) setAdminActor(me.actor);
-        if (me.rank) setStaffRank(me.rank);
-        setStaffPerms(Array.isArray(me.permissions) ? me.permissions : []);
-        setIsMasterSession(Boolean(me.isMaster));
+        if (me.rank) setStaffRank(resolvedRank);
+        setStaffPerms(resolvedPerms);
+        setIsMasterSession(resolvedMaster);
         onAdminActivity?.();
-        return loadAll(adminSession.token);
+        return loadAll(adminSession.token, {
+          perms: resolvedPerms,
+          isUnrestricted: resolvedMaster || isSuperStaffRank(resolvedRank),
+        });
       })
       .catch(() => {
         if (cancelled) return;
@@ -583,13 +651,19 @@ export function AdminPanel({
         body: { passcode, playerToken: playerToken || undefined },
       });
       const resolvedActor = res.actor || 'ADMIN';
+      const resolvedRank = res.rank || 'owner';
+      const resolvedPerms = Array.isArray(res.permissions) ? res.permissions : [];
+      const resolvedMaster = res.isMaster !== false;
       setAdminToken(res.token);
       setAdminActor(resolvedActor);
-      setStaffRank(res.rank || 'owner');
-      setStaffPerms(Array.isArray(res.permissions) ? res.permissions : []);
-      setIsMasterSession(res.isMaster !== false);
+      setStaffRank(resolvedRank);
+      setStaffPerms(resolvedPerms);
+      setIsMasterSession(resolvedMaster);
       onAdminSessionChange?.({ token: res.token, actor: resolvedActor, lastActivity: Date.now() });
-      await loadAll(res.token);
+      await loadAll(res.token, {
+        perms: resolvedPerms,
+        isUnrestricted: resolvedMaster || isSuperStaffRank(resolvedRank),
+      });
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Authentication failed');
     }
@@ -610,13 +684,19 @@ export function AdminPanel({
         body: { playerToken },
       });
       const resolvedActor = res.actor || 'STAFF';
+      const resolvedRank = res.rank || 'admin';
+      const resolvedPerms = Array.isArray(res.permissions) ? res.permissions : [];
+      const resolvedMaster = Boolean(res.isMaster);
       setAdminToken(res.token);
       setAdminActor(resolvedActor);
-      setStaffRank(res.rank || 'admin');
-      setStaffPerms(Array.isArray(res.permissions) ? res.permissions : []);
-      setIsMasterSession(Boolean(res.isMaster));
+      setStaffRank(resolvedRank);
+      setStaffPerms(resolvedPerms);
+      setIsMasterSession(resolvedMaster);
       onAdminSessionChange?.({ token: res.token, actor: resolvedActor, lastActivity: Date.now() });
-      await loadAll(res.token);
+      await loadAll(res.token, {
+        perms: resolvedPerms,
+        isUnrestricted: resolvedMaster || isSuperStaffRank(resolvedRank),
+      });
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Staff access denied');
     }
@@ -649,7 +729,7 @@ export function AdminPanel({
       const { adminPermissions: editPerms, rank: editRank, ...restFields } = editing;
       const updatePayload: Record<string, unknown> = {
         ...restFields,
-        ...(canManageStaff || editRank === 'player' || editRank === 'vip' ? { rank: editRank } : {}),
+        ...(canManageStaff ? { rank: editRank } : {}),
       };
       await apiFetch('/api/admin/player/update', {
         method: 'POST',
@@ -1490,10 +1570,10 @@ export function AdminPanel({
           </p>
 
           <form onSubmit={handleAuth} className="space-y-3">
-            {playerToken && isStaffRank(userRank) && (
+            {playerToken && canEnterAdminPanel({ rank: userRank, adminPermissions: userPermissions }) && (
               <div className="p-3 rounded-xl bg-indigo-950/80 border border-indigo-400/50 space-y-2">
                 <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold text-indigo-200">Staff Account Detected</span>
+                  <span className="font-bold text-indigo-200">Authorized Access Detected</span>
                   <StaffRankBadge rank={userRank} />
                 </div>
                 <button
@@ -1501,7 +1581,7 @@ export function AdminPanel({
                   onClick={handleStaffSsoLogin}
                   className="w-full py-2 rounded-xl bg-gradient-to-r from-sky-400 to-indigo-500 text-slate-950 font-display font-bold text-sm cursor-pointer shadow-lg"
                 >
-                  ⚡ Enter Admin Panel as {String(userRank).toUpperCase()}
+                  ⚡ Enter Admin Panel as {String(userRank || 'STAFF').toUpperCase()}
                 </button>
               </div>
             )}
@@ -1581,26 +1661,15 @@ export function AdminPanel({
         {/* NAVIGATION BAR */}
         <div className="flex flex-wrap items-center justify-between gap-2 bg-black/25 backdrop-blur-sm border border-white/20 rounded-2xl p-2">
           <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 flex-1">
-            {([
-              { id: 'dashboard', label: '🏠 Dashboard' },
-              { id: 'players', label: '👥 Players' },
-              { id: 'items', label: '🎨 Items, Skins & Offsets' },
-              { id: 'trades', label: '🏪 Marketplace' },
-              { id: 'levels', label: '🗺️ Levels' },
-              { id: 'world', label: '🌐 World & Rooms' },
-              { id: 'bot-monitor', label: '📡 Bot Monitoring' },
-              { id: 'market-bot', label: '🤖 Market Bot' },
-              { id: 'minigame-bots', label: '🎮 MiniGame Bots' },
-              { id: 'settings', label: '⚙️ Settings' },
-            ] as const).map(t => (
+            {visibleTabs.map(t => (
               <button
-                key={t.id}
+                key={t.tabId}
                 onClick={() => {
-                  setTab(t.id);
+                  setTab(t.tabId as typeof tab);
                   if (adminToken) loadAll(adminToken).catch(() => {});
                 }}
                 className={`px-3 py-1.5 sm:py-2 rounded-xl font-display text-xs sm:text-sm font-bold cursor-pointer transition-all whitespace-nowrap ${
-                  tab === t.id
+                  tab === t.tabId
                     ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 border-2 border-white shadow'
                     : 'bg-white/10 text-white hover:bg-white/20'
                 }`}
@@ -1608,6 +1677,11 @@ export function AdminPanel({
                 {t.label}
               </button>
             ))}
+            {visibleTabs.length === 0 && (
+              <span className="px-3 py-1.5 text-xs font-bold text-amber-200">
+                🔒 No Admin Panel tabs assigned — use Staff Console below or ask Owner to grant tabs.
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2 shrink-0 flex-wrap">
@@ -1618,14 +1692,16 @@ export function AdminPanel({
               <Sparkles className="w-3.5 h-3.5 text-amber-300" />
               <span>What&apos;s New</span>
             </button>
-            <button
-              onClick={handleForceReloadAll}
-              disabled={reloadingAll}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display text-xs font-bold cursor-pointer whitespace-nowrap shadow"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${reloadingAll ? 'animate-spin' : ''}`} />
-              <span>Reload All Players</span>
-            </button>
+            {(hasAdminPerm('tab_world') || hasAdminPerm('tab_items') || hasAdminPerm('tab_settings')) && (
+              <button
+                onClick={handleForceReloadAll}
+                disabled={reloadingAll}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display text-xs font-bold cursor-pointer whitespace-nowrap shadow"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${reloadingAll ? 'animate-spin' : ''}`} />
+                <span>Reload All Players</span>
+              </button>
+            )}
             <button
               onClick={handleAdminLogout}
               className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-rose-700/80 hover:bg-rose-600 text-xs font-bold cursor-pointer whitespace-nowrap"
@@ -1650,34 +1726,39 @@ export function AdminPanel({
         )}
 
         {/* SLASH COMMAND CONSOLE */}
-        <form
-          onSubmit={handleRunCommand}
-          className="bg-slate-950/60 backdrop-blur-sm border border-amber-400/40 rounded-2xl p-3 space-y-1.5"
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-display font-bold text-amber-300 shrink-0">⚡ STAFF CONSOLE</span>
-            <input
-              type="text"
-              value={cmdInput}
-              onChange={e => setCmdInput(e.target.value)}
-              placeholder="Run command (e.g. /give-1001-crown-1, /addcoins-1001-500, /givetrust-1001-1, /alert-Hello!, /clear)..."
-              className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl bg-slate-900 border border-white/20 text-xs text-white font-mono"
-            />
-            <button
-              type="submit"
-              disabled={cmdBusy || !cmdInput.trim()}
-              className="px-4 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-display text-xs font-bold cursor-pointer disabled:opacity-50"
-            >
-              {cmdBusy ? 'Running...' : 'Execute'}
-            </button>
-          </div>
-          <div className="text-[10px] text-white/70 font-mono leading-relaxed">
-            /clear · /alert-text · /kick-id · /mute-id · /give-id-item-qty · /remove-id-item-qty · /rewipe-id · /addcoins-id-qty · /removecoins-id-qty · /adddiamonds-id-qty · /removediamonds-id-qty · /play · /gc-item · /givetrust-id-qty · /removetrust-id-qty · /givescam-id-qty · /removescam-id-qty
-          </div>
-        </form>
+        {hasConsoleCommands && (
+          <form
+            onSubmit={handleRunCommand}
+            className="bg-slate-950/60 backdrop-blur-sm border border-amber-400/40 rounded-2xl p-3 space-y-1.5"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-display font-bold text-amber-300 shrink-0">⚡ STAFF CONSOLE</span>
+              <input
+                type="text"
+                value={cmdInput}
+                onChange={e => setCmdInput(e.target.value)}
+                placeholder="Run command (e.g. /give-1001-crown-1, /addcoins-1001-500, /alert-Hello!, /clear)..."
+                className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl bg-slate-900 border border-white/20 text-xs text-white font-mono"
+              />
+              <button
+                type="submit"
+                disabled={cmdBusy || !cmdInput.trim()}
+                className="px-4 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-display text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                {cmdBusy ? 'Running...' : 'Execute'}
+              </button>
+            </div>
+            <div className="text-[10px] text-white/70 font-mono leading-relaxed">
+              Allowed:{' '}
+              {ADMIN_COMMAND_PERMISSIONS.filter(c => hasAdminPerm(c.key))
+                .map(c => c.command)
+                .join(' · ') || 'None'}
+            </div>
+          </form>
+        )}
 
         {/* TAB 1: DASHBOARD (STATS, COMPACT REGISTRATIONS, REPORTS & LIVE WORLD) */}
-        {tab === 'dashboard' && stats && (
+        {tab === 'dashboard' && hasAdminPerm('tab_dashboard') && stats && (
           <div className="space-y-4">
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
               <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 text-center">
@@ -1786,18 +1867,22 @@ export function AdminPanel({
                           <div className="text-white/85 mt-0.5">{r.reason}</div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            onClick={() => toggleBan(r.target)}
-                            className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 font-bold cursor-pointer"
-                          >
-                            Ban {r.target}
-                          </button>
-                          <button
-                            onClick={() => ipBanPlayer({ username: r.target, reason: `Report: ${r.reason}` })}
-                            className="px-2.5 py-1 rounded bg-rose-900 hover:bg-rose-800 border border-rose-400/50 font-bold cursor-pointer"
-                          >
-                            IP Ban
-                          </button>
+                          {hasAdminPerm('ban') && (
+                            <>
+                              <button
+                                onClick={() => toggleBan(r.target)}
+                                className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 font-bold cursor-pointer"
+                              >
+                                Ban {r.target}
+                              </button>
+                              <button
+                                onClick={() => ipBanPlayer({ username: r.target, reason: `Report: ${r.reason}` })}
+                                className="px-2.5 py-1 rounded bg-rose-900 hover:bg-rose-800 border border-rose-400/50 font-bold cursor-pointer"
+                              >
+                                IP Ban
+                              </button>
+                            </>
+                          )}
                           <button
                             onClick={() => resolveReport(r.id)}
                             className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 font-bold cursor-pointer"
@@ -1828,12 +1913,14 @@ export function AdminPanel({
                         <span className="font-bold">
                           {tr.username} ({tr.sectorId})
                         </span>
-                        <button
-                          onClick={() => kickPlayer(tr.username)}
-                          className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 font-bold cursor-pointer"
-                        >
-                          Kick
-                        </button>
+                        {hasAdminPerm('kick') && (
+                          <button
+                            onClick={() => kickPlayer(tr.username)}
+                            className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 font-bold cursor-pointer"
+                          >
+                            Kick
+                          </button>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -1861,7 +1948,7 @@ export function AdminPanel({
         )}
 
         {/* TAB 2: FULL PLAYERS, IP BANS & ACTIVITY CONTROL */}
-        {tab === 'players' && (
+        {tab === 'players' && hasAdminPerm('tab_players') && (
           <div className="space-y-3">
             <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2109,7 +2196,7 @@ export function AdminPanel({
         )}
 
         {/* TAB 2B: STUDIO — ADD 3-VARIANT SKINS, ACCESSORIES, BGS, OUTFIT OFFSETS & CASCADING DELETE */}
-        {tab === 'items' && (
+        {tab === 'items' && hasAdminPerm('tab_items') && (
           <div ref={itemsSectionRef} className="space-y-4">
             {/* 1-CLICK BUNDLE BACKUP BAR (PRESERVES ALL CUSTOM ITEMS + UPLOADED PNGS ACROSS REDEPLOYS) */}
             <div className="bg-slate-950/55 border border-amber-400/50 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3">
@@ -3111,7 +3198,7 @@ export function AdminPanel({
         )}
 
         {/* TAB 3: LIVE MARKETPLACE OFFERS & TRADE LOG */}
-        {tab === 'trades' && (
+        {tab === 'trades' && hasAdminPerm('tab_trades') && (
           <div className="space-y-4">
             {/* Live Marketplace Offers + Spectate */}
             <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
@@ -3244,7 +3331,7 @@ export function AdminPanel({
         )}
 
         {/* TAB 4: LEVEL BROWSER MODERATION (TOP RATED / HARDEST / DELETE) */}
-        {tab === 'levels' && (
+        {tab === 'levels' && hasAdminPerm('tab_levels') && (
           <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
             <h3 className="font-display text-base font-bold text-amber-300 flex items-center gap-2">
               <Layers className="w-4 h-4" /> CUSTOM LEVELS MODERATION ({adminLevels.length})
@@ -3312,7 +3399,7 @@ export function AdminPanel({
         )}
 
         {/* TAB 5: ROOMS, EVENTS, CLEAR CHAT & REPORTS */}
-        {tab === 'world' && (
+        {tab === 'world' && hasAdminPerm('tab_world') && (
           <div className="space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* Announcement + Clear Chat */}
@@ -3671,7 +3758,7 @@ export function AdminPanel({
         )}
 
         {/* TAB 4: SERVER SETTINGS & DATABASE */}
-        {tab === 'settings' && (
+        {tab === 'settings' && hasAdminPerm('tab_settings') && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
               <h3 className="font-display text-lg font-bold text-amber-300">Economy &amp; Server Controls</h3>
@@ -3848,26 +3935,30 @@ export function AdminPanel({
                 >
                   <Download className="w-4 h-4" /> Export JSON
                 </button>
-                <button
-                  onClick={importDb}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
-                >
-                  <Upload className="w-4 h-4" /> Import JSON
-                </button>
-                <button
-                  onClick={() => {
-                    if (confirmResetDb) {
-                      resetDb();
-                    } else {
-                      setConfirmResetDb(true);
-                    }
-                  }}
-                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-bold cursor-pointer ${
-                    confirmResetDb ? 'bg-red-600 ring-2 ring-white' : 'bg-rose-700'
-                  }`}
-                >
-                  <RotateCcw className="w-4 h-4" /> {confirmResetDb ? 'Click Again to Confirm Reset!' : 'Reset DB'}
-                </button>
+                {(isMasterSession || isSuperStaffRank(staffRank)) && (
+                  <>
+                    <button
+                      onClick={importDb}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
+                    >
+                      <Upload className="w-4 h-4" /> Import JSON
+                    </button>
+                    <button
+                      onClick={() => {
+                        if (confirmResetDb) {
+                          resetDb();
+                        } else {
+                          setConfirmResetDb(true);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-bold cursor-pointer ${
+                        confirmResetDb ? 'bg-red-600 ring-2 ring-white' : 'bg-rose-700'
+                      }`}
+                    >
+                      <RotateCcw className="w-4 h-4" /> {confirmResetDb ? 'Click Again to Confirm Reset!' : 'Reset DB'}
+                    </button>
+                  </>
+                )}
               </div>
               <div className="pt-2 border-t border-white/15 space-y-2">
                 <div className="text-xs font-bold text-emerald-300">
@@ -3961,7 +4052,7 @@ export function AdminPanel({
         )}
 
         {/* TAB: BOT MONITORING (SEPARATED LIVE LOGS & FLEET STATUS) */}
-        {tab === 'bot-monitor' && adminToken && (
+        {tab === 'bot-monitor' && hasAdminPerm('tab_bot_monitor') && adminToken && (
           <BotMonitoringTab
             adminToken={adminToken}
             botsState={botsState}
@@ -3971,7 +4062,7 @@ export function AdminPanel({
         )}
 
         {/* TAB: MARKETPLACE BOT (SEPARATED PRICING, CATEGORIES & COMMANDS) */}
-        {tab === 'market-bot' && adminToken && (
+        {tab === 'market-bot' && hasAdminPerm('tab_market_bot') && adminToken && (
           <MarketBotTab
             adminToken={adminToken}
             botsState={botsState}
@@ -3982,7 +4073,7 @@ export function AdminPanel({
         )}
 
         {/* TAB: MINIGAMES 5 BOTS (SEPARATED ROOM BOTS & STAKE MATCHING) */}
-        {tab === 'minigame-bots' && adminToken && (
+        {tab === 'minigame-bots' && hasAdminPerm('tab_minigame_bots') && adminToken && (
           <MiniGameBotsTab
             adminToken={adminToken}
             botsState={botsState}
@@ -4059,21 +4150,22 @@ export function AdminPanel({
                 <label className="text-slate-400">Rank</label>
                 <select
                   value={editing.rank}
-                  onChange={e => setEditing({ ...editing, rank: e.target.value as UserRank })}
-                  disabled={!isMasterSession && !isSuperStaffRank(staffRank) && isStaffRank(editing.rank)}
+                  onChange={e => {
+                    const nextRank = e.target.value as UserRank;
+                    setEditing({
+                      ...editing,
+                      rank: nextRank,
+                      adminPermissions: [...(DEFAULT_RANK_PERMISSION_PRESETS[nextRank] || [])],
+                    });
+                  }}
+                  disabled={!isMasterSession && !isSuperStaffRank(staffRank)}
                   className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white disabled:opacity-60"
                 >
-                  <option value="player">Player</option>
-                  <option value="vip">VIP</option>
-                  {(isMasterSession || isSuperStaffRank(staffRank) || editing.rank === 'admin') && (
-                    <option value="admin">Admin</option>
-                  )}
-                  {(isMasterSession || isSuperStaffRank(staffRank) || editing.rank === 'developer') && (
-                    <option value="developer">Developer</option>
-                  )}
-                  {(isMasterSession || isSuperStaffRank(staffRank) || editing.rank === 'owner') && (
-                    <option value="owner">Owner</option>
-                  )}
+                  {ALL_USER_RANKS.map(r => (
+                    <option key={r.value} value={r.value}>
+                      {r.label}
+                    </option>
+                  ))}
                 </select>
               </div>
               <div>
@@ -4116,11 +4208,17 @@ export function AdminPanel({
               </div>
             </div>
 
-            {editing.rank === 'admin' && (isMasterSession || isSuperStaffRank(staffRank)) && (
-              <div className="rounded-xl bg-slate-950 border border-indigo-400/50 p-3 space-y-2 text-xs">
+            {editing.rank === 'owner' && (isMasterSession || isSuperStaffRank(staffRank)) && (
+              <div className="rounded-xl bg-amber-950/50 border border-amber-400/50 p-3 text-xs text-amber-200 font-bold">
+                👑 OWNER rank has full unrestricted access to every Admin Panel tab and all slash commands automatically.
+              </div>
+            )}
+
+            {editing.rank !== 'owner' && (isMasterSession || isSuperStaffRank(staffRank)) && (
+              <div className="rounded-xl bg-slate-950 border border-indigo-400/50 p-3 space-y-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-display font-bold text-indigo-300">
-                    🛡️ Granular Admin Commands &amp; Panel Access
+                    🛡️ Custom Admin Panel Tabs &amp; Commands ({editing.rank.toUpperCase()})
                   </span>
                   <div className="flex flex-wrap gap-1 text-[10px]">
                     <button
@@ -4128,19 +4226,19 @@ export function AdminPanel({
                       onClick={() =>
                         setEditing({
                           ...editing,
-                          adminPermissions: ['clear', 'alert', 'kick', 'mute', 'ban', 'trust', 'scam'],
+                          adminPermissions: [...(DEFAULT_RANK_PERMISSION_PRESETS[editing.rank] || [])],
                         })
                       }
                       className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-600 font-bold cursor-pointer"
                     >
-                      Mod Preset
+                      Preset ({editing.rank})
                     </button>
                     <button
                       type="button"
                       onClick={() =>
                         setEditing({
                           ...editing,
-                          adminPermissions: ADMIN_COMMAND_PERMISSIONS.map(p => p.key),
+                          adminPermissions: [...ALL_ADMIN_PERMISSION_KEYS],
                         })
                       }
                       className="px-2 py-0.5 rounded bg-emerald-700 hover:bg-emerald-600 font-bold cursor-pointer"
@@ -4156,36 +4254,87 @@ export function AdminPanel({
                     </button>
                   </div>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-48 overflow-y-auto game-scroll pr-1">
-                  {ADMIN_COMMAND_PERMISSIONS.map(perm => {
-                    const checked = (editing.adminPermissions || []).includes(perm.key);
-                    return (
-                      <label
-                        key={perm.key}
-                        className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${
-                          checked
-                            ? 'bg-indigo-950/70 border-indigo-400/60 text-white'
-                            : 'bg-slate-900 border-white/10 text-slate-300'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={e => {
-                            const cur = new Set(editing.adminPermissions || []);
-                            if (e.target.checked) cur.add(perm.key);
-                            else cur.delete(perm.key);
-                            setEditing({ ...editing, adminPermissions: Array.from(cur) });
-                          }}
-                          className="mt-0.5 accent-amber-400"
-                        />
-                        <div className="min-w-0">
-                          <div className="font-bold text-[11px]">{perm.label}</div>
-                          <div className="text-[10px] text-slate-400 font-mono truncate">{perm.command}</div>
-                        </div>
-                      </label>
-                    );
-                  })}
+
+                {/* 1. Admin Panel Tabs Access */}
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-display font-bold text-amber-300 uppercase tracking-wide">
+                    1. Admin Panel Tabs Access
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto game-scroll pr-1">
+                    {ADMIN_PANEL_TAB_PERMISSIONS.map(tp => {
+                      const checked = (editing.adminPermissions || []).includes(tp.key);
+                      return (
+                        <label
+                          key={tp.key}
+                          className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${
+                            checked
+                              ? 'bg-amber-950/60 border-amber-400/60 text-white'
+                              : 'bg-slate-900 border-white/10 text-slate-300'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={e => {
+                              const cur = new Set(editing.adminPermissions || []);
+                              if (e.target.checked) {
+                                cur.add(tp.key);
+                                cur.add('admin_panel');
+                              } else {
+                                cur.delete(tp.key);
+                                const hasAnyTab = ADMIN_PANEL_TAB_PERMISSIONS.some(t => cur.has(t.key));
+                                if (!hasAnyTab) cur.delete('admin_panel');
+                              }
+                              setEditing({ ...editing, adminPermissions: Array.from(cur) });
+                            }}
+                            className="mt-0.5 accent-amber-400"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-bold text-[11px]">{tp.label}</div>
+                            <div className="text-[10px] text-slate-400 truncate">{tp.desc}</div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 2. Slash Commands & Moderation Powers */}
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-display font-bold text-sky-300 uppercase tracking-wide">
+                    2. Slash Commands &amp; Moderation Powers
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto game-scroll pr-1">
+                    {ADMIN_COMMAND_PERMISSIONS.map(perm => {
+                      const checked = (editing.adminPermissions || []).includes(perm.key);
+                      return (
+                        <label
+                          key={perm.key}
+                          className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${
+                            checked
+                              ? 'bg-indigo-950/70 border-indigo-400/60 text-white'
+                              : 'bg-slate-900 border-white/10 text-slate-300'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={e => {
+                              const cur = new Set(editing.adminPermissions || []);
+                              if (e.target.checked) cur.add(perm.key);
+                              else cur.delete(perm.key);
+                              setEditing({ ...editing, adminPermissions: Array.from(cur) });
+                            }}
+                            className="mt-0.5 accent-amber-400"
+                          />
+                          <div className="min-w-0">
+                            <div className="font-bold text-[11px]">{perm.label}</div>
+                            <div className="text-[10px] text-slate-400 font-mono truncate">{perm.command}</div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             )}

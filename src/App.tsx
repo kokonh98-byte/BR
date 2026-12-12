@@ -443,6 +443,7 @@ export default function App() {
       <AdminPanel
         playerToken={token}
         userRank={user?.rank}
+        userPermissions={user?.adminPermissions}
         adminSession={activeAdminSession}
         onAdminSessionChange={next => setAdminSession(next)}
         onAdminActivity={() =>

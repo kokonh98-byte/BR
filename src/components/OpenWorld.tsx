@@ -24,6 +24,7 @@ import {
   getUserOwnedTradeableItems,
 } from '../data/catalog';
 import {
+  hasAnyCommandPermission,
   hasStaffPermission,
   isStaffRank,
   type AtmLockStatus,
@@ -2301,7 +2302,7 @@ export function OpenWorld({
             </button>
           </div>
 
-          {isStaffRank(user.rank) && selectedPlayer.username !== user.username && (
+          {(isStaffRank(user.rank) || hasAnyCommandPermission(user)) && selectedPlayer.username !== user.username && (
             <div className="pt-2 border-t border-white/15 space-y-2 text-[11px]">
               <div className="flex items-center justify-between text-amber-300 font-display font-bold uppercase tracking-wide">
                 <span>⚡ Staff Controls</span>

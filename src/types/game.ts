@@ -91,10 +91,54 @@ export interface LoginHistoryEntry {
   userAgent?: string;
 }
 
-export type StaffRank = 'admin' | 'developer' | 'owner';
-export type UserRank = 'player' | 'vip' | StaffRank;
+export type StaffRank = 'helper' | 'moderator' | 'co-admin' | 'admin' | 'developer' | 'owner';
+export type UserRank = 'player' | 'donator' | 'vip' | 'vip+' | StaffRank;
+
+export const ALL_USER_RANKS: Array<{ value: UserRank; label: string; isStaff: boolean }> = [
+  { value: 'owner', label: 'Owner', isStaff: true },
+  { value: 'developer', label: 'Developer', isStaff: true },
+  { value: 'admin', label: 'Admin', isStaff: true },
+  { value: 'co-admin', label: 'Co-Admin', isStaff: true },
+  { value: 'moderator', label: 'Moderator', isStaff: true },
+  { value: 'helper', label: 'Helper', isStaff: true },
+  { value: 'donator', label: 'Donator', isStaff: false },
+  { value: 'vip+', label: 'VIP+', isStaff: false },
+  { value: 'vip', label: 'VIP', isStaff: false },
+  { value: 'player', label: 'Player', isStaff: false },
+];
+
+export const RANK_POWER: Record<UserRank, number> = {
+  owner: 100,
+  developer: 80,
+  admin: 60,
+  'co-admin': 50,
+  moderator: 40,
+  helper: 30,
+  donator: 20,
+  'vip+': 15,
+  vip: 10,
+  player: 0,
+};
+
+export function getRankPower(rank?: string | null): number {
+  const key = String(rank || 'player').toLowerCase() as UserRank;
+  return RANK_POWER[key] ?? 0;
+}
+
+export type AdminTabPermission =
+  | 'tab_dashboard'
+  | 'tab_players'
+  | 'tab_items'
+  | 'tab_trades'
+  | 'tab_levels'
+  | 'tab_world'
+  | 'tab_bot_monitor'
+  | 'tab_market_bot'
+  | 'tab_minigame_bots'
+  | 'tab_settings';
 
 export type AdminCommandPermission =
+  | AdminTabPermission
   | 'clear'
   | 'alert'
   | 'kick'
@@ -113,18 +157,35 @@ export type AdminCommandPermission =
   | 'scam'
   | 'admin_panel';
 
+export const ADMIN_PANEL_TAB_PERMISSIONS: Array<{
+  key: AdminTabPermission;
+  tabId: string;
+  label: string;
+  desc: string;
+}> = [
+  { key: 'tab_dashboard', tabId: 'dashboard', label: '🏠 Dashboard', desc: 'Stats, Recent Registrations & Reports' },
+  { key: 'tab_players', tabId: 'players', label: '👥 Players', desc: 'Search players, view IPs, edit & moderate' },
+  { key: 'tab_items', tabId: 'items', label: '🎨 Items, Skins & Offsets', desc: 'Create items/skins, sprites & offsets' },
+  { key: 'tab_trades', tabId: 'trades', label: '🏪 Marketplace', desc: 'Spectate offers, trade logs & match logs' },
+  { key: 'tab_levels', tabId: 'levels', label: '🗺️ Levels', desc: 'Manage Top Rated, Hardest & custom levels' },
+  { key: 'tab_world', tabId: 'world', label: '🌐 World & Rooms', desc: 'Room/station locks, room bans & alerts' },
+  { key: 'tab_bot_monitor', tabId: 'bot-monitor', label: '📡 Bot Monitoring', desc: 'View live bot logs & analytics' },
+  { key: 'tab_market_bot', tabId: 'market-bot', label: '🤖 Market Bot', desc: 'Configure Marketplace Bot settings & inventory' },
+  { key: 'tab_minigame_bots', tabId: 'minigame-bots', label: '🎮 MiniGame Bots', desc: 'Configure 5 MiniGame Bot settings' },
+  { key: 'tab_settings', tabId: 'settings', label: '⚙️ Settings', desc: 'Server rates, DB backup & Supabase sync' },
+];
+
 export const ADMIN_COMMAND_PERMISSIONS: Array<{
   key: AdminCommandPermission;
   label: string;
   command: string;
   desc: string;
 }> = [
-  { key: 'admin_panel', label: 'Admin Panel Access', command: 'Panel', desc: 'Can sign into the Admin Panel' },
   { key: 'clear', label: 'Clear Chats', command: '/clear', desc: 'Clear all live chat logs' },
   { key: 'alert', label: 'Global Alert', command: '/alert-<msg>', desc: 'Broadcast server-wide announcements' },
   { key: 'kick', label: 'Kick Players', command: '/kick', desc: 'Kick online players from the server' },
   { key: 'mute', label: 'Mute / Unmute', command: '/mute', desc: 'Mute or unmute players in chat' },
-  { key: 'ban', label: 'Ban Players', command: 'Ban', desc: 'Ban players by account or IP' },
+  { key: 'ban', label: 'Ban Players', command: 'Ban / IP Ban', desc: 'Ban players by account, IP, or room' },
   { key: 'give', label: 'Give Items', command: '/give-id-item-qty', desc: 'Grant skins, outfits, dogs, or backgrounds' },
   { key: 'remove', label: 'Remove Items', command: '/remove-id-item-qty', desc: 'Remove items from a player inventory' },
   { key: 'rewipe', label: 'Rewipe Account', command: '/rewipe-id', desc: 'Reset a player account progress & inventory' },
@@ -138,12 +199,71 @@ export const ADMIN_COMMAND_PERMISSIONS: Array<{
   { key: 'scam', label: 'Scam Points', command: '/givescam /removescam', desc: 'Give or remove player scam reports' },
 ];
 
+export const ALL_ADMIN_PERMISSION_KEYS: AdminCommandPermission[] = [
+  'admin_panel',
+  ...ADMIN_PANEL_TAB_PERMISSIONS.map(t => t.key),
+  ...ADMIN_COMMAND_PERMISSIONS.map(c => c.key),
+];
+
+export const DEFAULT_RANK_PERMISSION_PRESETS: Record<UserRank, AdminCommandPermission[]> = {
+  owner: [...ALL_ADMIN_PERMISSION_KEYS],
+  developer: [...ALL_ADMIN_PERMISSION_KEYS],
+  admin: [
+    'admin_panel',
+    'tab_dashboard',
+    'tab_players',
+    'tab_trades',
+    'tab_levels',
+    'tab_world',
+    'clear',
+    'alert',
+    'kick',
+    'mute',
+    'ban',
+    'play',
+    'gc',
+    'trust',
+    'scam',
+  ],
+  'co-admin': [
+    'admin_panel',
+    'tab_dashboard',
+    'tab_players',
+    'tab_world',
+    'clear',
+    'alert',
+    'kick',
+    'mute',
+    'ban',
+    'play',
+    'trust',
+    'scam',
+  ],
+  moderator: ['admin_panel', 'tab_dashboard', 'tab_players', 'clear', 'alert', 'kick', 'mute', 'ban', 'trust', 'scam'],
+  helper: ['admin_panel', 'tab_dashboard', 'clear', 'mute', 'kick'],
+  donator: [],
+  'vip+': [],
+  vip: [],
+  player: [],
+};
+
 export function isStaffRank(rank?: string | null): rank is StaffRank {
-  return rank === 'admin' || rank === 'developer' || rank === 'owner';
+  return (
+    rank === 'helper' ||
+    rank === 'moderator' ||
+    rank === 'co-admin' ||
+    rank === 'admin' ||
+    rank === 'developer' ||
+    rank === 'owner'
+  );
+}
+
+export function isVipOrAboveRank(rank?: string | null): boolean {
+  return rank === 'donator' || rank === 'vip' || rank === 'vip+' || isStaffRank(rank);
 }
 
 export function isSuperStaffRank(rank?: string | null): boolean {
-  return rank === 'developer' || rank === 'owner';
+  return rank === 'owner';
 }
 
 export function hasStaffPermission(
@@ -151,9 +271,28 @@ export function hasStaffPermission(
   perm: AdminCommandPermission
 ): boolean {
   if (!user) return false;
-  if (isSuperStaffRank(user.rank)) return true;
-  if (user.rank !== 'admin') return false;
+  if (user.rank === 'owner') return true;
   return Array.isArray(user.adminPermissions) && user.adminPermissions.includes(perm);
+}
+
+export function canEnterAdminPanel(
+  user: { rank?: string | null; adminPermissions?: AdminCommandPermission[] } | null | undefined
+): boolean {
+  if (!user) return false;
+  if (user.rank === 'owner') return true;
+  if (!Array.isArray(user.adminPermissions) || user.adminPermissions.length === 0) return false;
+  return user.adminPermissions.some(p => p === 'admin_panel' || p.startsWith('tab_'));
+}
+
+export function hasAnyCommandPermission(
+  user: { rank?: string | null; adminPermissions?: AdminCommandPermission[] } | null | undefined
+): boolean {
+  if (!user) return false;
+  if (user.rank === 'owner') return true;
+  return (
+    Array.isArray(user.adminPermissions) &&
+    user.adminPermissions.some(p => p !== 'admin_panel' && !p.startsWith('tab_'))
+  );
 }
 
 export interface UserProfile {

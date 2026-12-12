@@ -1015,33 +1015,37 @@ export function paintPlayerBadgeCanvas(
   }
 
   // Username pill (bottom band)
-  const rankTag =
-    opts.rank === 'owner'
-      ? '[OWNER] '
-      : opts.rank === 'developer'
-        ? '[DEV] '
-        : opts.rank === 'admin'
-          ? '[ADMIN] '
-          : opts.rank === 'vip'
-            ? '[VIP] '
-            : '';
+  const rankTagMap: Record<string, string> = {
+    owner: '[OWNER] ',
+    developer: '[DEV] ',
+    admin: '[ADMIN] ',
+    'co-admin': '[CO-ADMIN] ',
+    moderator: '[MOD] ',
+    helper: '[HELPER] ',
+    donator: '[DONATOR] ',
+    'vip+': '[VIP+] ',
+    vip: '[VIP] ',
+  };
+  const rankStrokeMap: Record<string, string> = {
+    owner: '#f59e0b',
+    developer: '#22d3ee',
+    admin: '#f43f5e',
+    'co-admin': '#fb923c',
+    moderator: '#38bdf8',
+    helper: '#34d399',
+    donator: '#f472b6',
+    'vip+': '#fde047',
+    vip: '#eab308',
+    legend: '#eab308',
+  };
+  const rankTag = rankTagMap[opts.rank || 'player'] || '';
   const baseName = `${rankTag}${opts.username}`;
   const nameText = opts.emote ? `${opts.emote} ${baseName}` : baseName;
   ctx.font = 'bold 22px Plus Jakarta Sans, sans-serif';
   const tw = Math.min(w - 24, ctx.measureText(nameText).width + 36);
   const pillY = 92;
   ctx.fillStyle = opts.isSelf ? 'rgba(14, 116, 144, 0.95)' : 'rgba(15, 23, 42, 0.92)';
-  ctx.strokeStyle = opts.isSelf
-    ? '#bae6fd'
-    : opts.rank === 'owner'
-      ? '#f59e0b'
-      : opts.rank === 'developer'
-        ? '#22d3ee'
-        : opts.rank === 'admin'
-          ? '#f43f5e'
-          : opts.rank === 'vip' || opts.rank === 'legend'
-            ? '#eab308'
-            : '#475569';
+  ctx.strokeStyle = opts.isSelf ? '#bae6fd' : rankStrokeMap[opts.rank || 'player'] || '#475569';
   ctx.lineWidth = 2.5;
   ctx.beginPath();
   ctx.roundRect((w - tw) / 2, pillY, tw, 38, 18);

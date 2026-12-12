@@ -48,6 +48,9 @@ import {
 } from '../src/data/catalog.ts';
 import {
   ADMIN_COMMAND_PERMISSIONS,
+  ALL_ADMIN_PERMISSION_KEYS,
+  ALL_USER_RANKS,
+  canEnterAdminPanel,
   hasStaffPermission,
   isStaffRank,
   isSuperStaffRank,
@@ -90,8 +93,8 @@ import {
   type UserRank,
 } from '../src/types/game.ts';
 
-const VALID_ADMIN_PERM_SET = new Set<AdminCommandPermission>(ADMIN_COMMAND_PERMISSIONS.map(p => p.key));
-const VALID_USER_RANKS: UserRank[] = ['player', 'vip', 'admin', 'developer', 'owner'];
+const VALID_ADMIN_PERM_SET = new Set<AdminCommandPermission>(ALL_ADMIN_PERMISSION_KEYS);
+const VALID_USER_RANKS: UserRank[] = ALL_USER_RANKS.map(r => r.value);
 
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
@@ -3538,10 +3541,10 @@ export const store = {
       token,
       actor: cleanActor,
       rank: 'owner' as UserRank,
-      permissions: ADMIN_COMMAND_PERMISSIONS.map(p => p.key),
+      permissions: [...ALL_ADMIN_PERMISSION_KEYS],
       isMaster: true,
       idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
-      user: { username: 'ADMIN', role: 'owner', actor: cleanActor, permissions: ADMIN_COMMAND_PERMISSIONS.map(p => p.key), isMaster: true },
+      user: { username: 'ADMIN', role: 'owner', actor: cleanActor, permissions: [...ALL_ADMIN_PERMISSION_KEYS], isMaster: true },
     };
   },
 
@@ -3575,10 +3578,10 @@ export const store = {
       token,
       actor: cleanActor,
       rank: 'owner' as UserRank,
-      permissions: ADMIN_COMMAND_PERMISSIONS.map(p => p.key),
+      permissions: [...ALL_ADMIN_PERMISSION_KEYS],
       isMaster: true,
       idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
-      user: { username: 'ADMIN', role: 'owner', actor: cleanActor, permissions: ADMIN_COMMAND_PERMISSIONS.map(p => p.key), isMaster: true },
+      user: { username: 'ADMIN', role: 'owner', actor: cleanActor, permissions: [...ALL_ADMIN_PERMISSION_KEYS], isMaster: true },
     };
   },
 
@@ -3588,7 +3591,7 @@ export const store = {
       return { error: 'Valid player session required.' };
     }
     ensureUserShape(u);
-    if (!isSuperStaffRank(u.rank) && !(u.rank === 'admin' && hasStaffPermission(u, 'admin_panel'))) {
+    if (!canEnterAdminPanel(u)) {
       return { error: 'Your account does not have Admin Panel access permission.' };
     }
     const now = Date.now();
@@ -3602,7 +3605,7 @@ export const store = {
       expires: now + ADMIN_IDLE_TIMEOUT_MS,
     };
     const permissions = isSuperStaffRank(u.rank)
-      ? ADMIN_COMMAND_PERMISSIONS.map(p => p.key)
+      ? [...ALL_ADMIN_PERMISSION_KEYS]
       : [...(u.adminPermissions || [])];
     this.recordAdminAudit('admin.staff_login', u.username, `${u.rank.toUpperCase()} ${u.username} signed into Admin Panel`);
     save(true);
@@ -3641,11 +3644,11 @@ export const store = {
       const u = db.users[s.staffUsername.toLowerCase()];
       if (!u || u.banned || u.isBot) return null;
       ensureUserShape(u);
-      if (!isSuperStaffRank(u.rank) && !(u.rank === 'admin' && hasStaffPermission(u, 'admin_panel'))) {
+      if (!canEnterAdminPanel(u)) {
         return null;
       }
       const permissions = isSuperStaffRank(u.rank)
-        ? ADMIN_COMMAND_PERMISSIONS.map(p => p.key)
+        ? [...ALL_ADMIN_PERMISSION_KEYS]
         : [...(u.adminPermissions || [])];
       return {
         username: 'ADMIN',
@@ -3664,7 +3667,7 @@ export const store = {
       role: 'owner' as UserRank,
       rank: 'owner' as UserRank,
       actor,
-      permissions: ADMIN_COMMAND_PERMISSIONS.map(p => p.key),
+      permissions: [...ALL_ADMIN_PERMISSION_KEYS],
       isMaster: true,
       expiresAt: s.expires,
     };
@@ -4112,8 +4115,10 @@ export const store = {
     ensureUserShape(u);
     if (rank && VALID_USER_RANKS.includes(rank)) {
       u.rank = rank;
-      if (rank === 'player' || rank === 'vip') {
+      if (rank === 'player' && adminPermissions === undefined) {
         u.adminPermissions = [];
+      } else if (rank === 'owner' && adminPermissions === undefined) {
+        u.adminPermissions = [...ALL_ADMIN_PERMISSION_KEYS];
       }
     }
     if (Array.isArray(adminPermissions)) {

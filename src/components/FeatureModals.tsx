@@ -1,0 +1,345 @@
+import { useState } from 'react';
+import { Award, Lock, ShieldAlert, X } from 'lucide-react';
+import { ACHIEVEMENTS } from '../data/catalog';
+import type { OutfitCategory, UserProfile } from '../types/game';
+import { apiFetch } from '../utils/api';
+import { sound } from '../utils/sound';
+import { ItemThumb, SkinThumb } from './CharacterPreview';
+import { DailyCheckInModal } from './DailyCheckInModal';
+import type { ActiveModal } from './MainMenu';
+
+interface FeatureModalsProps {
+  modal: Exclude<ActiveModal, null | 'friends' | 'shop' | 'leaderboard' | 'missions' | 'profile'>;
+  user: UserProfile;
+  token: string;
+  onUserUpdate: (u: UserProfile) => void;
+  onClose: () => void;
+  onLogout: () => void;
+  onOpenAdmin: () => void;
+}
+
+export function FeatureModals({
+  modal,
+  user,
+  token,
+  onUserUpdate,
+  onClose,
+  onLogout,
+  onOpenAdmin,
+}: FeatureModalsProps) {
+  const [packReward, setPackReward] = useState<{
+    kind: string;
+    id: string;
+    name: string;
+    rarity: string;
+    duplicate: boolean;
+    bonusGold: number;
+    bonusPowerUp: string;
+  } | null>(null);
+  const [reportTarget, setReportTarget] = useState('');
+  const [reportReason, setReportReason] = useState('');
+  const [msg, setMsg] = useState('');
+
+  if (modal === 'streak') {
+    return (
+      <DailyCheckInModal
+        user={user}
+        token={token}
+        onUserUpdate={onUserUpdate}
+        onClose={onClose}
+      />
+    );
+  }
+
+  function flash(text: string) {
+    setMsg(text);
+    window.setTimeout(() => setMsg(prev => (prev === text ? '' : prev)), 2600);
+  }
+
+  async function handleOpenPack() {
+    try {
+      const res = await apiFetch<{
+        user: UserProfile;
+        reward: {
+          kind: string;
+          id: string;
+          name: string;
+          rarity: string;
+          duplicate: boolean;
+          bonusGold: number;
+          bonusPowerUp: string;
+        };
+      }>('/api/pack/open', {
+        method: 'POST',
+        token,
+      });
+      sound.powerup();
+      onUserUpdate(res.user);
+      setPackReward(res.reward);
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'No packs to open');
+    }
+  }
+
+
+  async function handleSubmitReport(e: React.FormEvent) {
+    e.preventDefault();
+    try {
+      await apiFetch('/api/report-player', {
+        method: 'POST',
+        token,
+        body: { target: reportTarget, reason: reportReason },
+      });
+      sound.click();
+      setReportTarget('');
+      setReportReason('');
+      flash('Report submitted to moderators.');
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'Failed to submit report');
+    }
+  }
+
+  const headerTitle: Record<Exclude<typeof modal, 'streak'>, string> = {
+    packs: 'Mystery Packs',
+    achievements: `Achievements (${user.achievements.length} / 31)`,
+    report: 'Report Player',
+    settings: 'Game Settings',
+  };
+
+  return (
+    <div className="fixed inset-0 z-40 bg-black/60 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-6">
+      <div className="w-full max-w-[680px] max-h-[92dvh] flex flex-col rounded-2xl bg-slate-900 border-[4px] border-amber-400 text-white shadow-2xl overflow-hidden">
+        {/* Header */}
+        <div className="bg-gradient-to-b from-slate-800 to-slate-900 border-b-2 border-slate-700 px-5 py-3 flex items-center justify-between">
+          <h2 className="font-display text-2xl font-bold text-amber-300">{headerTitle[modal]}</h2>
+          <button
+            onClick={() => { sound.click(); onClose(); }}
+            className="arcade-btn w-8 h-8 rounded-full bg-red-600 border-2 border-slate-950 text-white flex items-center justify-center cursor-pointer"
+          >
+            <X className="w-4 h-4 stroke-[3]" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 game-scroll">
+          {msg && (
+            <div className="px-4 py-2 rounded-xl bg-emerald-500/20 border border-emerald-400 text-emerald-300 text-xs font-bold text-center">
+              {msg}
+            </div>
+          )}
+
+          {/* MYSTERY PACKS (Open owned packs, Real-Money Store Coming Soon) */}
+          {modal === 'packs' && (
+            <div className="space-y-4">
+              <div className="rounded-2xl bg-gradient-to-br from-purple-900/70 to-indigo-950 border-2 border-purple-400 p-5 text-center">
+                <div className="text-5xl mb-2">📦</div>
+                <div className="font-display text-xl font-bold">
+                  Owned Mystery Packs: <span className="font-num text-amber-300">{user.packs}</span>
+                </div>
+                <p className="text-xs text-purple-200 mt-1 mb-4">
+                  Each pack guarantees a random Skin or Outfit item + 1 bonus PowerUp!
+                </p>
+                <button
+                  onClick={handleOpenPack}
+                  disabled={user.packs <= 0}
+                  className="arcade-btn px-7 py-2.5 rounded-xl bg-gradient-to-b from-amber-300 to-amber-500 border-2 border-slate-950 text-slate-950 font-display text-lg font-bold cursor-pointer disabled:opacity-45"
+                >
+                  {user.packs > 0 ? 'Open 1 Pack' : 'No Packs in Inventory'}
+                </button>
+              </div>
+
+              {packReward && (
+                <div className="rounded-2xl bg-slate-800 border-2 border-amber-400 p-4 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-3">
+                    {packReward.kind === 'skin' ? (
+                      <SkinThumb skinId={packReward.id} size={48} />
+                    ) : (
+                      <ItemThumb category={packReward.kind as OutfitCategory} itemId={packReward.id} size={46} />
+                    )}
+                    <div>
+                      <div className="font-display text-lg font-bold text-amber-300">{packReward.name}</div>
+                      <div className="text-xs text-slate-300 capitalize">
+                        {packReward.rarity} {packReward.kind} · +1 {packReward.bonusPowerUp}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-xs font-bold text-emerald-400 shrink-0">
+                    {packReward.duplicate ? `Duplicate! +${packReward.bonusGold} 🪙` : 'NEW UNLOCK!'}
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-xl bg-slate-950/75 border border-purple-500/40 px-3.5 py-2.5 text-center text-xs font-bold text-purple-200">
+                Mystery Packs cannot be purchased with in-game coins. Earn packs from Admin events or the upcoming Real-Money Store!
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="rounded-xl bg-slate-800/80 border border-slate-700 p-4 flex flex-col justify-between gap-3 opacity-85">
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <span className="font-display text-lg font-bold">Starter Crate (1x)</span>
+                      <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-extrabold text-amber-300 uppercase">
+                        Coming Soon
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-400 mt-1">Premium Mystery Pack via Real-Money Store</div>
+                  </div>
+                  <button
+                    disabled
+                    className="w-full py-2 rounded-lg bg-slate-700 text-slate-300 font-display font-bold text-sm cursor-not-allowed"
+                  >
+                    Real-Money Store · $1.99 (Coming Soon)
+                  </button>
+                </div>
+
+                <div className="rounded-xl bg-slate-800/80 border border-slate-700 p-4 flex flex-col justify-between gap-3 opacity-85">
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <span className="font-display text-lg font-bold">Ultra Crate Bundle (3x)</span>
+                      <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-extrabold text-amber-300 uppercase">
+                        Coming Soon
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-400 mt-1">Triple pack value + VIP boost bonus</div>
+                  </div>
+                  <button
+                    disabled
+                    className="w-full py-2 rounded-lg bg-slate-700 text-slate-300 font-display font-bold text-sm cursor-not-allowed"
+                  >
+                    Real-Money Store · $4.99 (Coming Soon)
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+
+          {/* ACHIEVEMENTS */}
+          {modal === 'achievements' && (
+            <div className="space-y-2">
+              {ACHIEVEMENTS.map(a => {
+                const earned = user.achievements.includes(a.id);
+                return (
+                  <div
+                    key={a.id}
+                    className={`flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 border ${
+                      earned
+                        ? 'bg-emerald-950/50 border-emerald-500/60'
+                        : 'bg-slate-800/70 border-slate-700 opacity-80'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3">
+                      <div
+                        className={`w-9 h-9 rounded-lg flex items-center justify-center ${
+                          earned ? 'bg-amber-400 text-slate-950' : 'bg-slate-700 text-slate-400'
+                        }`}
+                      >
+                        {earned ? <Award className="w-5 h-5" /> : <Lock className="w-4 h-4" />}
+                      </div>
+                      <div>
+                        <div className="font-display text-sm font-bold">{a.name}</div>
+                        <div className="text-xs text-slate-300">{a.desc}</div>
+                      </div>
+                    </div>
+                    <div className="text-right font-num text-xs font-bold shrink-0">
+                      <div className="text-amber-300">+{a.rewardGold} 🪙</div>
+                      <div className="text-lime-400">+{a.rewardXp} XP</div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+
+          {/* REPORT PLAYER */}
+          {modal === 'report' && (
+            <form onSubmit={handleSubmitReport} className="space-y-3">
+              <div className="flex items-center gap-2 text-xs text-slate-300 bg-slate-800 p-3 rounded-xl">
+                <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0" />
+                <span>Report abusive usernames or suspicious behavior to moderators.</span>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-300 mb-1">Player Username</label>
+                <input
+                  type="text"
+                  required
+                  value={reportTarget}
+                  onChange={e => setReportTarget(e.target.value)}
+                  placeholder="Enter username"
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-300 mb-1">Reason</label>
+                <textarea
+                  rows={3}
+                  required
+                  value={reportReason}
+                  onChange={e => setReportReason(e.target.value)}
+                  placeholder="Describe the issue..."
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm text-white"
+                />
+              </div>
+              <button
+                type="submit"
+                className="arcade-btn w-full py-2.5 rounded-xl bg-rose-600 font-display font-bold text-base cursor-pointer"
+              >
+                Submit Report
+              </button>
+            </form>
+          )}
+
+          {/* SETTINGS */}
+          {modal === 'settings' && (
+            <div className="space-y-3">
+              <div className="rounded-xl bg-slate-800 border border-slate-700 p-4 flex items-center justify-between">
+                <div>
+                  <div className="font-display font-bold">Signed in as {user.username}</div>
+                  <div className="text-xs text-slate-400">
+                    {user.isGuest ? 'Guest session' : 'Registered account'} · Level {user.level} · 🔥 {user.loginStreak || 1}d streak
+                  </div>
+                </div>
+                <button
+                  onClick={() => { sound.click(); onLogout(); }}
+                  className="arcade-btn px-4 py-2 rounded-lg bg-rose-600 text-xs font-bold cursor-pointer"
+                >
+                  Log Out
+                </button>
+              </div>
+
+              <div className="rounded-xl bg-slate-800 border border-slate-700 p-4 flex items-center justify-between">
+                <div>
+                  <div className="font-display font-bold">Fullscreen Mode</div>
+                  <div className="text-xs text-slate-400">Toggle immersive arcade viewport</div>
+                </div>
+                <button
+                  onClick={() => {
+                    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+                    else document.documentElement.requestFullscreen().catch(() => {});
+                  }}
+                  className="arcade-btn px-4 py-2 rounded-lg bg-sky-600 text-xs font-bold cursor-pointer"
+                >
+                  Toggle Fullscreen
+                </button>
+              </div>
+
+              <div className="rounded-xl bg-slate-800 border border-slate-700 p-4 flex items-center justify-between">
+                <div>
+                  <div className="font-display font-bold">Server Administration</div>
+                  <div className="text-xs text-slate-400">Manage all players, items, live world &amp; settings</div>
+                </div>
+                <button
+                  onClick={() => { sound.click(); onOpenAdmin(); }}
+                  className="arcade-btn px-4 py-2 rounded-lg bg-amber-500 text-slate-950 text-xs font-bold cursor-pointer"
+                >
+                  Open Admin Panel
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,578 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Award,
+  Briefcase,
+  Coins,
+  Flag,
+  Flame,
+  Maximize2,
+  Music,
+  Plus,
+  Settings,
+  Shield,
+  Target,
+  Trophy,
+  User as UserIcon,
+  Users,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import { DOGS, getSkinCardTheme, getSkinDef, subscribeCatalog, xpForNextLevel } from '../data/catalog';
+import { isStaffRank, type UserProfile } from '../types/game';
+import { drawRunnerCharacter } from '../utils/drawCharacter';
+import { drawScenery } from '../utils/drawScenery';
+import { requestLandscapeFullscreen } from '../hooks/usePWAInstall';
+import { sound } from '../utils/sound';
+import { CharacterPreview } from './CharacterPreview';
+import { getAvatarFrameDef } from './ProfileModal';
+import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
+
+export type ActiveModal =
+  | null
+  | 'profile'
+  | 'friends'
+  | 'shop'
+  | 'streak'
+  | 'packs'
+  | 'achievements'
+  | 'missions'
+  | 'leaderboard'
+  | 'report'
+  | 'settings';
+
+interface MainMenuProps {
+  user: UserProfile;
+  onlineCount: number;
+  onlineFriendsCount?: number;
+  pendingFriendRequests?: number;
+  onPlaySingle: () => void;
+  onPlayMulti: () => void;
+  onOpenInventory: () => void;
+  onOpenModal: (m: ActiveModal) => void;
+  onOpenAdminPanel?: () => void;
+}
+
+export function MainMenu({
+  user,
+  onlineCount,
+  onlineFriendsCount = 0,
+  pendingFriendRequests = 0,
+  onPlaySingle,
+  onPlayMulti,
+  onOpenInventory,
+  onOpenModal,
+  onOpenAdminPanel,
+}: MainMenuProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [musicOn, setMusicOn] = useState(sound.musicEnabled);
+  const [sfxOn, setSfxOn] = useState(sound.sfxEnabled);
+  const [, setCatRev] = useState(0);
+  const hopRef = useRef(0);
+
+  useEffect(() => {
+    return subscribeCatalog(() => setCatRev(v => v + 1));
+  }, []);
+
+  useEffect(() => {
+    const cv = canvasRef.current;
+    if (!cv) return;
+    const ctx = cv.getContext('2d');
+    if (!ctx) return;
+
+    let raf = 0;
+    let tick = 0;
+
+    const render = () => {
+      tick += 1;
+      const dpr = window.devicePixelRatio || 1;
+      const w = cv.clientWidth || window.innerWidth;
+      const h = cv.clientHeight || window.innerHeight;
+      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+        cv.width = Math.round(w * dpr);
+        cv.height = Math.round(h * dpr);
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      drawScenery(ctx, w, h, user.bg, tick * 0.65, 'menu');
+
+      const trackGroundY = Math.round(h * 0.9);
+      const hopY = hopRef.current > 0 ? Math.sin((hopRef.current / 22) * Math.PI) * -46 : 0;
+      if (hopRef.current > 0) hopRef.current -= 1;
+
+      drawRunnerCharacter(ctx, w * 0.5, trackGroundY + hopY, {
+        skinId: user.skin,
+        equipped: user.equipped,
+        dogId: user.dog.equipped,
+        scale: Math.min(2.1, Math.max(1.2, h / 410)),
+        animTime: tick,
+        running: false,
+        jumping: hopRef.current > 0,
+      });
+
+      ctx.restore();
+      raf = requestAnimationFrame(render);
+    };
+
+    render();
+    return () => cancelAnimationFrame(raf);
+  }, [user]);
+
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const streakReady = user.lastStreakClaimDate !== todayKey;
+  const claimableQuests = (user.dailyQuests?.quests || []).filter(q => q.progress >= q.target && !q.claimed).length;
+  const theme = getSkinCardTheme(user.skin);
+  const frameDef = getAvatarFrameDef(user.avatarFrame);
+  const activeSkinDef = getSkinDef(user.skin);
+  const activeSkinName = activeSkinDef?.name || 'Classic';
+  const menuBannerUrl = activeSkinDef?.menuImageUrl;
+  const favPetId = user.favoritePet && user.favoritePet !== 'none' ? user.favoritePet : user.dog?.equipped;
+  const favPetName = favPetId && favPetId !== 'none' ? DOGS.find(d => d.id === favPetId)?.name || favPetId : '';
+
+  const nextXp = xpForNextLevel(user.level);
+  const xpPct = Math.min(100, Math.round((user.xp / nextXp) * 100));
+
+  return (
+    <div className="relative w-screen h-dvh overflow-y-auto overflow-x-hidden lg:overflow-hidden select-none game-scroll">
+      <canvas
+        ref={canvasRef}
+        onClick={() => {
+          hopRef.current = 22;
+          sound.jump(false);
+        }}
+        className="fixed inset-0 w-full h-full cursor-pointer"
+      />
+
+      {/* TOP BAR */}
+      <div className="relative z-10 flex flex-wrap items-start justify-between gap-2 px-3 sm:px-5 pt-2.5 sm:pt-4 [@media(max-height:500px)]:pt-2 pointer-events-none">
+        <div className="pointer-events-auto">
+          <div className="flex items-center gap-2">
+            <h1 className="font-display text-3xl sm:text-5xl lg:text-6xl [@media(max-height:500px)]:text-3xl font-bold tracking-tight leading-none -rotate-2">
+              <span className="text-white text-outline-lg">Ball</span>{' '}
+              <span className="text-amber-400 text-outline-lg">Run</span>
+            </h1>
+          </div>
+          <p className="text-[11px] sm:text-xs font-bold text-white/90 text-outline-sm pl-1 mt-0.5">
+            Developed by kokohack
+          </p>
+        </div>
+
+        <div className="pointer-events-auto flex items-center gap-1.5 sm:gap-2 flex-wrap justify-end">
+          {/* DAILY LOGIN STREAK BADGE */}
+          <button
+            onClick={() => { sound.tab(); onOpenModal('streak'); }}
+            className={`arcade-btn flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full border shadow-lg backdrop-blur-md cursor-pointer ${
+              streakReady
+                ? 'bg-gradient-to-b from-amber-300 to-orange-500 border-amber-200/70 text-slate-950 animate-pulse'
+                : 'bg-slate-950/70 border-white/20 text-amber-300'
+            }`}
+          >
+            <Flame className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-orange-500 text-orange-500" />
+            <span className="font-num text-[11px] sm:text-xs font-extrabold whitespace-nowrap">
+              {streakReady ? `Claim Day ${Math.min(7, user.loginStreak || 1)}!` : `Streak: ${user.loginStreak || 1}d`}
+            </span>
+          </button>
+
+          {/* Blue Coins */}
+          <div className="flex items-center gap-1.5 bg-slate-950/70 backdrop-blur-md border border-white/20 rounded-full pl-2 pr-1 py-0.5 sm:py-1 shadow-lg">
+            <span className="w-4 h-4 sm:w-5 sm:h-5 rounded-full bg-gradient-to-b from-sky-300 to-blue-600 border border-white/80 shadow-inner" />
+            <span className="font-num text-xs sm:text-sm font-bold text-white px-0.5 sm:px-1">{user.blue}</span>
+            <button
+              onClick={() => { sound.click(); onOpenModal('shop'); }}
+              title="Open Shops"
+              className="w-5 h-5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-white flex items-center justify-center cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5 stroke-[3]" />
+            </button>
+          </div>
+
+          {/* Gold Coins */}
+          <div className="flex items-center gap-1.5 bg-slate-950/70 backdrop-blur-md border border-white/20 rounded-full pl-2 pr-1 py-0.5 sm:py-1 shadow-lg">
+            <span className="w-4 h-4 sm:w-5 sm:h-5 rounded-full bg-gradient-to-b from-yellow-300 to-amber-500 border border-yellow-100 shadow-inner" />
+            <span className="font-num text-xs sm:text-sm font-bold text-white px-0.5 sm:px-1">{user.gold}</span>
+            <button
+              onClick={() => { sound.click(); onOpenModal('shop'); }}
+              title="Open Shops"
+              className="w-5 h-5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-white flex items-center justify-center cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5 stroke-[3]" />
+            </button>
+          </div>
+
+          <button
+            onClick={() => { sound.click(); onOpenModal('settings'); }}
+            title="Settings"
+            className="arcade-btn w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-slate-950/70 backdrop-blur-md border border-white/20 text-white flex items-center justify-center shadow-lg cursor-pointer"
+          >
+            <Settings className="w-4 h-4 sm:w-5 sm:h-5" />
+          </button>
+        </div>
+      </div>
+
+      {/* RESPONSIVE BODY: Open center viewport on landscape & desktop so runner & background stay clear */}
+      <div className="relative z-10 px-3 sm:px-5 pt-2 sm:pt-3 pb-14 lg:p-0 flex flex-col sm:flex-row sm:justify-between lg:block gap-3 items-start pointer-events-none">
+        {/* LEFT COLUMN: Singleplayer, Marketplace, Multiplayer & Profile Card */}
+        <div className="w-full sm:w-[240px] md:w-[275px] lg:absolute lg:left-5 lg:top-24 lg:w-[315px] flex flex-col gap-2 [@media(max-height:500px)]:gap-1.5 pointer-events-auto">
+          <button
+            onClick={() => { sound.click(); onPlaySingle(); }}
+            className="arcade-btn h-12 sm:h-12 [@media(max-height:500px)]:h-10 px-4 sm:px-5 rounded-2xl bg-gradient-to-b from-white to-slate-100 border border-white/60 shadow-[0_6px_20px_rgba(15,23,42,0.45)] lg:-skew-x-6 flex items-center gap-3 cursor-pointer"
+          >
+            <span className="lg:skew-x-6 w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center text-base font-bold shrink-0">
+              🏃
+            </span>
+            <span className="lg:skew-x-6 font-display text-lg sm:text-xl font-bold text-slate-900 tracking-tight whitespace-nowrap">
+              Singleplayer
+            </span>
+          </button>
+
+          <button
+            onClick={() => { sound.click(); onPlayMulti(); }}
+            className="arcade-btn h-12 sm:h-12 [@media(max-height:500px)]:h-10 px-4 sm:px-5 rounded-2xl bg-gradient-to-b from-white to-slate-100 border border-white/60 shadow-[0_6px_20px_rgba(15,23,42,0.45)] lg:-skew-x-6 flex items-center justify-between gap-2 cursor-pointer"
+          >
+            <div className="lg:skew-x-6 flex items-center gap-3 min-w-0">
+              <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center shrink-0">
+                <Users className="w-4 h-4 sm:w-5 sm:h-5" />
+              </span>
+              <span className="font-display text-lg sm:text-xl font-bold text-slate-900 tracking-tight truncate">
+                Multiplayer
+              </span>
+            </div>
+            <span className="lg:skew-x-6 font-num text-xs font-bold bg-emerald-500 text-white px-2 py-0.5 rounded-md whitespace-nowrap shrink-0">
+              {onlineCount} online
+            </span>
+          </button>
+
+          {/* Dynamic Skin-Themed Player Profile Card */}
+          <div
+            className={`relative mt-0.5 rounded-2xl backdrop-blur-md border p-3 [@media(max-height:500px)]:p-2.5 shadow-2xl transition-all overflow-hidden ${
+              menuBannerUrl ? 'border-white/25 text-white' : `${theme.cardClass} ${theme.textPrimary}`
+            }`}
+          >
+            {menuBannerUrl && (
+              <>
+                <img
+                  src={menuBannerUrl}
+                  alt={activeSkinName}
+                  referrerPolicy="no-referrer"
+                  className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                />
+                <div className="absolute inset-0 bg-gradient-to-b from-slate-950/65 via-slate-950/55 to-slate-950/80 pointer-events-none" />
+              </>
+            )}
+
+            <div className="relative z-10">
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => { sound.click(); onOpenModal('profile'); }}
+                  title="Open Profile & Customization"
+                  className={`w-14 h-14 rounded-xl overflow-hidden flex items-center justify-center shrink-0 cursor-pointer transition hover:scale-105 ${
+                    menuBannerUrl ? 'bg-slate-900/70' : theme.avatarBgClass
+                  } ${frameDef.ringClass}`}
+                >
+                  <CharacterPreview
+                    skinId={user.skin}
+                    equipped={user.equipped}
+                    dogId={favPetId && favPetId !== 'none' ? favPetId : undefined}
+                    width={56}
+                    height={56}
+                    scale={0.48}
+                    animated={false}
+                  />
+                </button>
+
+                <div className="flex-1 min-w-0">
+                  <div
+                    className={`font-display text-lg font-bold truncate leading-tight ${
+                      menuBannerUrl ? 'text-white' : theme.textPrimary
+                    }`}
+                  >
+                    {user.username}
+                  </div>
+                  <div
+                    className={`flex items-center gap-2 text-xs font-bold mt-0.5 ${
+                      menuBannerUrl ? 'text-slate-200' : theme.textMuted
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      <Shield className="w-3.5 h-3.5 text-amber-400 fill-amber-300" />
+                      Lv.{user.level}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => { sound.tab(); onOpenModal('streak'); }}
+                      title="View Daily Login Streak Rewards"
+                      className={`inline-flex items-center gap-0.5 cursor-pointer hover:underline ${
+                        streakReady ? 'text-amber-300 font-extrabold' : 'text-orange-400'
+                      }`}
+                    >
+                      <Flame className="w-3.5 h-3.5 fill-orange-500" />
+                      {user.loginStreak || 1}d{streakReady ? ' · Claim!' : ''}
+                    </button>
+                  </div>
+                  <div
+                    className={`text-[10px] font-extrabold uppercase tracking-wide mt-0.5 truncate flex items-center gap-1.5 ${
+                      menuBannerUrl ? 'text-amber-300' : theme.textMuted
+                    }`}
+                  >
+                    <span className="truncate">
+                      Skin: {activeSkinName}{favPetName ? ` · 🐾 ${favPetName}` : ''}
+                    </span>
+                    {typeof user.playerId === 'number' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sound.click();
+                          copyPlayerIdToClipboard(user.playerId, user.username);
+                        }}
+                        title="Click to copy your Player ID"
+                        className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-950/70 border border-amber-400/40 text-amber-300 hover:bg-slate-900 shrink-0 cursor-pointer"
+                      >
+                        {formatPlayerId(user.playerId)}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {user.rank !== 'player' ? (
+                  <StaffRankBadge rank={user.rank} />
+                ) : (
+                  <div className="px-2 py-1 rounded-lg bg-gradient-to-b from-amber-300 to-orange-500 border-2 border-slate-900 text-[10px] font-display font-bold text-white text-center leading-tight shadow uppercase shrink-0">
+                    {theme.badgeText}
+                  </div>
+                )}
+              </div>
+
+              {user.bio && (
+                <div
+                  className={`mt-1.5 px-2.5 py-1 rounded-lg text-[11px] italic truncate border ${
+                    menuBannerUrl
+                      ? 'bg-slate-950/55 border-white/15 text-slate-100'
+                      : 'bg-slate-950/25 border-black/15 text-inherit'
+                  }`}
+                  title={user.bio}
+                >
+                  "{user.bio}"
+                </div>
+              )}
+
+              <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-xs font-bold">
+                <div className="flex justify-between">
+                  <span className={menuBannerUrl ? 'text-slate-300' : theme.textMuted}>Highscore:</span>
+                  <span className="font-num text-amber-400 font-extrabold">{user.best}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className={menuBannerUrl ? 'text-slate-300' : theme.textMuted}>Boxjumps:</span>
+                  <span className={`font-num ${menuBannerUrl ? 'text-white' : theme.textPrimary}`}>
+                    {user.boxjumps}
+                  </span>
+                </div>
+              </div>
+
+              <div className="mt-1.5">
+                <div className={`flex justify-between text-[11px] font-bold ${menuBannerUrl ? 'text-slate-200' : theme.textMuted}`}>
+                  <span>XP:</span>
+                  <span className="font-num">{user.xp} / {nextXp}</span>
+                </div>
+                <div className="w-full h-2 bg-slate-950/40 rounded-full overflow-hidden border border-slate-900/60 mt-0.5">
+                  <div
+                    className={`h-full bg-gradient-to-r ${theme.xpBarClass} transition-all`}
+                    style={{ width: `${xpPct}%` }}
+                  />
+                </div>
+              </div>
+
+              <div
+                className={`mt-2 pt-1.5 border-t ${
+                  menuBannerUrl ? 'border-white/20' : theme.dividerClass
+                } grid grid-cols-3 text-center text-[11px] font-bold`}
+              >
+                <div>
+                  <div className={menuBannerUrl ? 'text-slate-300' : theme.textMuted}>Runs</div>
+                  <div className="font-num">{user.gamesPlayed}</div>
+                </div>
+                <div>
+                  <div className={menuBannerUrl ? 'text-slate-300' : theme.textMuted}>Wins</div>
+                  <div className="font-num text-emerald-400">{user.roundsWon}</div>
+                </div>
+                <div>
+                  <div className={menuBannerUrl ? 'text-slate-300' : theme.textMuted}>Losses</div>
+                  <div className="font-num text-rose-400">{user.roundsLost}</div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => { sound.click(); onOpenModal('profile'); }}
+                className="mt-2 w-full py-1.5 rounded-xl bg-slate-950/55 hover:bg-slate-950/80 border border-white/20 text-[11px] font-display font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer transition"
+              >
+                <UserIcon className="w-3.5 h-3.5 text-amber-300" />
+                <span>Profile, Customize &amp; Password</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* RIGHT COLUMN */}
+        <div className="w-full sm:w-[230px] md:w-[265px] lg:absolute lg:right-5 lg:top-20 lg:w-[295px] flex flex-col gap-2 [@media(max-height:500px)]:gap-1.5 pointer-events-auto">
+          {isStaffRank(user.rank) && onOpenAdminPanel && (
+            <button
+              onClick={() => { sound.click(); onOpenAdminPanel(); }}
+              className="arcade-btn h-10 [@media(max-height:500px)]:h-9 px-4 rounded-xl bg-gradient-to-r from-rose-600 via-red-600 to-amber-500 border-[3px] border-white text-white font-display text-sm font-extrabold flex items-center justify-center gap-2 shadow-xl cursor-pointer"
+            >
+              <Shield className="w-4 h-4" />
+              <span>ADMIN PANEL CONTROL</span>
+            </button>
+          )}
+
+          <button
+            onClick={() => { sound.click(); onOpenModal('achievements'); }}
+            className="arcade-btn w-full py-2 [@media(max-height:500px)]:py-1 px-3 rounded-2xl bg-slate-950/75 backdrop-blur-md border border-white/15 text-white shadow-lg flex flex-col items-center cursor-pointer"
+          >
+            <div className="flex items-center gap-1.5 font-display text-sm font-bold">
+              <Award className="w-4 h-4 text-amber-400" />
+              <span>Achievements</span>
+            </div>
+            <span className="font-num text-[11px] text-amber-300 font-semibold">
+              {user.achievements.length} of 31 earned
+            </span>
+          </button>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              onClick={() => { sound.click(); onOpenModal('missions'); }}
+              className="arcade-btn relative h-10 [@media(max-height:500px)]:h-9 px-2 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/15 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
+            >
+              <Target className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Daily Quests</span>
+              {claimableQuests > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-emerald-500 border border-white text-[10px] font-num font-extrabold flex items-center justify-center">
+                  {claimableQuests}
+                </span>
+              )}
+            </button>
+            <button
+              onClick={() => { sound.click(); onOpenModal('leaderboard'); }}
+              className="arcade-btn h-10 [@media(max-height:500px)]:h-9 px-2 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/15 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
+            >
+              <Trophy className="w-3.5 h-3.5 text-amber-400" />
+              <span>Leaderboard</span>
+            </button>
+          </div>
+
+          {/* FRIENDS LIST & PRIVATE RACE INVITES */}
+          <button
+            onClick={() => { sound.click(); onOpenModal('friends'); }}
+            className="arcade-btn relative h-10 [@media(max-height:500px)]:h-9 px-3 rounded-2xl bg-gradient-to-b from-indigo-500 to-indigo-700 border border-white/25 shadow-lg flex items-center justify-between text-white cursor-pointer"
+          >
+            <div className="flex items-center gap-2">
+              <Users className="w-4 h-4 text-sky-200 shrink-0" />
+              <span className="font-display text-sm sm:text-base font-bold tracking-wide text-outline-sm">
+                FRIENDS
+              </span>
+            </div>
+            <span className="font-num text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-slate-950/75 border border-white/10 text-emerald-300 flex items-center gap-1">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 inline-block" />
+              {onlineFriendsCount} online
+            </span>
+            {pendingFriendRequests > 0 && (
+              <span className="absolute -top-2 -right-2 px-1.5 min-w-[22px] h-[22px] rounded-full bg-amber-400 border-2 border-slate-950 text-slate-950 font-num text-[11px] font-extrabold flex items-center justify-center shadow animate-pulse">
+                +{pendingFriendRequests}
+              </span>
+            )}
+          </button>
+
+          {/* COINS & PREM SHOPS */}
+          <button
+            onClick={() => { sound.click(); onOpenModal('shop'); }}
+            className="arcade-btn h-12 [@media(max-height:500px)]:h-10 px-4 rounded-2xl bg-gradient-to-b from-[#2bb3f6] to-[#0a68b8] border border-white/25 shadow-lg flex items-center justify-between text-white cursor-pointer"
+          >
+            <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-amber-400 flex items-center justify-center text-slate-950 shrink-0">
+              <Coins className="w-4 h-4 sm:w-5 sm:h-5" />
+            </span>
+            <span className="font-display text-base sm:text-lg font-bold tracking-wide text-outline-sm whitespace-nowrap">
+              COINS &amp; SHOPS
+            </span>
+            <span className="font-display text-xl sm:text-2xl font-bold text-white/85">$</span>
+          </button>
+
+          {/* INVENTORY */}
+          <button
+            onClick={() => { sound.click(); onOpenInventory(); }}
+            className="arcade-btn relative h-12 [@media(max-height:500px)]:h-10 px-4 rounded-2xl bg-gradient-to-b from-[#e89543] to-[#b55f1c] border border-white/25 shadow-lg flex items-center justify-between text-white cursor-pointer"
+          >
+            <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-amber-950/45 flex items-center justify-center shrink-0">
+              <Briefcase className="w-4 h-4 text-amber-200" />
+            </span>
+            <span className="font-display text-base sm:text-lg font-bold tracking-wide text-outline-sm">
+              INVENTORY
+            </span>
+            <span className="w-7 h-7 rounded-md bg-amber-200/20 border border-white/30 flex items-center justify-center text-xs font-bold shrink-0">
+              🎒
+            </span>
+            {user.packs > 0 && (
+              <span className="absolute -top-2 -right-2 w-6 h-6 rounded-full bg-red-600 border-2 border-white text-white font-num text-xs font-bold flex items-center justify-center shadow">
+                {user.packs}
+              </span>
+            )}
+          </button>
+
+          <button
+            onClick={() => { sound.click(); onOpenModal('report'); }}
+            className="arcade-btn h-9 px-3 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/15 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
+          >
+            <Flag className="w-3.5 h-3.5 text-rose-400" />
+            <span>Report Player</span>
+          </button>
+        </div>
+      </div>
+
+      {/* BOTTOM-RIGHT UTILITY ICONS */}
+      <div className="fixed lg:absolute right-3 sm:right-5 bottom-3 z-20 flex items-center gap-2">
+        <button
+          onClick={() => { sound.click(); onOpenModal('streak'); }}
+          title="Daily Login Streak"
+          className="arcade-btn w-10 h-10 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/20 text-orange-400 flex items-center justify-center shadow-lg cursor-pointer"
+        >
+          <Flame className="w-5 h-5" />
+        </button>
+        <button
+          onClick={() => {
+            const next = !musicOn;
+            sound.setMusic(next);
+            setMusicOn(next);
+          }}
+          title={musicOn ? 'Mute Music' : 'Enable Music'}
+          className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
+            musicOn ? 'bg-sky-500/90 text-white' : 'bg-slate-950/75 text-slate-300'
+          }`}
+        >
+          <Music className="w-5 h-5" />
+        </button>
+        <button
+          onClick={() => {
+            const next = !sfxOn;
+            sound.sfxEnabled = next;
+            setSfxOn(next);
+          }}
+          title={sfxOn ? 'Mute SFX' : 'Enable SFX'}
+          className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
+            sfxOn ? 'bg-sky-500/90 text-white' : 'bg-slate-950/75 text-slate-300'
+          }`}
+        >
+          {sfxOn ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
+        </button>
+        <button
+          onClick={() => {
+            if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+            else requestLandscapeFullscreen().catch(() => {});
+          }}
+          title="Fullscreen Landscape"
+          className="arcade-btn w-10 h-10 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/20 text-white flex items-center justify-center shadow-lg cursor-pointer"
+        >
+          <Maximize2 className="w-5 h-5" />
+        </button>
+      </div>
+    </div>
+  );
+}

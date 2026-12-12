@@ -1,0 +1,3630 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Coins,
+  Eye,
+  Lock,
+  MessageCircle,
+  Minus,
+  Pause,
+  Play,
+  Plus,
+  RotateCcw,
+  Send,
+  Swords,
+  Trophy,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import type { Socket } from 'socket.io-client';
+import { POWERUP_INFO, getEquippedBonuses, getItemCount, getUserOwnedTradeableItems } from '../data/catalog';
+import type {
+  CustomLevelData,
+  EquippedOutfit,
+  FriendStatusEntry,
+  OpponentRunner,
+  PowerUpKey,
+  RaceChatMessage,
+  RaceLobbyId,
+  RaceWagerState,
+  TradeItemRef,
+  UserProfile,
+} from '../types/game';
+import { apiFetch } from '../utils/api';
+import { drawRunnerCharacter } from '../utils/drawCharacter';
+import { drawScenery } from '../utils/drawScenery';
+import { sound } from '../utils/sound';
+import { CharacterPreview } from './CharacterPreview';
+import { ItemVisualTile } from './ItemVisualTile';
+import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
+
+interface GameCanvasProps {
+  mode: 'single' | 'multi';
+  user: UserProfile;
+  token: string;
+  socket: Socket | null;
+  customLevel?: CustomLevelData;
+  verifyMode?: boolean;
+  raceRoomId?: RaceLobbyId;
+  openWagerOnJoin?: boolean;
+  onConsumedOpenWager?: () => void;
+  onUserUpdate: (u: UserProfile) => void;
+  onCustomLevelVerified?: (level: CustomLevelData) => void;
+  onExit: () => void;
+}
+
+type GamePhase =
+  | 'lobby'
+  | 'countdown'
+  | 'playing'
+  | 'paused'
+  | 'spectating'
+  | 'intermission'
+  | 'podium'
+  | 'failed'
+  | 'completed';
+
+interface Obstacle {
+  id: number;
+  kind: 'crate' | 'glass' | 'bridge' | 'saw' | 'spring' | 'overhead';
+  x: number;
+  yOffset: number; // height above ground of bottom edge (0 for ground objects)
+  w: number;
+  h: number;
+  bounced?: boolean;
+  landed?: boolean;
+}
+
+interface CoinObj {
+  id: number;
+  x: number;
+  yOffset: number; // height above ground of center
+  isBlue: boolean;
+  collected: boolean;
+}
+
+interface PowerUpOrb {
+  id: number;
+  key: PowerUpKey;
+  x: number;
+  yOffset: number;
+  collected: boolean;
+}
+
+interface Particle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  color: string;
+  size: number;
+  kind?: 'text' | 'spark' | 'ring' | 'shard';
+  gravity?: number;
+  ringMax?: number;
+  text?: string;
+}
+
+interface RaceStanding {
+  rank: number;
+  username: string;
+  score: number;
+  totalPoints?: number;
+  lastRoundScore?: number;
+  lastRoundPlacement?: number;
+  lastRoundPoints?: number;
+  roundScores?: number[];
+  roundPoints?: number[];
+  id: string;
+  skin?: string;
+  equipped?: EquippedOutfit;
+  dog?: string;
+  prizeGold?: number;
+}
+
+interface RaceFinishResult {
+  soloPractice?: boolean;
+  podiumDurationSec?: number;
+  maxRounds?: number;
+  winnerId?: string;
+  winnerName?: string;
+  wagerWinnerName?: string;
+  wagerPotGold?: number;
+  wagerPotBlue?: number;
+  wagerPotItems?: number;
+  standings: RaceStanding[];
+}
+
+interface IntermissionInfo {
+  finishedRound: number;
+  nextRound: number;
+  maxRounds: number;
+  countdownSec: number;
+  seed: number;
+  standings: RaceStanding[];
+}
+
+function mulberry32(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+interface SpawnTargetState {
+  objId: number;
+  obstacles: Obstacle[];
+  coins: CoinObj[];
+  powerupOrbs: PowerUpOrb[];
+}
+
+function spawnEndlessPattern(g: SpawnTargetState, baseX: number, rng: () => number): number {
+  const roll = rng();
+
+  if (roll < 0.25) {
+    // Stacked wooden crates
+    const cols = 1 + Math.floor(rng() * 3);
+    for (let c = 0; c < cols; c++) {
+      const stack = c === 1 ? 2 : 1 + Math.floor(rng() * 2);
+      for (let s = 0; s < stack; s++) {
+        g.obstacles.push({
+          id: g.objId++,
+          kind: 'crate',
+          x: baseX + c * 48,
+          yOffset: s * 48,
+          w: 48,
+          h: 48,
+        });
+      }
+      g.coins.push({
+        id: g.objId++,
+        x: baseX + c * 48 + 24,
+        yOffset: stack * 48 + 36,
+        isBlue: rng() < 0.14,
+        collected: false,
+      });
+    }
+    return baseX + cols * 48 + 260 + rng() * 140;
+  }
+
+  if (roll < 0.39) {
+    // Smashable crystal glass block(s) with reward coins
+    const stack = rng() < 0.45 ? 2 : 1;
+    for (let s = 0; s < stack; s++) {
+      g.obstacles.push({
+        id: g.objId++,
+        kind: 'glass',
+        x: baseX,
+        yOffset: s * 48,
+        w: 48,
+        h: 48,
+      });
+    }
+    for (let i = 0; i < 3; i++) {
+      g.coins.push({
+        id: g.objId++,
+        x: baseX + 76 + i * 38,
+        yOffset: 42 + (stack > 1 ? 20 : 0),
+        isBlue: i === 2 && rng() < 0.28,
+        collected: false,
+      });
+    }
+    return baseX + 260 + rng() * 120;
+  }
+
+  if (roll < 0.61) {
+    // Elevated bridge platform on stilts
+    const w = 170 + Math.floor(rng() * 80);
+    g.obstacles.push({
+      id: g.objId++,
+      kind: 'bridge',
+      x: baseX,
+      yOffset: 78,
+      w,
+      h: 22,
+    });
+    for (let cx = 24; cx < w - 20; cx += 42) {
+      g.coins.push({
+        id: g.objId++,
+        x: baseX + cx,
+        yOffset: 132,
+        isBlue: rng() < 0.12,
+        collected: false,
+      });
+    }
+    return baseX + w + 250 + rng() * 130;
+  }
+
+  if (roll < 0.78) {
+    // Spinning sawblade + optional coin arc
+    g.obstacles.push({
+      id: g.objId++,
+      kind: 'saw',
+      x: baseX,
+      yOffset: 0,
+      w: 48,
+      h: 48,
+    });
+    for (let i = -1; i <= 1; i++) {
+      g.coins.push({
+        id: g.objId++,
+        x: baseX + 24 + i * 38,
+        yOffset: 115 - Math.abs(i) * 24,
+        isBlue: i === 0 && rng() < 0.25,
+        collected: false,
+      });
+    }
+    return baseX + 280 + rng() * 140;
+  }
+
+  if (roll < 0.90) {
+    // Overhead laser barrier — Slide under (or double-jump over)!
+    const w = 74;
+    g.obstacles.push({
+      id: g.objId++,
+      kind: 'overhead',
+      x: baseX,
+      yOffset: 44,
+      w,
+      h: 42,
+    });
+    for (let i = 0; i < 3; i++) {
+      g.coins.push({
+        id: g.objId++,
+        x: baseX + 12 + i * 26,
+        yOffset: 18,
+        isBlue: i === 2 && rng() < 0.22,
+        collected: false,
+      });
+    }
+    return baseX + w + 260 + rng() * 130;
+  }
+
+  // Red bounce spring pad + high coin line
+  g.obstacles.push({
+    id: g.objId++,
+    kind: 'spring',
+    x: baseX,
+    yOffset: 0,
+    w: 44,
+    h: 26,
+  });
+  for (let i = 0; i < 4; i++) {
+    g.coins.push({
+      id: g.objId++,
+      x: baseX + 90 + i * 44,
+      yOffset: 165 + Math.sin((i / 3) * Math.PI) * 50,
+      isBlue: i === 2 && rng() < 0.35,
+      collected: false,
+    });
+  }
+  if (rng() < 0.14) {
+    const orbKeys: PowerUpKey[] = ['shield', 'magnet', 'doubleCoins', 'speed', 'dash', 'rocket'];
+    const pickedKey = orbKeys[Math.floor(rng() * orbKeys.length)];
+    g.powerupOrbs.push({
+      id: g.objId++,
+      key: pickedKey,
+      x: baseX + 160,
+      yOffset: 145 + rng() * 55,
+      collected: false,
+    });
+  }
+  return baseX + 340 + rng() * 130;
+}
+
+const HOTBAR_KEYS: Array<{ key: PowerUpKey; shortcut: string }> = [
+  { key: 'rocket', shortcut: 'B' },
+  { key: 'speed', shortcut: 'N' },
+  { key: 'shield', shortcut: 'M' },
+  { key: 'dash', shortcut: 'V' },
+  { key: 'magnet', shortcut: 'Q' },
+  { key: 'doubleCoins', shortcut: 'E' },
+];
+
+const RACE_LOBBY_LABELS: Record<string, string> = {
+  'fast-lane': 'Fast Lane',
+  'chill-runs': 'Chill Runs',
+  'run-crew': 'Run Crew',
+  'speed-trials': 'Speed Trials',
+};
+
+export function GameCanvas({
+  mode,
+  user,
+  token,
+  socket,
+  customLevel,
+  verifyMode = false,
+  raceRoomId = 'fast-lane',
+  openWagerOnJoin = false,
+  onConsumedOpenWager,
+  onUserUpdate,
+  onCustomLevelVerified,
+  onExit,
+}: GameCanvasProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [phase, setPhase] = useState<GamePhase>(mode === 'multi' ? 'lobby' : 'countdown');
+  const [countdownNum, setCountdownNum] = useState(3);
+  const [hud, setHud] = useState({ score: 0, coins: 0, speedPct: 12, jumps: 0, boxjumps: 0, combo: 0 });
+  const [liveRivals, setLiveRivals] = useState<Array<{ id: string; username: string; score: number; alive: boolean }>>([]);
+  const [verifiedDone, setVerifiedDone] = useState(false);
+  const [failStats, setFailStats] = useState({
+    score: 0,
+    gold: 0,
+    blue: 0,
+    jumps: 0,
+    boxjumps: 0,
+    gainedXp: 0,
+    unlocked: [] as string[],
+    usedSecondChance: false,
+    clearTimeMs: 0,
+  });
+
+  // Multiplayer room state
+  const [lobbyPlayers, setLobbyPlayers] = useState<
+    Array<OpponentRunner & { ready: boolean; isHost?: boolean; totalPoints?: number }>
+  >([]);
+  const [isPrivateLobby, setIsPrivateLobby] = useState(String(raceRoomId).startsWith('private-'));
+  const [lobbyHostName, setLobbyHostName] = useState('');
+  const [isReady, setIsReady] = useState(false);
+  const [raceResult, setRaceResult] = useState<RaceFinishResult | null>(null);
+  const [lobbyChat, setLobbyChat] = useState<RaceChatMessage[]>([]);
+  const [chatInput, setChatInput] = useState('');
+  const [wagerState, setWagerState] = useState<RaceWagerState | null>(null);
+  const [lobbyError, setLobbyError] = useState('');
+  const [lobbyFullMsg, setLobbyFullMsg] = useState('');
+  const [showWagerModal, setShowWagerModal] = useState(false);
+  const [wagerGold, setWagerGold] = useState(0);
+  const [wagerBlue, setWagerBlue] = useState(0);
+  const [wagerItems, setWagerItems] = useState<TradeItemRef[]>([]);
+  const [showInviteDrawer, setShowInviteDrawer] = useState(false);
+  const [lobbyFriends, setLobbyFriends] = useState<FriendStatusEntry[]>([]);
+  const [invitedFriendMap, setInvitedFriendMap] = useState<Record<string, boolean>>({});
+  const [currentRound, setCurrentRound] = useState(1);
+  const [maxRounds, setMaxRounds] = useState(3);
+  const [showPointsModal, setShowPointsModal] = useState(false);
+  const [spectateTargetId, setSpectateTargetId] = useState<string | null>(null);
+  const [spectateTargetName, setSpectateTargetName] = useState('');
+  const spectateTargetIdRef = useRef<string | null>(null);
+  const [intermissionInfo, setIntermissionInfo] = useState<IntermissionInfo | null>(null);
+  const [intermissionSec, setIntermissionSec] = useState(5);
+  const [podiumSec, setPodiumSec] = useState(10);
+  const intermissionTimerRef = useRef<number | null>(null);
+  const podiumTimerRef = useRef<number | null>(null);
+  const countdownTimersRef = useRef<number[]>([]);
+  const chatBoxRef = useRef<HTMLDivElement | null>(null);
+  const [copyToast, setCopyToast] = useState('');
+  const raceSubmittedRef = useRef(false);
+  const openWagerPendingRef = useRef(Boolean(openWagerOnJoin));
+  openWagerPendingRef.current = Boolean(openWagerOnJoin) || openWagerPendingRef.current;
+
+  const userRef = useRef(user);
+  userRef.current = user;
+  const customLevelRef = useRef(customLevel);
+  customLevelRef.current = customLevel;
+  const onUserUpdateRef = useRef(onUserUpdate);
+  onUserUpdateRef.current = onUserUpdate;
+  const onConsumedOpenWagerRef = useRef(onConsumedOpenWager);
+  onConsumedOpenWagerRef.current = onConsumedOpenWager;
+  const onCustomLevelVerifiedRef = useRef(onCustomLevelVerified);
+  onCustomLevelVerifiedRef.current = onCustomLevelVerified;
+  const onExitRef = useRef(onExit);
+  onExitRef.current = onExit;
+
+  const opponentsRef = useRef<Map<string, OpponentRunner>>(new Map());
+  const opponentRenderRef = useRef<Map<string, { y: number; score: number; pxOffset: number; lastMs: number }>>(
+    new Map(),
+  );
+
+  const gRef = useRef({
+    tick: 0,
+    lastFrameMs: 0,
+    lastPosEmitMs: 0,
+    worldX: 0,
+    finishWorldX: 0,
+    roundSeed: Date.now(),
+    speed: 4.8,
+    pxOffset: 0,
+    moveLeft: false,
+    moveRight: false,
+    py: 0, // height above ground (0 = on ground, >0 = in air)
+    vy: 0,
+    squashX: 1,
+    squashY: 1,
+    flipDir: 0 as 0 | 1 | -1,
+    flipAngle: 0,
+    wasElevated: false,
+    isSliding: false,
+    slideTicks: 0,
+    slideQueued: false,
+    slideHeld: false,
+    jumpsUsed: 0,
+    totalJumps: 0,
+    boxjumps: 0,
+    boxjumpChain: 0,
+    platformWindowTicks: 0,
+    jumpCombo: 0,
+    jumpComboShowTicks: 0,
+    score: 0,
+    gold: 0,
+    blue: 0,
+    obstacles: [] as Obstacle[],
+    coins: [] as CoinObj[],
+    powerupOrbs: [] as PowerUpOrb[],
+    particles: [] as Particle[],
+    shake: 0,
+    nextSpawnX: 520,
+    objId: 1,
+    rng: mulberry32(Date.now()),
+    active: {
+      rocket: 0,
+      speed: 0,
+      shield: false,
+      dash: 0,
+      magnet: 0,
+      doubleCoins: 0,
+      invuln: 0,
+    },
+    standingOnTop: false,
+    usedSecondChance: false,
+    runStartMs: 0,
+    phase: (mode === 'multi' ? 'lobby' : 'countdown') as GamePhase,
+  });
+
+  const resetRunState = useCallback((seed: number, startActivePowerups = true) => {
+    const g = gRef.current;
+    const vw = canvasRef.current?.clientWidth || window.innerWidth;
+    const playerX = Math.min(220, vw * 0.22);
+    const lvl = customLevelRef.current;
+    raceSubmittedRef.current = false;
+
+    g.tick = 0;
+    g.lastFrameMs = 0;
+    g.lastPosEmitMs = 0;
+    g.worldX = 0;
+    g.roundSeed = seed;
+    g.finishWorldX = lvl ? lvl.lengthMeters * 12 : 0;
+    g.speed = 4.8;
+    g.pxOffset = 0;
+    g.moveLeft = false;
+    g.moveRight = false;
+    g.py = 0;
+    g.vy = 0;
+    g.squashX = 1;
+    g.squashY = 1;
+    g.flipDir = 0;
+    g.flipAngle = 0;
+    g.wasElevated = false;
+    g.isSliding = false;
+    g.slideTicks = 0;
+    g.slideQueued = false;
+    g.slideHeld = false;
+    g.jumpsUsed = 0;
+    g.totalJumps = 0;
+    g.boxjumps = 0;
+    g.boxjumpChain = 0;
+    g.platformWindowTicks = 0;
+    g.jumpCombo = 0;
+    g.jumpComboShowTicks = 0;
+    g.score = 0;
+    g.gold = 0;
+    g.blue = 0;
+    g.obstacles = [];
+    g.coins = [];
+    g.powerupOrbs = [];
+    g.particles = [];
+    g.shake = 0;
+    g.nextSpawnX = 480;
+    g.objId = 1;
+    g.rng = mulberry32(seed);
+    g.standingOnTop = false;
+    g.usedSecondChance = false;
+    g.active = {
+      rocket: 0,
+      speed: 0,
+      shield: false,
+      dash: 0,
+      magnet: lvl ? 0 : startActivePowerups ? 220 : 0,
+      doubleCoins: lvl ? 0 : startActivePowerups ? 220 : 0,
+      invuln: 0,
+    };
+
+    if (lvl) {
+      let idSeq = 1;
+      for (const obj of lvl.objects) {
+        const wx = playerX + obj.mx * 12;
+        const wy = obj.my * 48;
+        if (obj.kind === 'coin') {
+          g.coins.push({
+            id: idSeq++,
+            x: wx + 24,
+            yOffset: wy + 24,
+            isBlue: false,
+            collected: false,
+          });
+        } else if (obj.kind === 'jump_pad') {
+          g.obstacles.push({
+            id: idSeq++,
+            kind: 'spring',
+            x: wx,
+            yOffset: wy,
+            w: 44,
+            h: 26,
+          });
+        } else {
+          g.obstacles.push({
+            id: idSeq++,
+            kind: obj.kind,
+            x: wx,
+            yOffset: wy,
+            w: 48,
+            h: 48,
+          });
+        }
+      }
+      g.objId = idSeq;
+    } else {
+      // Pre-spawn endless obstacles/coins so track appears immediately during 3..2..1 countdown
+      while (g.nextSpawnX < vw + 420) {
+        g.nextSpawnX = spawnEndlessPattern(g, g.nextSpawnX, g.rng);
+      }
+    }
+
+    setVerifiedDone(false);
+    setHud({ score: 0, coins: 0, speedPct: 12, jumps: 0, boxjumps: 0, combo: 0 });
+    setRaceResult(null);
+  }, []);
+
+  const clearCountdownTimers = useCallback(() => {
+    for (const tid of countdownTimersRef.current) clearTimeout(tid);
+    countdownTimersRef.current = [];
+  }, []);
+
+  // Countdown sequence
+  const beginCountdown = useCallback(
+    (seed: number) => {
+      clearCountdownTimers();
+      resetRunState(seed, true);
+      gRef.current.phase = 'countdown';
+      setPhase('countdown');
+      setCountdownNum(3);
+      sound.countdown(false);
+
+      const t1 = window.setTimeout(() => {
+        setCountdownNum(2);
+        sound.countdown(false);
+      }, 950);
+      const t2 = window.setTimeout(() => {
+        setCountdownNum(1);
+        sound.countdown(false);
+      }, 1900);
+      const t3 = window.setTimeout(() => {
+        sound.countdown(true);
+        gRef.current.runStartMs = performance.now();
+        gRef.current.phase = 'playing';
+        setPhase('playing');
+      }, 2850);
+      countdownTimersRef.current = [t1, t2, t3];
+
+      return () => {
+        clearTimeout(t1);
+        clearTimeout(t2);
+        clearTimeout(t3);
+      };
+    },
+    [resetRunState, clearCountdownTimers],
+  );
+
+  // Start Singleplayer immediately on mount
+  useEffect(() => {
+    if (mode === 'single') {
+      return beginCountdown(Math.floor(Math.random() * 999999));
+    }
+  }, [mode, beginCountdown, customLevel]);
+
+  // Multiplayer Socket.IO wiring scoped by raceRoomId
+  useEffect(() => {
+    if (mode !== 'multi' || !socket) return;
+    setLobbyFullMsg('');
+    setLobbyError('');
+    setLobbyChat([]);
+    setWagerState(null);
+    setIsReady(false);
+    setRaceResult(null);
+    setLiveRivals([]);
+    setShowInviteDrawer(false);
+    setInvitedFriendMap({});
+    setIsPrivateLobby(String(raceRoomId).startsWith('private-'));
+    opponentsRef.current.clear();
+    opponentRenderRef.current.clear();
+
+    socket.emit('race:join', { roomId: raceRoomId });
+
+    const onState = (data: {
+      roomId?: RaceLobbyId;
+      phase: 'lobby' | 'countdown' | 'running' | 'intermission' | 'podium';
+      seed: number;
+      round?: number;
+      maxRounds?: number;
+      isPrivate?: boolean;
+      hostUsername?: string;
+      players: Array<OpponentRunner & { ready: boolean; isHost?: boolean; totalPoints?: number }>;
+      wager?: RaceWagerState | null;
+    }) => {
+      setLobbyPlayers(data.players);
+      setWagerState(data.wager || null);
+      if (typeof data.round === 'number') setCurrentRound(data.round);
+      if (typeof data.maxRounds === 'number') setMaxRounds(data.maxRounds);
+      if (typeof data.isPrivate === 'boolean') setIsPrivateLobby(data.isPrivate);
+      if (data.hostUsername) setLobbyHostName(data.hostUsername);
+
+      if (openWagerPendingRef.current && data.phase === 'lobby') {
+        openWagerPendingRef.current = false;
+        onConsumedOpenWagerRef.current?.();
+        setWagerGold(50);
+        setWagerBlue(0);
+        setWagerItems([]);
+        setShowWagerModal(true);
+      }
+
+      const activeIds = new Set(data.players.map(p => p.id));
+      for (const existingId of opponentsRef.current.keys()) {
+        if (!activeIds.has(existingId)) {
+          opponentsRef.current.delete(existingId);
+          opponentRenderRef.current.delete(existingId);
+        }
+      }
+      for (const p of data.players) {
+        if (p.id !== socket.id) {
+          if (data.phase === 'lobby' && (gRef.current.phase === 'lobby' || gRef.current.phase === 'countdown')) {
+            opponentsRef.current.set(p.id, { ...p });
+          } else if (!opponentsRef.current.has(p.id)) {
+            opponentsRef.current.set(p.id, { ...p });
+          } else if (data.phase === 'running') {
+            const existing = opponentsRef.current.get(p.id)!;
+            existing.alive = p.alive;
+            existing.skin = p.skin;
+            existing.equipped = p.equipped;
+            existing.dog = p.dog;
+            if (p.score > existing.score) existing.score = p.score;
+          }
+        } else if (data.phase === 'lobby') {
+          setIsReady(Boolean(p.ready));
+        }
+      }
+      if (data.phase === 'countdown' && gRef.current.phase === 'lobby') {
+        setShowWagerModal(false);
+        setShowInviteDrawer(false);
+        setIntermissionInfo(null);
+        spectateTargetIdRef.current = null;
+        setSpectateTargetId(null);
+        setSpectateTargetName('');
+        opponentRenderRef.current.clear();
+        beginCountdown(data.seed);
+      } else if (data.phase === 'running' && gRef.current.phase === 'countdown') {
+        clearCountdownTimers();
+        sound.countdown(true);
+        gRef.current.runStartMs = performance.now();
+        gRef.current.phase = 'playing';
+        setPhase('playing');
+      } else if (data.phase === 'lobby' && gRef.current.phase !== 'lobby' && gRef.current.phase !== 'podium') {
+        clearCountdownTimers();
+        gRef.current.phase = 'lobby';
+        setPhase('lobby');
+      }
+    };
+
+    const onRunner = (p: OpponentRunner) => {
+      if (p.id !== socket.id) {
+        opponentsRef.current.set(p.id, p);
+        const curRender = opponentRenderRef.current.get(p.id);
+        if (!curRender) {
+          opponentRenderRef.current.set(p.id, {
+            y: p.y || 0,
+            score: p.score || 0,
+            pxOffset: p.pxOffset || 0,
+            lastMs: performance.now(),
+          });
+        } else {
+          curRender.lastMs = performance.now();
+        }
+      }
+    };
+
+    const onChatHistory = (history: RaceChatMessage[]) => {
+      setLobbyChat(Array.isArray(history) ? history : []);
+    };
+
+    const onChat = (msg: RaceChatMessage) => {
+      setLobbyChat(prev => [...prev.slice(-39), msg]);
+    };
+
+    const onRaceError = (err: { message: string }) => {
+      const msg = err?.message || 'Lobby action failed.';
+      setLobbyError(msg);
+      if (msg.toLowerCase().includes('full')) {
+        setLobbyFullMsg(msg);
+      }
+      window.setTimeout(() => {
+        setLobbyError(cur => (cur === msg ? '' : cur));
+      }, 4500);
+    };
+
+    const onRoundEnd = (data: IntermissionInfo) => {
+      clearCountdownTimers();
+      if (intermissionTimerRef.current) clearInterval(intermissionTimerRef.current);
+      setIntermissionInfo(data);
+      setIntermissionSec(data.countdownSec || 5);
+      setCurrentRound(data.nextRound);
+      setMaxRounds(data.maxRounds || 3);
+      spectateTargetIdRef.current = null;
+      setSpectateTargetId(null);
+      setSpectateTargetName('');
+      gRef.current.phase = 'intermission';
+      setPhase('intermission');
+      sound.roundEnd();
+
+      intermissionTimerRef.current = window.setInterval(() => {
+        setIntermissionSec(prev => Math.max(0, prev - 1));
+      }, 1000);
+    };
+
+    const onRoundCountdown = (data: { round: number; maxRounds: number; seed: number; countdownSec?: number }) => {
+      clearCountdownTimers();
+      if (intermissionTimerRef.current) {
+        clearInterval(intermissionTimerRef.current);
+        intermissionTimerRef.current = null;
+      }
+      setIntermissionInfo(null);
+      setCurrentRound(data.round);
+      setMaxRounds(data.maxRounds || 3);
+      for (const op of opponentsRef.current.values()) {
+        op.alive = true;
+        op.score = 0;
+        op.y = 0;
+        op.vy = 0;
+        op.flipAngle = 0;
+        op.pxOffset = 0;
+        op.sliding = false;
+      }
+      opponentRenderRef.current.clear();
+      spectateTargetIdRef.current = null;
+      setSpectateTargetId(null);
+      setSpectateTargetName('');
+      beginCountdown(data.seed);
+    };
+
+    const onRoundStart = (data: { round: number; maxRounds: number; seed: number }) => {
+      if (intermissionTimerRef.current) {
+        clearInterval(intermissionTimerRef.current);
+        intermissionTimerRef.current = null;
+      }
+      setIntermissionInfo(null);
+      setCurrentRound(data.round);
+      setMaxRounds(data.maxRounds || 3);
+      if (gRef.current.phase !== 'playing') {
+        clearCountdownTimers();
+        for (const op of opponentsRef.current.values()) {
+          op.alive = true;
+          op.score = 0;
+          op.y = 0;
+          op.vy = 0;
+          op.flipAngle = 0;
+          op.pxOffset = 0;
+          op.sliding = false;
+        }
+        opponentRenderRef.current.clear();
+        spectateTargetIdRef.current = null;
+        setSpectateTargetId(null);
+        setSpectateTargetName('');
+        resetRunState(data.seed, true);
+        gRef.current.runStartMs = performance.now();
+        gRef.current.phase = 'playing';
+        setPhase('playing');
+        sound.countdown(true);
+      }
+    };
+
+    const onFinish = (res: RaceFinishResult) => {
+      clearCountdownTimers();
+      if (intermissionTimerRef.current) {
+        clearInterval(intermissionTimerRef.current);
+        intermissionTimerRef.current = null;
+      }
+      if (podiumTimerRef.current) {
+        clearInterval(podiumTimerRef.current);
+        podiumTimerRef.current = null;
+      }
+      setIntermissionInfo(null);
+      setRaceResult({
+        soloPractice: res.soloPractice,
+        podiumDurationSec: res.podiumDurationSec ?? 10,
+        maxRounds: res.maxRounds ?? 3,
+        winnerId: res.winnerId,
+        winnerName: res.winnerName,
+        wagerWinnerName: res.wagerWinnerName,
+        wagerPotGold: res.wagerPotGold,
+        wagerPotBlue: res.wagerPotBlue,
+        wagerPotItems: res.wagerPotItems,
+        standings: res.standings,
+      });
+
+      const sec = res.podiumDurationSec ?? 10;
+      setPodiumSec(sec);
+      podiumTimerRef.current = window.setInterval(() => {
+        setPodiumSec(prev => Math.max(0, prev - 1));
+      }, 1000);
+
+      gRef.current.phase = 'podium';
+      setPhase('podium');
+      if (res.winnerId === socket.id) sound.victory();
+      else sound.roundEnd();
+    };
+
+    const onPodiumEnd = () => {
+      clearCountdownTimers();
+      if (podiumTimerRef.current) {
+        clearInterval(podiumTimerRef.current);
+        podiumTimerRef.current = null;
+      }
+      setRaceResult(null);
+      setIsReady(false);
+      setCurrentRound(1);
+      gRef.current.phase = 'lobby';
+      setPhase('lobby');
+    };
+
+    socket.on('race:state', onState);
+    socket.on('race:runner', onRunner);
+    socket.on('race:chat_history', onChatHistory);
+    socket.on('race:chat', onChat);
+    socket.on('race:error', onRaceError);
+    socket.on('race:round_end', onRoundEnd);
+    socket.on('race:round_countdown', onRoundCountdown);
+    socket.on('race:round_start', onRoundStart);
+    socket.on('race:finish', onFinish);
+    socket.on('race:podium_end', onPodiumEnd);
+
+    return () => {
+      clearCountdownTimers();
+      if (intermissionTimerRef.current) clearInterval(intermissionTimerRef.current);
+      if (podiumTimerRef.current) clearInterval(podiumTimerRef.current);
+      socket.emit('race:leave');
+      socket.off('race:state', onState);
+      socket.off('race:runner', onRunner);
+      socket.off('race:chat_history', onChatHistory);
+      socket.off('race:chat', onChat);
+      socket.off('race:error', onRaceError);
+      socket.off('race:round_end', onRoundEnd);
+      socket.off('race:round_countdown', onRoundCountdown);
+      socket.off('race:round_start', onRoundStart);
+      socket.off('race:finish', onFinish);
+      socket.off('race:podium_end', onPodiumEnd);
+    };
+  }, [mode, socket, raceRoomId, token, beginCountdown, resetRunState, clearCountdownTimers]);
+
+  useEffect(() => {
+    const el = chatBoxRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [lobbyChat]);
+
+  const spawnPopup = (x: number, y: number, text: string, color: string) => {
+    gRef.current.particles.push({
+      x,
+      y,
+      vx: 0,
+      vy: -1.6,
+      life: 42,
+      maxLife: 42,
+      color,
+      size: 14,
+      kind: 'text',
+      text,
+    });
+  };
+
+  const spawnBurst = (
+    x: number,
+    y: number,
+    color: string,
+    count = 12,
+    kind: 'spark' | 'shard' = 'spark',
+    speedScale = 1,
+  ) => {
+    const g = gRef.current;
+    for (let i = 0; i < count; i += 1) {
+      const a = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
+      const spd = (2.2 + Math.random() * 4.5) * speedScale;
+      g.particles.push({
+        x,
+        y,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd - 1.2,
+        life: 24 + Math.floor(Math.random() * 14),
+        maxLife: 38,
+        color,
+        size: kind === 'shard' ? 5 + Math.random() * 4 : 3.2 + Math.random() * 2.5,
+        kind,
+        gravity: 0.22,
+      });
+    }
+  };
+
+  const spawnRing = (x: number, y: number, color: string, ringMax = 48) => {
+    gRef.current.particles.push({
+      x,
+      y,
+      vx: 0,
+      vy: 0,
+      life: 20,
+      maxLife: 20,
+      color,
+      size: 6,
+      kind: 'ring',
+      ringMax,
+    });
+  };
+
+  const triggerJump = useCallback(() => {
+    const g = gRef.current;
+    if (g.phase !== 'playing') return;
+    const bonuses = getEquippedBonuses(userRef.current);
+    const maxJumps = bonuses.extraJump ? 3 : 2;
+
+    if (g.jumpsUsed < maxJumps) {
+      const fromElevated = g.standingOnTop || g.wasElevated || g.py > 6;
+      const withinPlatformWindow = g.standingOnTop || g.platformWindowTicks > 0;
+      g.isSliding = false;
+      g.slideTicks = 0;
+      g.slideQueued = false;
+      g.vy = g.jumpsUsed === 0 ? 15.2 : 13.5;
+      g.jumpsUsed += 1;
+      g.totalJumps += 1;
+
+      if (withinPlatformWindow) {
+        g.jumpCombo = Math.min(99, Math.max(1, g.jumpCombo) + 1);
+        g.jumpComboShowTicks = 72;
+        g.platformWindowTicks = 0;
+        if (g.jumpCombo >= 2) {
+          sound.boxJump(g.jumpCombo);
+        }
+      } else if (g.jumpsUsed === 1 && g.py <= 6) {
+        g.jumpCombo = 0;
+      }
+
+      g.standingOnTop = false;
+      g.wasElevated = false;
+      // Frontflip on flat ground jump (+1), Backflip when jumping from crates/bridges/mid-air (-1)
+      g.flipDir = fromElevated ? -1 : 1;
+      g.flipAngle = 0;
+      g.squashX = 0.84;
+      g.squashY = 1.2;
+      sound.jump(g.jumpsUsed > 1);
+      const vw = canvasRef.current?.clientWidth || window.innerWidth;
+      const vh = canvasRef.current?.clientHeight || window.innerHeight;
+      const px = Math.min(220, vw * 0.22) + g.pxOffset;
+      const py = vh * 0.84 - g.py;
+      spawnBurst(px, py, g.jumpsUsed > 1 ? '#38bdf8' : '#e2e8f0', 6, 'spark', 0.55);
+    }
+  }, []);
+
+  const triggerSlideStart = useCallback(() => {
+    const g = gRef.current;
+    if (g.phase !== 'playing') return;
+    g.slideHeld = true;
+    if (g.py > 6 && !g.standingOnTop) {
+      g.vy = Math.min(g.vy, -14.5);
+      g.slideQueued = true;
+    } else if (!g.isSliding) {
+      g.isSliding = true;
+      g.slideTicks = 28;
+      g.slideQueued = false;
+      g.flipDir = 0;
+      g.flipAngle = 0;
+      g.squashX = 1.18;
+      g.squashY = 0.72;
+      sound.slide();
+      const vw = canvasRef.current?.clientWidth || window.innerWidth;
+      const vh = canvasRef.current?.clientHeight || window.innerHeight;
+      const px = Math.min(220, vw * 0.22) + g.pxOffset;
+      const py = vh * 0.84 - g.py;
+      spawnBurst(px - 10, py, '#fbbf24', 5, 'spark', 0.65);
+    }
+  }, []);
+
+  const triggerSlideEnd = useCallback(() => {
+    gRef.current.slideHeld = false;
+  }, []);
+
+  const activatePowerUp = useCallback(
+    async (key: PowerUpKey) => {
+      const g = gRef.current;
+      if (g.phase !== 'playing') return;
+      if ((userRef.current.powerups[key] || 0) <= 0) return;
+      try {
+        const res = await apiFetch<{ user: UserProfile }>('/api/powerup/use', {
+          method: 'POST',
+          token,
+          body: { key },
+        });
+        onUserUpdate(res.user);
+        sound.powerup();
+        if (key === 'rocket') g.active.rocket = 240;
+        if (key === 'speed') g.active.speed = 300;
+        if (key === 'shield') g.active.shield = true;
+        if (key === 'dash') g.active.dash = 180;
+        if (key === 'magnet') g.active.magnet = 480;
+        if (key === 'doubleCoins') g.active.doubleCoins = 600;
+        const vw = canvasRef.current?.clientWidth || window.innerWidth;
+        const vh = canvasRef.current?.clientHeight || window.innerHeight;
+        const px = Math.min(220, vw * 0.22) + g.pxOffset;
+        const py = vh * 0.84 - g.py - 44;
+        const col = POWERUP_INFO[key].color;
+        spawnBurst(px, py, col, 18, 'spark', 1.25);
+        spawnRing(px, py, col, 64);
+        spawnPopup(px, py - 24, `${POWERUP_INFO[key].name}!`, '#fde047');
+      } catch {
+        // Ignore if out of stock
+      }
+    },
+    [token, onUserUpdate],
+  );
+
+  const handleLevelComplete = useCallback(async () => {
+    const g = gRef.current;
+    const lvl = customLevelRef.current;
+    if (g.phase !== 'playing' || !lvl) return;
+    g.phase = 'completed';
+    setPhase('completed');
+    sound.buy();
+
+    const finalScore = lvl.lengthMeters;
+    const finalGold = g.gold + 25;
+    const finalBlue = g.blue;
+    const elapsedMs = g.runStartMs > 0 ? Math.max(1500, Math.round(performance.now() - g.runStartMs)) : Math.max(1500, Math.round((g.tick / 60) * 1000));
+    let gainedXp = Math.max(25, Math.floor(finalScore * 0.4));
+    let unlocked: string[] = [];
+
+    try {
+      const scoreRes = await apiFetch<{ user: UserProfile; gainedXp: number; unlockedAchievements: string[] }>(
+        '/api/score',
+        {
+          method: 'POST',
+          token,
+          body: {
+            score: finalScore,
+            gold: finalGold,
+            blue: finalBlue,
+            boxjumps: g.boxjumps,
+            isMultiplayer: false,
+            won: true,
+          },
+        },
+      );
+      let latestUser = scoreRes.user;
+      gainedXp = scoreRes.gainedXp;
+      unlocked = scoreRes.unlockedAchievements || [];
+
+      const clearRes = await apiFetch<{ user: UserProfile }>('/api/levels/clear', {
+        method: 'POST',
+        token,
+        body: { levelId: lvl.id, elapsedMs },
+      }).catch(() => null);
+      if (clearRes?.user) {
+        latestUser = clearRes.user;
+      }
+      onUserUpdateRef.current(latestUser);
+
+      if (verifyMode) {
+        const verRes = await apiFetch<{ level: CustomLevelData }>('/api/levels/verify', {
+          method: 'POST',
+          token,
+          body: { levelId: lvl.id },
+        });
+        setVerifiedDone(true);
+        onCustomLevelVerifiedRef.current?.(verRes.level);
+      }
+    } catch {
+      // Keep display stats
+    }
+
+    setFailStats({
+      score: finalScore,
+      gold: finalGold,
+      blue: finalBlue,
+      jumps: g.totalJumps,
+      boxjumps: g.boxjumps,
+      gainedXp,
+      unlocked,
+      usedSecondChance: false,
+      clearTimeMs: elapsedMs,
+    });
+  }, [token, verifyMode]);
+
+  const cycleSpectateTarget = useCallback((dir: 1 | -1) => {
+    const aliveOps = [...opponentsRef.current.values()]
+      .filter(op => op.alive)
+      .sort((a, b) => b.score - a.score);
+    if (aliveOps.length === 0) return;
+    const curIdx = aliveOps.findIndex(op => op.id === spectateTargetIdRef.current);
+    const nextIdx = curIdx === -1 ? 0 : (curIdx + dir + aliveOps.length) % aliveOps.length;
+    const picked = aliveOps[nextIdx];
+    spectateTargetIdRef.current = picked.id;
+    setSpectateTargetId(picked.id);
+    setSpectateTargetName(picked.username);
+  }, []);
+
+  const handleCrash = useCallback(async () => {
+    const g = gRef.current;
+    if (g.phase !== 'playing') return;
+    g.shake = 14;
+    const vw = canvasRef.current?.clientWidth || window.innerWidth;
+    const vh = canvasRef.current?.clientHeight || window.innerHeight;
+    const px = Math.min(220, vw * 0.22);
+    const py = vh * 0.84 - g.py - 40;
+    spawnBurst(px, py, '#ef4444', 22, 'shard', 1.45);
+    spawnRing(px, py, '#fca5a5', 75);
+    sound.crash();
+
+    const finalScore = Math.floor(g.score);
+    const finalGold = g.gold;
+    const finalBlue = g.blue;
+
+    if (mode === 'multi') {
+      if (socket) {
+        socket.emit('race:pos', {
+          y: g.py,
+          vy: g.vy,
+          score: Number(g.score.toFixed(2)),
+          alive: false,
+          frame: Math.floor(g.tick),
+          flipAngle: Number(g.flipAngle.toFixed(3)),
+          pxOffset: Number(g.pxOffset.toFixed(1)),
+          sliding: false,
+        });
+      }
+      const aliveOps = [...opponentsRef.current.values()]
+        .filter(op => op.alive)
+        .sort((a, b) => b.score - a.score);
+      if (aliveOps.length > 0) {
+        spectateTargetIdRef.current = aliveOps[0].id;
+        setSpectateTargetId(aliveOps[0].id);
+        setSpectateTargetName(aliveOps[0].username);
+      } else {
+        spectateTargetIdRef.current = null;
+        setSpectateTargetId(null);
+        setSpectateTargetName('');
+      }
+      g.phase = 'spectating';
+      setPhase('spectating');
+
+      if (!raceSubmittedRef.current) {
+        raceSubmittedRef.current = true;
+        apiFetch<{ user: UserProfile; gainedXp: number; unlockedAchievements: string[] }>('/api/score', {
+          method: 'POST',
+          token,
+          body: {
+            score: finalScore,
+            gold: finalGold,
+            blue: finalBlue,
+            boxjumps: g.boxjumps,
+            isMultiplayer: true,
+            won: false,
+          },
+        })
+          .then(res => onUserUpdateRef.current(res.user))
+          .catch(() => {});
+      }
+      return;
+    }
+
+    g.phase = 'failed';
+    setPhase('failed');
+
+    if (raceSubmittedRef.current) return;
+    raceSubmittedRef.current = true;
+
+    let gainedXp = Math.max(12, Math.floor(finalScore * 0.35) + finalGold * 2 + g.boxjumps * 5);
+    let unlocked: string[] = [];
+
+    try {
+      const res = await apiFetch<{ user: UserProfile; gainedXp: number; unlockedAchievements: string[] }>(
+        '/api/score',
+        {
+          method: 'POST',
+          token,
+          body: {
+            score: finalScore,
+            gold: finalGold,
+            blue: finalBlue,
+            boxjumps: g.boxjumps,
+            isMultiplayer: false,
+            won: false,
+          },
+        },
+      );
+      onUserUpdateRef.current(res.user);
+      gainedXp = res.gainedXp;
+      unlocked = res.unlockedAchievements || [];
+    } catch {
+      // Keep local display stats
+    }
+
+    setFailStats({
+      score: finalScore,
+      gold: finalGold,
+      blue: finalBlue,
+      jumps: g.totalJumps,
+      boxjumps: g.boxjumps,
+      gainedXp,
+      unlocked,
+      usedSecondChance: g.usedSecondChance,
+      clearTimeMs: 0,
+    });
+  }, [mode, socket, token]);
+
+  const handleCrashRef = useRef(handleCrash);
+  handleCrashRef.current = handleCrash;
+  const handleLevelCompleteRef = useRef(handleLevelComplete);
+  handleLevelCompleteRef.current = handleLevelComplete;
+
+  const handleSecondChance = useCallback(async () => {
+    if (userRef.current.blue < 1) return;
+    try {
+      const res = await apiFetch<{ user: UserProfile }>('/api/second-chance', {
+        method: 'POST',
+        token,
+      });
+      onUserUpdate(res.user);
+      sound.powerup();
+      const g = gRef.current;
+      g.usedSecondChance = true;
+      g.py = 90;
+      g.vy = 6;
+      g.jumpsUsed = 1;
+      g.active.invuln = 150;
+      g.obstacles = g.obstacles.filter(o => o.x > 460 || o.x + o.w < 120);
+      g.phase = 'playing';
+      setPhase('playing');
+    } catch {
+      // Ignore
+    }
+  }, [token, onUserUpdate]);
+
+  // Keyboard controls (Race Chat INPUT/TEXTAREA ignored)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (document.activeElement?.tagName || '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (e.code === 'ArrowLeft' || e.code === 'KeyA') {
+        e.preventDefault();
+        gRef.current.moveLeft = true;
+        return;
+      }
+      if (e.code === 'ArrowRight' || e.code === 'KeyD') {
+        e.preventDefault();
+        gRef.current.moveRight = true;
+        return;
+      }
+      if (e.repeat) return;
+      if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+        e.preventDefault();
+        if (gRef.current.phase === 'playing') {
+          triggerJump();
+        } else if (gRef.current.phase === 'failed' && mode === 'single') {
+          beginCountdown(Math.floor(Math.random() * 999999));
+        }
+      } else if (e.code === 'Enter' && gRef.current.phase === 'failed' && mode === 'single') {
+        beginCountdown(Math.floor(Math.random() * 999999));
+      } else if (e.code === 'ArrowDown' || e.code === 'KeyS') {
+        e.preventDefault();
+        triggerSlideStart();
+      } else if (e.code === 'Escape') {
+        if (gRef.current.phase === 'playing') {
+          gRef.current.phase = 'paused';
+          setPhase('paused');
+        } else if (gRef.current.phase === 'paused') {
+          gRef.current.lastFrameMs = performance.now();
+          gRef.current.phase = 'playing';
+          setPhase('playing');
+        } else if (gRef.current.phase === 'failed') {
+          onExit();
+        }
+      } else if (e.code === 'KeyB') activatePowerUp('rocket');
+      else if (e.code === 'KeyN') activatePowerUp('speed');
+      else if (e.code === 'KeyM') activatePowerUp('shield');
+      else if (e.code === 'KeyV') activatePowerUp('dash');
+      else if (e.code === 'KeyQ') activatePowerUp('magnet');
+      else if (e.code === 'KeyE') activatePowerUp('doubleCoins');
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'ArrowDown' || e.code === 'KeyS') {
+        triggerSlideEnd();
+      } else if (e.code === 'ArrowLeft' || e.code === 'KeyA') {
+        gRef.current.moveLeft = false;
+      } else if (e.code === 'ArrowRight' || e.code === 'KeyD') {
+        gRef.current.moveRight = false;
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      gRef.current.moveLeft = false;
+      gRef.current.moveRight = false;
+    };
+  }, [mode, beginCountdown, triggerJump, triggerSlideStart, triggerSlideEnd, activatePowerUp, onExit]);
+
+  // Main 60fps Game Loop
+  useEffect(() => {
+    const cv = canvasRef.current;
+    if (!cv) return;
+    const ctx = cv.getContext('2d');
+    if (!ctx) return;
+
+    let raf = 0;
+
+    const syncObstaclesToWorldX = (g: typeof gRef.current, targetWorldX: number, vw: number) => {
+      const rng = mulberry32(g.roundSeed);
+      let spawnX = 480;
+      g.obstacles = [];
+      g.coins = [];
+      g.powerupOrbs = [];
+      g.objId = 1;
+      while (spawnX - targetWorldX < vw + 420) {
+        spawnX = spawnEndlessPattern(g, spawnX, rng);
+      }
+      for (const o of g.obstacles) o.x -= targetWorldX;
+      for (const c of g.coins) c.x -= targetWorldX;
+      for (const orb of g.powerupOrbs) orb.x -= targetWorldX;
+      g.obstacles = g.obstacles.filter(o => o.x + o.w > -120);
+      g.coins = g.coins.filter(c => c.x > -60);
+      g.powerupOrbs = g.powerupOrbs.filter(o => o.x > -80);
+      g.rng = rng;
+      g.nextSpawnX = spawnX - targetWorldX;
+      g.worldX = targetWorldX;
+      g.score = targetWorldX / 28;
+    };
+
+    const frame = () => {
+      const g = gRef.current;
+      const now = performance.now();
+      const dt = g.lastFrameMs ? Math.min(2.0, Math.max(0.4, (now - g.lastFrameMs) / 16.6667)) : 1;
+      g.lastFrameMs = now;
+
+      const dpr = window.devicePixelRatio || 1;
+      const w = cv.clientWidth || window.innerWidth;
+      const h = cv.clientHeight || window.innerHeight;
+      if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+        cv.width = Math.round(w * dpr);
+        cv.height = Math.round(h * dpr);
+      }
+
+      const groundY = h * 0.84;
+      const basePlayerX = Math.min(220, w * 0.22);
+      const bonuses = getEquippedBonuses(userRef.current);
+
+      // Smoothly recover squash/stretch spring normalized to dt
+      const springFactor = Math.min(1, 0.22 * dt);
+      g.squashX += (1 - g.squashX) * springFactor;
+      g.squashY += (1 - g.squashY) * springFactor;
+
+      if (g.phase === 'playing') {
+        g.tick += dt;
+        const speedBoost = g.active.speed > 0 ? 1.42 : g.active.rocket > 0 ? 1.55 : g.active.dash > 0 ? 1.65 : 1;
+        const baseSpeed = (4.8 + Math.min(7.8, g.score / 250)) * bonuses.speedMult;
+        g.speed = baseSpeed * speedBoost;
+        const moveStep = g.speed * dt;
+        g.worldX += moveStep;
+        const pxPerMeter = customLevelRef.current ? 12 : 28;
+        g.score += moveStep / pxPerMeter;
+
+        // Horizontal movement left/right within screen bounds
+        const hDir = (g.moveRight ? 1 : 0) - (g.moveLeft ? 1 : 0);
+        if (hDir !== 0) {
+          const minOff = -(basePlayerX - 42);
+          const maxOff = Math.max(80, w - basePlayerX - 48);
+          g.pxOffset = Math.max(minOff, Math.min(maxOff, g.pxOffset + hDir * 4.6 * dt));
+        }
+
+        if (g.active.rocket > 0) g.active.rocket = Math.max(0, g.active.rocket - dt);
+        if (g.active.speed > 0) g.active.speed = Math.max(0, g.active.speed - dt);
+        if (g.active.dash > 0) g.active.dash = Math.max(0, g.active.dash - dt);
+        if (g.active.magnet > 0) g.active.magnet = Math.max(0, g.active.magnet - dt);
+        if (g.active.doubleCoins > 0) g.active.doubleCoins = Math.max(0, g.active.doubleCoins - dt);
+        if (g.active.invuln > 0) g.active.invuln = Math.max(0, g.active.invuln - dt);
+        if (g.platformWindowTicks > 0) g.platformWindowTicks = Math.max(0, g.platformWindowTicks - dt);
+        if (g.jumpComboShowTicks > 0) g.jumpComboShowTicks = Math.max(0, g.jumpComboShowTicks - dt);
+
+        // Slide duration management
+        if (g.isSliding) {
+          g.slideTicks -= dt;
+          if (g.slideHeld && (g.py <= 6 || g.standingOnTop) && g.slideTicks < 8) {
+            g.slideTicks = 8;
+          }
+          if (g.slideTicks <= 0 && !g.slideHeld) {
+            g.isSliding = false;
+            g.slideTicks = 0;
+          }
+        }
+
+        const curPlayerXPre = basePlayerX + g.pxOffset;
+
+        // Vertical physics
+        const prevPy = g.py;
+        const prevVy = g.vy;
+        const wasStandingTop = g.standingOnTop;
+        g.standingOnTop = false;
+        if (g.active.rocket > 0) {
+          g.isSliding = false;
+          g.slideQueued = false;
+          g.py += (155 - g.py) * Math.min(1, 0.16 * dt);
+          g.vy = 0;
+          g.jumpsUsed = 0;
+          g.flipDir = 0;
+          g.flipAngle = 0;
+        } else {
+          g.vy -= 0.72 * dt;
+          g.py += g.vy * dt;
+          if (g.py <= 0) {
+            if (prevPy > 2 && prevVy < -2) {
+              g.squashX = 1.24;
+              g.squashY = 0.78;
+              sound.land();
+              spawnBurst(curPlayerXPre, groundY, '#cbd5e1', 6, 'spark', 0.45);
+            }
+            g.py = 0;
+            g.vy = 0;
+            g.jumpsUsed = 0;
+            g.wasElevated = false;
+            g.boxjumpChain = 0;
+            if (g.platformWindowTicks <= 0 && g.jumpCombo > 0) {
+              g.jumpCombo = 0;
+            }
+            g.flipDir = 0;
+            g.flipAngle = 0;
+            if (g.slideQueued || g.slideHeld) {
+              g.slideQueued = false;
+              if (!g.isSliding) {
+                g.isSliding = true;
+                g.slideTicks = 28;
+                sound.slide();
+              }
+            }
+          }
+        }
+
+        // Spawn endless obstacles only when NOT playing a custom level
+        if (!customLevelRef.current) {
+          while (g.nextSpawnX < w + 420) {
+            g.nextSpawnX = spawnEndlessPattern(g, g.nextSpawnX, g.rng);
+          }
+          g.nextSpawnX -= moveStep;
+        }
+
+        // Move & check collisions
+        const playerX = basePlayerX + g.pxOffset;
+        let crashed = false;
+        const isCrouching = g.isSliding && (g.py <= 6 || g.standingOnTop);
+        const pHalfW = isCrouching ? 18 : 14;
+        const pHeight = isCrouching ? 28 : 76;
+
+        for (const o of g.obstacles) {
+          o.x -= moveStep;
+
+          const oLeft = o.x;
+          const oRight = o.x + o.w;
+          const oBottom = o.yOffset;
+          const oTop = o.yOffset + o.h;
+
+          const overlapX = playerX + pHalfW > oLeft + 4 && playerX - pHalfW < oRight - 4;
+          if (!overlapX) continue;
+
+          // Glass blocks ALWAYS shatter on any contact (front, top, bottom, corners) — never block or kill
+          if (o.kind === 'glass') {
+            if (g.py <= oTop + 4 && g.py + pHeight >= oBottom - 4) {
+              const bx = o.x + o.w / 2;
+              const by = groundY - o.yOffset - o.h / 2;
+              o.x = -500;
+              g.shake = Math.max(g.shake, 5);
+              sound.shatter();
+              spawnBurst(bx, by, '#67e8f9', 16, 'shard', 1.35);
+              spawnRing(bx, by, '#bae6fd', 52);
+              spawnPopup(playerX + 24, groundY - g.py - 62, 'SHATTER!', '#67e8f9');
+            }
+            continue;
+          }
+
+          if (o.kind === 'spring') {
+            if (g.py >= oBottom - 10 && g.py <= oTop + 10 && g.vy <= 2) {
+              g.isSliding = false;
+              g.slideTicks = 0;
+              g.vy = 20.5;
+              g.py = oTop + 4;
+              g.jumpsUsed = 1;
+              g.platformWindowTicks = 95;
+              g.flipDir = 1;
+              g.flipAngle = 0;
+              g.squashX = 0.8;
+              g.squashY = 1.26;
+              o.bounced = true;
+              sound.spring();
+              spawnBurst(playerX, groundY - g.py, '#38bdf8', 10, 'spark', 0.9);
+              spawnPopup(playerX, groundY - g.py - 85, 'BOING!', '#38bdf8');
+            }
+            continue;
+          }
+
+          if (o.kind === 'crate' || o.kind === 'bridge') {
+            // Land on top!
+            if (prevPy >= oTop - 12 && g.py <= oTop + 8 && g.vy <= 0) {
+              if (prevVy < -2.2) {
+                g.squashX = 1.22;
+                g.squashY = 0.8;
+                sound.land();
+              }
+              g.py = oTop;
+              g.vy = 0;
+              g.jumpsUsed = 0;
+              g.standingOnTop = true;
+              g.wasElevated = true;
+              g.platformWindowTicks = 95;
+              g.flipDir = 0;
+              g.flipAngle = 0;
+              if (!o.landed) {
+                o.landed = true;
+                g.boxjumps += 1;
+                g.boxjumpChain += 1;
+                sound.boxJump(g.boxjumpChain);
+                if (g.boxjumpChain >= 2) {
+                  const bonusGold = Math.min(10, g.boxjumpChain);
+                  g.gold += bonusGold;
+                  g.score += g.boxjumpChain * 25;
+                  spawnBurst(playerX, groundY - g.py, '#facc15', 14, 'spark', 0.95);
+                  spawnRing(playerX, groundY - g.py, '#a3e635', 52);
+                  spawnPopup(playerX, groundY - g.py - 92, `COMBO x${g.boxjumpChain}! +${bonusGold}🪙`, '#facc15');
+                } else {
+                  spawnBurst(playerX, groundY - g.py, '#a3e635', 8, 'spark', 0.7);
+                  spawnPopup(playerX, groundY - g.py - 90, '+Boxjump!', '#a3e635');
+                }
+              }
+              continue;
+            }
+            // Bridge lets you run safely underneath if below yOffset
+            if (o.kind === 'bridge' && g.py + pHeight <= oBottom + 6) {
+              continue;
+            }
+          }
+
+          // Overhead laser barrier lets you slide cleanly underneath
+          if (o.kind === 'overhead' && g.py + pHeight <= oBottom + 4) {
+            continue;
+          }
+
+          // Side or hazard collision
+          const overlapY = g.py < oTop - 5 && g.py + pHeight > oBottom + 5;
+          if (overlapY) {
+            if (g.active.rocket > 0 || g.active.dash > 0 || g.active.invuln > 0) {
+              if (g.active.dash > 0) {
+                const bx = o.x + o.w / 2;
+                const by = groundY - o.yOffset - o.h / 2;
+                o.x = -500;
+                g.shake = Math.max(g.shake, 5);
+                spawnBurst(bx, by, '#c084fc', 14, 'shard', 1.2);
+                spawnRing(bx, by, '#e879f9', 50);
+                spawnPopup(playerX + 30, groundY - g.py - 60, 'SMASH!', '#c084fc');
+              }
+            } else if (g.active.shield) {
+              g.active.shield = false;
+              g.active.invuln = 75;
+              o.x = -500;
+              g.shake = Math.max(g.shake, 7);
+              sound.powerup();
+              spawnBurst(playerX, groundY - g.py - 45, '#22d3ee', 16, 'shard', 1.15);
+              spawnRing(playerX, groundY - g.py - 45, '#67e8f9', 62);
+              spawnPopup(playerX, groundY - g.py - 80, 'Shield Saved!', '#22d3ee');
+            } else {
+              crashed = true;
+            }
+          }
+        }
+
+        // Trigger backflip when running/dropping off a high obstacle without jumping
+        if (wasStandingTop && !g.standingOnTop && g.py > 6 && g.flipDir === 0) {
+          g.flipDir = -1;
+          g.flipAngle = 0;
+          g.wasElevated = false;
+        }
+        // Advance 360-degree flip rotation while airborne
+        if (g.py > 0 && !g.standingOnTop && g.flipDir !== 0) {
+          g.flipAngle += g.flipDir * 0.24 * dt;
+          if (Math.abs(g.flipAngle) >= Math.PI * 2) {
+            g.flipAngle = 0;
+            g.flipDir = 0;
+          }
+        }
+
+        g.obstacles = g.obstacles.filter(o => o.x + o.w > -120);
+
+        // Collectible PowerUp orbs
+        for (const orb of g.powerupOrbs) {
+          orb.x -= moveStep;
+          if (orb.collected) continue;
+          const oy = groundY - orb.yOffset;
+          const pyCenter = groundY - g.py - (g.isSliding ? 20 : 42);
+          if (Math.hypot(playerX - orb.x, pyCenter - oy) < 42) {
+            orb.collected = true;
+            sound.powerup();
+            if (orb.key === 'rocket') g.active.rocket = 240;
+            if (orb.key === 'speed') g.active.speed = 300;
+            if (orb.key === 'shield') g.active.shield = true;
+            if (orb.key === 'dash') g.active.dash = 180;
+            if (orb.key === 'magnet') g.active.magnet = 480;
+            if (orb.key === 'doubleCoins') g.active.doubleCoins = 600;
+            const col = POWERUP_INFO[orb.key].color;
+            spawnBurst(orb.x, oy, col, 16, 'spark', 1.2);
+            spawnRing(orb.x, oy, col, 58);
+            spawnPopup(orb.x, oy - 22, `${POWERUP_INFO[orb.key].icon} ${POWERUP_INFO[orb.key].name}!`, col);
+          }
+        }
+        g.powerupOrbs = g.powerupOrbs.filter(o => !o.collected && o.x > -80);
+
+        // Coins movement & magnet pull
+        const magnetR = (g.active.magnet > 0 ? 230 : 48) + bonuses.magnetRadius;
+        for (const c of g.coins) {
+          c.x -= moveStep;
+          if (c.collected) continue;
+          const cy = groundY - c.yOffset;
+          const pyCenter = groundY - g.py - (g.isSliding ? 20 : 42);
+          const dist = Math.hypot(playerX - c.x, pyCenter - cy);
+
+          if (dist < magnetR && dist > 1) {
+            const pull = (g.active.magnet > 0 ? 11 : 4.5) * dt;
+            c.x += ((playerX - c.x) / dist) * pull;
+            c.yOffset += ((g.py + (g.isSliding ? 20 : 42) - c.yOffset) / dist) * pull;
+          }
+
+          if (dist < 38) {
+            c.collected = true;
+            const mult = g.active.doubleCoins > 0 ? 2 : 1;
+            if (c.isBlue) {
+              g.blue += 1 * mult;
+              sound.coin(true);
+              spawnBurst(c.x, cy, '#38bdf8', 10, 'spark', 0.8);
+              spawnRing(c.x, cy, '#38bdf8', 32);
+              spawnPopup(c.x, cy - 16, `+${1 * mult} 💎`, '#38bdf8');
+            } else {
+              g.gold += 1 * mult;
+              sound.coin(false);
+              spawnBurst(c.x, cy, '#facc15', 8, 'spark', 0.7);
+              spawnPopup(c.x, cy - 16, `+${1 * mult}`, '#fde047');
+            }
+          }
+        }
+        g.coins = g.coins.filter(c => !c.collected && c.x > -60);
+
+        if (crashed) {
+          handleCrashRef.current();
+        } else if (customLevelRef.current && g.finishWorldX > 0 && g.worldX >= g.finishWorldX) {
+          handleLevelCompleteRef.current();
+        } else if (mode === 'multi' && socket && now - g.lastPosEmitMs >= 65) {
+          g.lastPosEmitMs = now;
+          socket.emit('race:pos', {
+            y: Number(g.py.toFixed(1)),
+            vy: Number(g.vy.toFixed(2)),
+            score: Number(g.score.toFixed(2)),
+            alive: true,
+            frame: Math.floor(g.tick),
+            flipAngle: Number(g.flipAngle.toFixed(3)),
+            pxOffset: Number(g.pxOffset.toFixed(1)),
+            sliding: isCrouching,
+          });
+        }
+
+        if (Math.floor(g.tick) % 4 === 0) {
+          setHud({
+            score: Math.floor(g.score),
+            coins: g.gold + g.blue,
+            speedPct: Math.min(100, Math.round(((g.speed - 4.4) / 12) * 100)),
+            jumps: g.totalJumps,
+            boxjumps: g.boxjumps,
+            combo: Math.max(g.boxjumpChain, g.jumpCombo),
+          });
+          if (mode === 'multi' && socket) {
+            const list = [
+              { id: socket.id || 'me', username: userRef.current.username, score: Math.floor(g.score), alive: true },
+              ...[...opponentsRef.current.values()].map(op => ({
+                id: op.id,
+                username: op.username,
+                score: Math.floor(op.score || 0),
+                alive: op.alive,
+              })),
+            ].sort((a, b) => (a.alive !== b.alive ? (a.alive ? -1 : 1) : b.score - a.score));
+            setLiveRivals(list);
+          }
+        }
+      } else if (g.phase === 'spectating' && mode === 'multi') {
+        g.tick += dt;
+        const aliveOps = [...opponentsRef.current.values()]
+          .filter(op => op.alive)
+          .sort((a, b) => b.score - a.score);
+        let target = spectateTargetIdRef.current ? opponentsRef.current.get(spectateTargetIdRef.current) || null : null;
+        if (!target || !target.alive) {
+          target = aliveOps[0] || null;
+          if (target && spectateTargetIdRef.current !== target.id) {
+            spectateTargetIdRef.current = target.id;
+            setSpectateTargetId(target.id);
+            setSpectateTargetName(target.username);
+          } else if (!target && spectateTargetIdRef.current !== null) {
+            spectateTargetIdRef.current = null;
+            setSpectateTargetId(null);
+            setSpectateTargetName('');
+          }
+        }
+
+        if (target && target.alive) {
+          const desiredWorldX = Math.max(0, target.score * 28);
+          if (Math.abs(desiredWorldX - g.worldX) > 260) {
+            syncObstaclesToWorldX(g, desiredWorldX, w);
+          } else {
+            const estSpeed = 4.8 + Math.min(7.8, target.score / 250);
+            const step = Math.max(0, (estSpeed + (desiredWorldX - g.worldX) * 0.14) * dt);
+            g.speed = step / dt;
+            g.worldX += step;
+            g.score = g.worldX / 28;
+            for (const o of g.obstacles) o.x -= step;
+            for (const c of g.coins) c.x -= step;
+            for (const orb of g.powerupOrbs) orb.x -= step;
+            while (g.nextSpawnX < w + 420) {
+              g.nextSpawnX = spawnEndlessPattern(g, g.nextSpawnX, g.rng);
+            }
+            g.nextSpawnX -= step;
+            g.obstacles = g.obstacles.filter(o => o.x + o.w > -120);
+            g.coins = g.coins.filter(c => c.x > -60);
+            g.powerupOrbs = g.powerupOrbs.filter(o => o.x > -80);
+          }
+        }
+
+        if (Math.floor(g.tick) % 4 === 0 && socket) {
+          const list = [
+            { id: socket.id || 'me', username: userRef.current.username, score: Math.floor(g.score), alive: false },
+            ...[...opponentsRef.current.values()].map(op => ({
+              id: op.id,
+              username: op.username,
+              score: Math.floor(op.score || 0),
+              alive: op.alive,
+            })),
+          ].sort((a, b) => (a.alive !== b.alive ? (a.alive ? -1 : 1) : b.score - a.score));
+          setLiveRivals(list);
+          if (target) {
+            setHud(prev => ({
+              ...prev,
+              score: Math.floor(target.score),
+              speedPct: Math.min(100, Math.round(((g.speed - 4.4) / 12) * 100)),
+            }));
+          }
+        }
+      }
+
+      // Update particles & camera shake
+      if (g.shake > 0) g.shake = Math.max(0, g.shake - 0.9 * dt);
+      for (const p of g.particles) {
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        if (p.gravity) p.vy += p.gravity * dt;
+        p.life -= dt;
+      }
+      g.particles = g.particles.filter(p => p.life > 0);
+
+      // ---------- RENDER FRAME ----------
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      if (g.shake > 0.2) {
+        ctx.translate((Math.random() - 0.5) * g.shake, (Math.random() - 0.5) * g.shake);
+      }
+
+      drawScenery(ctx, w, h, userRef.current.bg, g.worldX, 'gameplay');
+
+      // Scale world cleanly around groundY on compact phone landscape screens (e.g. 360px height)
+      const worldScale = h < 500 ? Math.max(0.62, h / 500) : 1;
+      const drawPlayerX = basePlayerX + g.pxOffset;
+      ctx.save();
+      if (worldScale < 1) {
+        ctx.translate(basePlayerX, groundY);
+        ctx.scale(worldScale, worldScale);
+        ctx.translate(-basePlayerX, -groundY);
+      }
+
+      // Custom level Finish Gate Banner
+      if (customLevelRef.current && g.finishWorldX > 0) {
+        const fx = basePlayerX + (g.finishWorldX - g.worldX);
+        if (fx > -60 && fx < w + 120) {
+          ctx.save();
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(fx, groundY - 190, 8, 190);
+          ctx.fillStyle = '#10b981';
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.roundRect(fx - 44, groundY - 216, 96, 30, 6);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 14px Fredoka, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('FINISH 🏁', fx + 4, groundY - 196);
+          ctx.restore();
+        }
+      }
+
+      // Draw obstacles
+      for (const o of g.obstacles) {
+        if (o.kind === 'crate') {
+          drawWoodenCrate(ctx, o.x, groundY - o.yOffset - o.h, o.w, o.h);
+        } else if (o.kind === 'glass') {
+          drawGlassBlock(ctx, o.x, groundY - o.yOffset - o.h, o.w, o.h);
+        } else if (o.kind === 'bridge') {
+          drawWoodenBridge(ctx, o.x, groundY - o.yOffset - o.h, o.w, o.h, o.yOffset);
+        } else if (o.kind === 'saw') {
+          drawSawblade(ctx, o.x + o.w / 2, groundY - o.yOffset - o.h / 2 + 4, o.w / 2, g.tick * 0.16);
+        } else if (o.kind === 'spring') {
+          drawSpringPad(ctx, o.x, groundY - o.yOffset, o.w, o.h, Boolean(o.bounced));
+        } else if (o.kind === 'overhead') {
+          drawOverheadBarrier(ctx, o.x, groundY - o.yOffset - o.h, o.w, o.h, g.tick);
+        }
+      }
+
+      // Draw coins
+      for (const c of g.coins) {
+        if (c.collected) continue;
+        drawCoin(ctx, c.x, groundY - c.yOffset, c.isBlue, g.tick);
+      }
+
+      // Draw collectible PowerUp orbs
+      for (const orb of g.powerupOrbs) {
+        if (orb.collected) continue;
+        const info = POWERUP_INFO[orb.key];
+        const oy = groundY - orb.yOffset + Math.sin(g.tick * 0.12 + orb.id) * 6;
+        ctx.save();
+        ctx.translate(orb.x, oy);
+        ctx.fillStyle = info.color;
+        ctx.globalAlpha = 0.25 + Math.sin(g.tick * 0.16) * 0.1;
+        ctx.beginPath();
+        ctx.arc(0, 0, 24, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = '#0f172a';
+        ctx.strokeStyle = info.color;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(0, 0, 17, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.font = '16px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(info.icon, 0, 1);
+        ctx.restore();
+      }
+
+      // Draw multiplayer opponents (and featured spectate target at basePlayerX!)
+      if (mode === 'multi') {
+        const lerpF = Math.min(1, 0.3 * dt);
+        for (const op of opponentsRef.current.values()) {
+          const curR = opponentRenderRef.current.get(op.id);
+          const targetScore = Number(op.score || 0);
+          const targetY = Number(op.y || 0);
+          const targetPx = Number(op.pxOffset || 0);
+          if (!curR) {
+            opponentRenderRef.current.set(op.id, {
+              y: targetY,
+              score: targetScore,
+              pxOffset: targetPx,
+              lastMs: now,
+            });
+          } else {
+            curR.y += (targetY - curR.y) * lerpF;
+            curR.score += (targetScore - curR.score) * lerpF;
+            curR.pxOffset += (targetPx - curR.pxOffset) * lerpF;
+          }
+        }
+
+        const spectateId = g.phase === 'spectating' ? spectateTargetIdRef.current : null;
+        const spectatedRender = spectateId ? opponentRenderRef.current.get(spectateId) : null;
+        const spectatedOp = spectateId ? opponentsRef.current.get(spectateId) : null;
+        const camScore =
+          g.phase === 'spectating' && (spectatedRender || spectatedOp)
+            ? (spectatedRender?.score ?? spectatedOp?.score ?? g.score)
+            : g.score;
+
+        for (const op of opponentsRef.current.values()) {
+          if (!op.alive) continue;
+          const sr = opponentRenderRef.current.get(op.id);
+          const drawScore = sr ? sr.score : op.score;
+          const drawY = sr ? sr.y : op.y;
+          const drawPxOff = sr ? sr.pxOffset : op.pxOffset || 0;
+          const isFeatured = g.phase === 'spectating' && op.id === spectateId;
+          const relX = isFeatured
+            ? basePlayerX + drawPxOff
+            : basePlayerX + (drawScore - camScore) * 14 + drawPxOff;
+          if (relX < -80 || relX > w + 80) continue;
+          ctx.save();
+          ctx.globalAlpha = isFeatured ? 1 : 0.78;
+          drawRunnerCharacter(ctx, relX, groundY - drawY, {
+            skinId: op.skin,
+            equipped: op.equipped,
+            dogId: op.dog,
+            scale: isFeatured ? 1 : 0.92,
+            animTime: g.tick,
+            running: drawY <= 2 && !op.sliding,
+            jumping: drawY > 2,
+            sliding: Boolean(op.sliding) && drawY <= 6,
+            flipAngle: op.flipAngle || 0,
+          });
+          ctx.font = 'bold 12px Fredoka, sans-serif';
+          ctx.fillStyle = isFeatured ? '#fde047' : '#ffffff';
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 3;
+          ctx.textAlign = 'center';
+          ctx.strokeText(op.username, relX, groundY - drawY - (op.sliding ? 64 : 102));
+          ctx.fillText(op.username, relX, groundY - drawY - (op.sliding ? 64 : 102));
+          ctx.restore();
+        }
+      }
+
+      // Draw local player + floating 'x2'/'x3' Jump Combo indicator directly overhead
+      if (g.phase !== 'failed' && g.phase !== 'spectating' && g.phase !== 'podium') {
+        const blink = g.active.invuln > 0 && Math.floor(g.active.invuln / 5) % 2 === 0;
+        const crouchingPose = g.phase === 'playing' && g.isSliding && (g.py <= 6 || g.standingOnTop);
+        if (!blink) {
+          drawRunnerCharacter(ctx, drawPlayerX, groundY - g.py, {
+            skinId: userRef.current.skin,
+            equipped: userRef.current.equipped,
+            dogId: userRef.current.dog.equipped,
+            scale: 1,
+            squashX: g.squashX,
+            squashY: g.squashY,
+            flipAngle: g.flipAngle,
+            animTime: g.phase === 'countdown' ? 0 : g.tick,
+            running: g.phase === 'playing' && g.py === 0,
+            jumping: g.py > 0,
+            sliding: crouchingPose,
+            shielded: g.active.shield,
+            rocketActive: g.active.rocket > 0,
+            magnetActive: g.active.magnet > 0,
+            speedActive: g.active.speed > 0,
+            dashActive: g.active.dash > 0,
+          });
+        }
+
+        const overheadCombo = Math.max(g.boxjumpChain, g.jumpCombo);
+        if (overheadCombo >= 2 && (g.jumpComboShowTicks > 0 || g.boxjumpChain >= 2)) {
+          const badgeY = groundY - g.py - (crouchingPose ? 58 : 114) + Math.sin(g.tick * 0.25) * 3;
+          const label = `x${overheadCombo}`;
+          ctx.save();
+          ctx.translate(drawPlayerX, badgeY);
+          const pulse = 1 + Math.sin(g.tick * 0.35) * 0.08;
+          ctx.scale(pulse, pulse);
+          ctx.font = '900 18px Fredoka, sans-serif';
+          const tw = Math.max(38, ctx.measureText(label).width + 16);
+          const grad = ctx.createLinearGradient(-tw / 2, -13, tw / 2, 13);
+          grad.addColorStop(0, '#fde047');
+          grad.addColorStop(1, '#84cc16');
+          ctx.fillStyle = grad;
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.roundRect(-tw / 2, -13, tw, 26, 10);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#0f172a';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, 0, 1);
+          ctx.restore();
+        }
+      }
+
+      // Draw particles (sparks, shards, rings, popups)
+      for (const p of g.particles) {
+        const alpha = Math.max(0, p.life / p.maxLife);
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        if (p.kind === 'ring') {
+          const progress = 1 - alpha;
+          const r = p.size + (p.ringMax || 48) * progress;
+          ctx.strokeStyle = p.color;
+          ctx.lineWidth = Math.max(1.5, 4 * alpha);
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (p.kind === 'shard') {
+          ctx.translate(p.x, p.y);
+          ctx.rotate(p.life * 0.2);
+          ctx.fillStyle = p.color;
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 1;
+          ctx.fillRect(-p.size / 2, -p.size / 2, p.size, p.size);
+          ctx.strokeRect(-p.size / 2, -p.size / 2, p.size, p.size);
+        } else if (p.kind === 'spark') {
+          ctx.fillStyle = p.color;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.size * (0.4 + 0.6 * alpha), 0, Math.PI * 2);
+          ctx.fill();
+        } else if (p.text) {
+          ctx.font = 'bold 16px Fredoka, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 3.5;
+          ctx.strokeText(p.text, p.x, p.y);
+          ctx.fillStyle = p.color;
+          ctx.fillText(p.text, p.x, p.y);
+        }
+        ctx.restore();
+      }
+
+      ctx.restore(); // end worldScale transform
+      ctx.restore();
+      raf = requestAnimationFrame(frame);
+    };
+
+    raf = requestAnimationFrame(frame);
+    return () => cancelAnimationFrame(raf);
+  }, [mode, socket]);
+
+  const gActive = gRef.current.active;
+
+  return (
+    <div className="relative w-screen h-dvh overflow-hidden select-none">
+      <canvas
+        ref={canvasRef}
+        onPointerDown={() => {
+          if (phase === 'playing') triggerJump();
+        }}
+        className="w-full h-full block cursor-pointer touch-none"
+      />
+
+      {/* TOP-LEFT HUD (Clean floating arcade pills + Combo Counter) */}
+      <div className="absolute top-2.5 left-2.5 sm:top-3.5 sm:left-4 z-10 flex flex-wrap items-center gap-2 pointer-events-none max-w-[74vw]">
+        <div className="flex flex-wrap items-center gap-2.5 sm:gap-4 rounded-2xl bg-slate-950/65 backdrop-blur-md border border-white/15 px-3 py-1.5 shadow-lg">
+          <div className="font-display text-sm sm:text-lg font-bold text-white flex items-baseline gap-1">
+            <span className="text-slate-300 text-xs uppercase tracking-wider">Score</span>
+            <span className="font-num text-white">{hud.score}m</span>
+          </div>
+          <div className="font-display text-sm sm:text-lg font-bold text-amber-300 flex items-baseline gap-1">
+            <span className="text-amber-200/75 text-xs uppercase tracking-wider">Coins</span>
+            <span className="font-num">{hud.coins}</span>
+          </div>
+          <div className="font-display text-sm sm:text-lg font-bold text-lime-400 flex items-baseline gap-1">
+            <span className="text-lime-200/75 text-xs uppercase tracking-wider">Best</span>
+            <span className="font-num">{Math.max(user.best, hud.score)}</span>
+          </div>
+        </div>
+
+        {hud.combo >= 2 && (
+          <div className="px-2.5 py-1 rounded-xl bg-gradient-to-r from-amber-400 to-lime-400 text-slate-950 font-display text-xs sm:text-sm font-black shadow-lg tracking-wide">
+            COMBO x{hud.combo}
+          </div>
+        )}
+
+        {/* Active Powerup badges */}
+        <div className="flex items-center gap-1">
+          {gActive.magnet > 0 && <span className="text-base sm:text-lg drop-shadow">🧲</span>}
+          {gActive.doubleCoins > 0 && <span className="text-base sm:text-lg drop-shadow">🏅</span>}
+          {gActive.shield && <span className="text-base sm:text-lg drop-shadow">🛡️</span>}
+          {gActive.rocket > 0 && <span className="text-base sm:text-lg drop-shadow">🚀</span>}
+          {gActive.speed > 0 && <span className="text-base sm:text-lg drop-shadow">⚡</span>}
+          {gActive.dash > 0 && <span className="text-base sm:text-lg drop-shadow">💨</span>}
+        </div>
+      </div>
+
+      {/* LIVE MULTIPLAYER RIVALS HUD */}
+      {mode === 'multi' && (phase === 'playing' || phase === 'countdown' || phase === 'spectating') && liveRivals.length > 0 && (
+        <div className="hidden sm:flex absolute top-3 left-1/2 -translate-x-1/2 z-10 items-center gap-1.5 bg-slate-950/75 backdrop-blur-md border border-white/15 rounded-full px-3 py-1 pointer-events-none shadow-lg">
+          <span className="px-2 py-0.5 rounded-full bg-amber-400/20 border border-amber-400/50 text-amber-300 font-display text-[11px] font-bold">
+            R{currentRound}/{maxRounds}
+          </span>
+          {liveRivals.slice(0, 4).map((r, idx) => (
+            <div
+              key={r.id}
+              className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                r.id === socket?.id
+                  ? 'bg-sky-500/30 text-sky-200 border border-sky-400/50'
+                  : r.id === spectateTargetId
+                    ? 'bg-amber-400/30 text-amber-200 border border-amber-300'
+                    : 'text-slate-200'
+              } ${!r.alive ? 'opacity-50 line-through' : ''}`}
+            >
+              <span className="font-num text-amber-300">#{idx + 1}</span>
+              <span className="max-w-[76px] truncate">{r.username}</span>
+              <span className="font-num text-slate-300">{r.score}m</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* SPECTATOR CAMERA CONTROLS BAR */}
+      {mode === 'multi' && phase === 'spectating' && (
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 sm:gap-3 bg-slate-950/85 backdrop-blur-md border border-sky-400/60 rounded-2xl px-4 py-2 text-white shadow-2xl">
+          <Eye className="w-4 h-4 text-sky-400 shrink-0" />
+          <div className="text-xs sm:text-sm font-display font-bold">
+            {spectateTargetName ? (
+              <span>
+                Spectating <span className="text-amber-300">{spectateTargetName}</span>
+              </span>
+            ) : (
+              <span className="text-slate-300">All runners finished · Calculating scores...</span>
+            )}
+          </div>
+          {spectateTargetName && (
+            <div className="flex items-center gap-1.5 ml-1">
+              <button
+                onClick={() => cycleSpectateTarget(-1)}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/10 text-xs font-bold flex items-center gap-0.5 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Prev</span>
+              </button>
+              <button
+                onClick={() => cycleSpectateTarget(1)}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/10 text-xs font-bold flex items-center gap-0.5 cursor-pointer"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TOP-RIGHT HUD: Pause + Speed Bar */}
+      <div className="absolute top-2.5 right-2.5 sm:top-3.5 sm:right-4 z-10 flex flex-col items-end gap-1.5">
+        {mode === 'single' && (
+          <button
+            onClick={() => {
+              if (phase === 'playing') {
+                gRef.current.phase = 'paused';
+                setPhase('paused');
+              } else if (phase === 'paused') {
+                gRef.current.lastFrameMs = performance.now();
+                gRef.current.phase = 'playing';
+                setPhase('playing');
+              }
+            }}
+            className="arcade-btn w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-slate-950/75 backdrop-blur-md border border-white/25 text-white flex items-center justify-center shadow-lg cursor-pointer"
+          >
+            {phase === 'paused' ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+          </button>
+        )}
+
+        <div className="w-20 sm:w-28 bg-slate-950/75 backdrop-blur-md border border-white/15 rounded-xl p-1.5 shadow-lg">
+          <div className="text-[9px] sm:text-[10px] font-bold text-slate-200 text-center leading-none mb-1 uppercase tracking-wider">
+            Speed
+          </div>
+          <div className="w-full h-2 sm:h-2.5 bg-slate-800 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-gradient-to-r from-sky-400 via-amber-400 to-rose-500 transition-all"
+              style={{ width: `${Math.max(10, hud.speedPct)}%` }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* COUNTDOWN BANNER */}
+      {phase === 'countdown' && (
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center pointer-events-none px-4 text-center">
+          <div className="font-display text-2xl sm:text-4xl font-bold text-amber-300 text-outline mb-2">
+            {mode === 'multi' ? `Round ${currentRound} of ${maxRounds} — Coin Magnet + Double Coins!` : 'Coin Magnet + Double Coins!'}
+          </div>
+          <div className="font-display text-7xl sm:text-8xl font-bold text-white text-outline-lg">
+            {countdownNum}
+          </div>
+          <div className="mt-2 px-3 py-1 rounded-full bg-slate-950/60 backdrop-blur-sm border border-white/15 text-xs font-bold text-sky-200">
+            Space / Tap: Jump · A / D: Move L/R · S / ↓: Slide & Fast-Fall
+          </div>
+        </div>
+      )}
+
+      {/* BOTTOM POWERUP HOTBAR + L/R MOVE + JUMP & SLIDE */}
+      {(phase === 'playing' || phase === 'countdown') && (
+        <div className="absolute bottom-2.5 sm:bottom-3 left-1/2 -translate-x-1/2 z-20 max-w-[97vw] flex items-center gap-1 sm:gap-1.5 bg-slate-950/80 backdrop-blur-md border border-white/15 rounded-2xl px-2 sm:px-2.5 py-1.5 shadow-2xl overflow-x-auto game-scroll">
+          {HOTBAR_KEYS.map(({ key, shortcut }) => {
+            const info = POWERUP_INFO[key];
+            const count = user.powerups[key] || 0;
+            return (
+              <button
+                key={key}
+                onClick={e => {
+                  e.stopPropagation();
+                  activatePowerUp(key);
+                }}
+                title={`${info.name} (${shortcut})`}
+                className={`relative w-9 h-9 sm:w-11 sm:h-11 rounded-xl border border-white/15 bg-slate-800/90 hover:bg-slate-700 flex items-center justify-center text-base sm:text-xl cursor-pointer shrink-0 transition-colors ${
+                  count <= 0 ? 'opacity-45' : ''
+                }`}
+              >
+                <span>{info.icon}</span>
+                <span className="absolute -top-1 -right-1 px-1 rounded-md bg-amber-400 text-slate-950 font-num text-[9px] font-extrabold">
+                  {count}
+                </span>
+                <span className="hidden sm:block absolute -bottom-1 left-1/2 -translate-x-1/2 px-1 rounded bg-slate-950 text-white font-num text-[9px] font-bold">
+                  {shortcut}
+                </span>
+              </button>
+            );
+          })}
+
+          <button
+            onPointerDown={e => {
+              e.stopPropagation();
+              gRef.current.moveLeft = true;
+            }}
+            onPointerUp={e => {
+              e.stopPropagation();
+              gRef.current.moveLeft = false;
+            }}
+            onPointerLeave={() => {
+              gRef.current.moveLeft = false;
+            }}
+            onPointerCancel={() => {
+              gRef.current.moveLeft = false;
+            }}
+            title="Move Left (A / ←)"
+            className="relative h-9 sm:h-11 px-2.5 rounded-xl border border-white/25 bg-slate-800/90 hover:bg-slate-700 text-white font-display text-xs font-bold flex items-center justify-center cursor-pointer shrink-0 touch-none"
+          >
+            ◀
+          </button>
+
+          <button
+            onPointerDown={e => {
+              e.stopPropagation();
+              gRef.current.moveRight = true;
+            }}
+            onPointerUp={e => {
+              e.stopPropagation();
+              gRef.current.moveRight = false;
+            }}
+            onPointerLeave={() => {
+              gRef.current.moveRight = false;
+            }}
+            onPointerCancel={() => {
+              gRef.current.moveRight = false;
+            }}
+            title="Move Right (D / →)"
+            className="relative h-9 sm:h-11 px-2.5 rounded-xl border border-white/25 bg-slate-800/90 hover:bg-slate-700 text-white font-display text-xs font-bold flex items-center justify-center cursor-pointer shrink-0 touch-none"
+          >
+            ▶
+          </button>
+
+          <button
+            onPointerDown={e => {
+              e.stopPropagation();
+              triggerSlideStart();
+            }}
+            onPointerUp={e => {
+              e.stopPropagation();
+              triggerSlideEnd();
+            }}
+            onPointerLeave={triggerSlideEnd}
+            onPointerCancel={triggerSlideEnd}
+            className="relative h-9 sm:h-11 px-2.5 sm:px-3 rounded-xl border border-amber-400/40 bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 font-display text-[11px] sm:text-xs font-bold flex flex-col items-center justify-center cursor-pointer shrink-0 touch-none"
+          >
+            <span>SLIDE</span>
+            <span className="hidden sm:block text-[9px] text-amber-300">S / ↓</span>
+          </button>
+
+          <button
+            onClick={e => {
+              e.stopPropagation();
+              triggerJump();
+            }}
+            className="relative h-9 sm:h-11 px-2.5 sm:px-3 rounded-xl border border-sky-400/45 bg-sky-500/25 hover:bg-sky-500/40 text-white font-display text-[11px] sm:text-xs font-bold flex flex-col items-center justify-center cursor-pointer shrink-0"
+          >
+            <span>JUMP</span>
+            <span className="hidden sm:block text-[9px] text-sky-300">Space</span>
+          </button>
+        </div>
+      )}
+
+      {/* PAUSE OVERLAY */}
+      {phase === 'paused' && (
+        <div className="absolute inset-0 z-30 bg-slate-950/65 backdrop-blur-md flex flex-col items-center justify-center gap-4">
+          <h2 className="font-display text-5xl font-bold text-white text-outline-lg">PAUSED</h2>
+          <div className="flex gap-3">
+            <button
+              onClick={() => {
+                gRef.current.lastFrameMs = performance.now();
+                gRef.current.phase = 'playing';
+                setPhase('playing');
+              }}
+              className="arcade-btn px-6 py-2.5 rounded-2xl bg-gradient-to-b from-emerald-400 to-emerald-600 border border-white/20 text-white font-display text-xl font-bold shadow-lg cursor-pointer"
+            >
+              Resume
+            </button>
+            <button
+              onClick={onExit}
+              className="arcade-btn px-6 py-2.5 rounded-2xl bg-slate-800 hover:bg-slate-700 border border-white/15 text-white font-display text-xl font-bold shadow-lg cursor-pointer"
+            >
+              Menu
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MULTIPLAYER LOBBY (4 PLAYERS MAX + CHATROOM + REAL WAGER GAME) */}
+      {phase === 'lobby' && (
+        <div className="absolute inset-0 z-30 bg-slate-950/65 backdrop-blur-md flex items-center justify-center p-3 sm:p-4">
+          {lobbyFullMsg ? (
+            <div className="w-full max-w-md rounded-3xl bg-slate-900/95 border border-red-400/50 p-6 text-white text-center shadow-2xl">
+              <AlertTriangle className="w-12 h-12 text-amber-400 mx-auto mb-3" />
+              <h2 className="font-display text-2xl font-bold mb-2">Lobby Full (4/4)</h2>
+              <p className="text-sm text-slate-300 mb-5">{lobbyFullMsg}</p>
+              <button
+                onClick={onExit}
+                className="arcade-btn px-6 py-2.5 rounded-xl bg-sky-500 text-white font-display font-bold cursor-pointer"
+              >
+                Back to Menu
+              </button>
+            </div>
+          ) : (
+            <div className="w-full max-w-4xl rounded-3xl bg-slate-900/92 border border-sky-400/40 p-3.5 sm:p-5 text-white shadow-2xl max-h-[94dvh] overflow-y-auto game-scroll flex flex-col">
+              {/* Top Header */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-700/80">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  {isPrivateLobby ? (
+                    <Lock className="w-5 h-5 text-emerald-400" />
+                  ) : (
+                    <Users className="w-6 h-6 text-sky-400" />
+                  )}
+                  <h2 className="font-display text-xl sm:text-2xl font-bold">
+                    {isPrivateLobby
+                      ? 'Private Race Lobby'
+                      : `${RACE_LOBBY_LABELS[raceRoomId] || 'Running'} Lobby`}
+                  </h2>
+                  <span className="px-2.5 py-0.5 rounded-lg bg-sky-500/20 border border-sky-400/50 text-sky-200 font-num text-xs font-bold">
+                    {lobbyPlayers.length} / 4 Runners
+                  </span>
+                  {isPrivateLobby && lobbyHostName && (
+                    <span className="px-2 py-0.5 rounded-lg bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 text-[11px] font-bold">
+                      Host: {lobbyHostName}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    onClick={() => {
+                      sound.click();
+                      setShowInviteDrawer(v => {
+                        const next = !v;
+                        if (next) {
+                          apiFetch<{ friends: FriendStatusEntry[] }>('/api/friends', { token })
+                            .then(res => setLobbyFriends((res?.friends || []).filter(f => f.online)))
+                            .catch(() => {});
+                        }
+                        return next;
+                      });
+                    }}
+                    className="arcade-btn px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 border border-slate-950 text-slate-950 font-display text-xs font-extrabold flex items-center gap-1 cursor-pointer"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>Invite Friend</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sound.click();
+                      setShowPointsModal(true);
+                    }}
+                    className="arcade-btn px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 border border-slate-950 text-slate-950 font-display text-xs font-extrabold flex items-center gap-1 cursor-pointer shadow"
+                    title="View 3-Round Points rules & standings"
+                  >
+                    <Trophy className="w-3.5 h-3.5" />
+                    <span>3-Round Points</span>
+                  </button>
+                  <div className="hidden sm:flex items-center gap-2 px-3 py-1 rounded-lg bg-slate-800 border border-slate-700 text-[11px] font-bold">
+                    <span className="text-amber-300">🥇 100🪙</span>
+                    <span className="text-slate-300">🥈 50🪙</span>
+                    <span className="text-amber-600">🥉 25🪙</span>
+                    <span className="text-slate-500">4th 0🪙</span>
+                  </div>
+                  <button
+                    onClick={onExit}
+                    className="px-3 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-xs font-bold cursor-pointer"
+                  >
+                    Back to Menu
+                  </button>
+                </div>
+              </div>
+
+              {showInviteDrawer && (
+                <div className="mt-2.5 rounded-xl bg-slate-800/95 border border-emerald-400/50 p-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-bold text-emerald-300">
+                    {isPrivateLobby
+                      ? 'Invite an online friend directly to this Private Lobby:'
+                      : 'Invite an online friend (opens a Private Race Lobby):'}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {lobbyFriends.length === 0 ? (
+                      <span className="text-xs text-slate-400">No friends currently online.</span>
+                    ) : (
+                      lobbyFriends.map(f => (
+                        <button
+                          key={f.username}
+                          onClick={() => {
+                            sound.click();
+                            setInvitedFriendMap(prev => ({ ...prev, [f.username]: true }));
+                            socket?.emit('race:private_invite', {
+                              targetUsername: f.username,
+                              roomId: isPrivateLobby ? raceRoomId : undefined,
+                            });
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer ${
+                            invitedFriendMap[f.username]
+                              ? 'bg-amber-400 text-slate-950'
+                              : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                          }`}
+                        >
+                          <span>{f.username}</span>
+                          <span>{invitedFriendMap[f.username] ? '✓ Invited' : '+ Invite'}</span>
+                        </button>
+                      ))
+                    )}
+                    <button
+                      onClick={() => setShowInviteDrawer(false)}
+                      className="p-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-300 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {lobbyError && (
+                <div className="mt-2.5 px-3 py-2 rounded-xl bg-red-500/20 border border-red-400 text-red-200 text-xs font-bold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{lobbyError}</span>
+                </div>
+              )}
+
+              {/* 2-Column Body */}
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 mt-3 flex-1 min-h-0">
+                {/* LEFT COLUMN: 4 Runner Slots + Wager Panel + Start Buttons */}
+                <div className="md:col-span-7 flex flex-col gap-3 min-h-0">
+                  <div className="flex items-center justify-between text-xs text-slate-300">
+                    <span>
+                      {lobbyPlayers.length < 2
+                        ? 'Waiting for at least 2 runners (2–4 players) to start 3-Round Race...'
+                        : '3-Round Match · Shared seed · Podium prizes: 100 / 50 / 25 / 0 Coins'}
+                    </span>
+                  </div>
+
+                  {/* 4 Runner Slots */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {[0, 1, 2, 3].map(slotIdx => {
+                      const p = lobbyPlayers[slotIdx];
+                      if (!p) {
+                        return (
+                          <div
+                            key={`empty-${slotIdx}`}
+                            className="flex items-center justify-center h-[58px] rounded-xl border-2 border-dashed border-slate-700/80 bg-slate-800/35 text-slate-500 text-xs font-bold"
+                          >
+                            Slot {slotIdx + 1} · Open
+                          </div>
+                        );
+                      }
+                      const isMe = p.id === socket?.id;
+                      const isWagerHost = wagerState?.hostSocketId === p.id;
+                      const inWager = wagerState?.participants.some(wp => wp.socketId === p.id);
+                      return (
+                        <div
+                          key={p.id}
+                          className={`flex items-center justify-between rounded-xl px-2.5 py-2 border ${
+                            isMe
+                              ? 'bg-sky-950/60 border-sky-400/70'
+                              : 'bg-slate-800 border-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <div className="w-10 h-10 rounded-lg bg-sky-900/50 border border-slate-600 overflow-hidden flex items-center justify-center shrink-0">
+                              <CharacterPreview
+                                skinId={p.skin}
+                                equipped={p.equipped}
+                                width={40}
+                                height={40}
+                                scale={0.35}
+                                animated={false}
+                              />
+                            </div>
+                            <div className="min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  sound.click();
+                                  copyPlayerIdToClipboard(p.playerId, p.username, msg => {
+                                    setCopyToast(msg);
+                                    window.setTimeout(() => setCopyToast(''), 2200);
+                                  });
+                                }}
+                                title="Click to copy Player ID"
+                                className="font-display font-bold text-sm truncate flex items-center gap-1 text-left hover:underline cursor-pointer"
+                              >
+                                <span className="truncate">{p.username}</span>
+                                {typeof p.playerId === 'number' && (
+                                  <span className="font-mono text-[10px] text-amber-300 shrink-0">
+                                    {formatPlayerId(p.playerId)}
+                                  </span>
+                                )}
+                                {isMe && <span className="text-[10px] text-sky-300">(You)</span>}
+                              </button>
+                              <div className="flex items-center gap-1 text-[10px]">
+                                {isWagerHost && (
+                                  <span className="px-1.5 py-0.2 rounded bg-amber-500/25 text-amber-300 font-bold">
+                                    WAGER HOST
+                                  </span>
+                                )}
+                                {!isWagerHost && inWager && (
+                                  <span className="px-1.5 py-0.2 rounded bg-purple-500/25 text-purple-300 font-bold">
+                                    WAGERED
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold shrink-0 ${
+                              p.ready ? 'bg-emerald-500 text-slate-950' : 'bg-slate-700 text-slate-300'
+                            }`}
+                          >
+                            {p.ready ? 'READY' : 'WAITING'}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* WAGER GAME PANEL */}
+                  <div className="rounded-xl bg-gradient-to-br from-slate-800/95 to-slate-900 border-2 border-amber-500/50 p-3">
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <div className="flex items-center gap-2">
+                        <Swords className="w-4 h-4 text-amber-400" />
+                        <span className="font-display font-bold text-sm text-amber-300">
+                          Wager Game (Winner Takes All)
+                        </span>
+                      </div>
+                      {!wagerState ? (
+                        <button
+                          onClick={() => {
+                            setWagerGold(50);
+                            setWagerBlue(0);
+                            setWagerItems([]);
+                            setShowWagerModal(true);
+                          }}
+                          className="arcade-btn px-3 py-1 rounded-lg bg-gradient-to-b from-amber-400 to-amber-500 border-2 border-slate-950 text-slate-950 font-display text-xs font-extrabold cursor-pointer"
+                        >
+                          + Wager Game
+                        </button>
+                      ) : (
+                        <div className="flex items-center gap-1.5">
+                          {wagerState.hostSocketId !== socket?.id && (
+                            <button
+                              onClick={() => {
+                                const mine = wagerState.participants.find(wp => wp.socketId === socket?.id);
+                                setWagerGold(mine?.gold ?? 50);
+                                setWagerBlue(mine?.blue ?? 0);
+                                setWagerItems(mine?.items ?? []);
+                                setShowWagerModal(true);
+                              }}
+                              className="arcade-btn px-2.5 py-1 rounded-lg bg-emerald-500 border border-slate-950 text-slate-950 font-display text-xs font-extrabold cursor-pointer"
+                            >
+                              {wagerState.participants.some(wp => wp.socketId === socket?.id)
+                                ? 'Edit Stake'
+                                : 'Join Wager'}
+                            </button>
+                          )}
+                          {wagerState.participants.some(wp => wp.socketId === socket?.id) && (
+                            <button
+                              onClick={() => socket?.emit('race:wager_cancel')}
+                              className="px-2.5 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/35 border border-red-400/60 text-red-200 text-xs font-bold cursor-pointer"
+                            >
+                              {wagerState.hostSocketId === socket?.id ? 'Cancel Wager' : 'Leave Wager'}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {!wagerState ? (
+                      <p className="text-[11px] text-slate-400">
+                        Host a real server wager! Bet Gold, Blue Gems, or up to 6 Inventory Items — 1st place wins the entire pot.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/60 rounded-lg px-2.5 py-1.5 border border-slate-700">
+                          <span className="text-slate-300">
+                            Host: <strong className="text-amber-300">{wagerState.hostUsername}</strong>
+                          </span>
+                          <span className="font-num font-bold text-amber-300">
+                            Pot: {wagerState.participants.reduce((s, p) => s + p.gold, 0)}🪙 ·{' '}
+                            {wagerState.participants.reduce((s, p) => s + p.blue, 0)}💎 ·{' '}
+                            {wagerState.participants.reduce((s, p) => s + p.items.length, 0)} items
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {wagerState.participants.map(wp => (
+                            <span
+                              key={wp.socketId}
+                              className="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-600 text-[11px] font-num"
+                            >
+                              {wp.username}: {wp.gold}🪙 {wp.blue}💎 {wp.items.length}📦
+                            </span>
+                          ))}
+                        </div>
+                        {wagerState.participants.length < 2 && (
+                          <div className="text-[11px] text-amber-300 font-bold">
+                            ⏳ Waiting for at least 1 more player to join the Wager before starting!
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Start / Ready Controls */}
+                  <div className="flex gap-2.5 mt-auto">
+                    <button
+                      disabled={lobbyPlayers.length < 2}
+                      onClick={() => {
+                        const next = !isReady;
+                        setIsReady(next);
+                        socket?.emit('race:ready', next);
+                      }}
+                      className={`arcade-btn flex-1 py-2.5 rounded-xl border-2 border-slate-950 font-display text-base sm:text-lg font-bold cursor-pointer disabled:opacity-45 ${
+                        isReady ? 'bg-amber-400 text-slate-950' : 'bg-emerald-500 text-white'
+                      }`}
+                    >
+                      {isReady ? 'Cancel Ready' : 'Ready Up'}
+                    </button>
+                    <button
+                      disabled={lobbyPlayers.length < 2 || Boolean(wagerState && wagerState.participants.length < 2)}
+                      onClick={() => socket?.emit('race:start_now')}
+                      className="arcade-btn flex-1 py-2.5 rounded-xl border-2 border-slate-950 bg-sky-500 disabled:opacity-45 text-white font-display text-base sm:text-lg font-bold cursor-pointer"
+                    >
+                      {lobbyPlayers.length < 2 ? 'Need 2+ Runners' : 'Start 3-Round Race'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* RIGHT COLUMN: LIVE LOBBY CHATROOM */}
+                <div className="md:col-span-5 flex flex-col rounded-xl bg-slate-950/75 border-2 border-slate-700/90 overflow-hidden min-h-[240px] max-h-[380px]">
+                  <div className="px-3 py-2 bg-slate-800/90 border-b border-slate-700 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <MessageCircle className="w-4 h-4 text-sky-400" />
+                      <span className="font-display font-bold text-sm">Lobby Chatroom</span>
+                    </div>
+                    {copyToast && (
+                      <span className="text-[10px] font-bold text-emerald-300 truncate">{copyToast}</span>
+                    )}
+                  </div>
+
+                  <div ref={chatBoxRef} className="flex-1 overflow-y-auto game-scroll p-2.5 space-y-1.5 text-xs">
+                    {lobbyChat.length === 0 ? (
+                      <div className="text-slate-500 italic text-center py-6">
+                        Chat with runners in this lobby or coordinate a Wager Match!
+                      </div>
+                    ) : (
+                      lobbyChat.map(m => (
+                        <div
+                          key={m.id}
+                          className={`rounded-lg px-2.5 py-1.5 break-words ${
+                            m.isSystem
+                              ? 'bg-amber-500/15 border border-amber-500/35 text-amber-200 font-bold'
+                              : m.username === user.username
+                                ? 'bg-sky-600/25 border border-sky-500/35 text-slate-100'
+                                : 'bg-slate-800/80 border border-slate-700/80 text-slate-200'
+                          }`}
+                        >
+                          {!m.isSystem && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                sound.click();
+                                copyPlayerIdToClipboard(m.playerId, m.username, msg => {
+                                  setCopyToast(msg);
+                                  window.setTimeout(() => setCopyToast(''), 2200);
+                                });
+                              }}
+                              title="Click to copy Player ID"
+                              className="inline-flex items-center gap-1 font-bold text-sky-300 mr-1.5 hover:underline cursor-pointer"
+                            >
+                              <StaffRankBadge rank={m.rank} compact />
+                              <span>{m.username}</span>
+                              {typeof m.playerId === 'number' && (
+                                <span className="font-mono text-[10px] text-slate-400">
+                                  {formatPlayerId(m.playerId)}
+                                </span>
+                              )}
+                              <span>:</span>
+                            </button>
+                          )}
+                          <span>{m.text}</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <form
+                    onSubmit={e => {
+                      e.preventDefault();
+                      const clean = chatInput.trim();
+                      if (!clean || !socket) return;
+                      socket.emit('race:chat', { text: clean });
+                      setChatInput('');
+                    }}
+                    className="p-2 bg-slate-900 border-t border-slate-700 flex gap-1.5"
+                  >
+                    <input
+                      type="text"
+                      value={chatInput}
+                      onChange={e => setChatInput(e.target.value)}
+                      maxLength={140}
+                      placeholder="Say something in lobby..."
+                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-600 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:border-sky-400"
+                    />
+                    <button
+                      type="submit"
+                      className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs flex items-center gap-1 cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                    </button>
+                  </form>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* WAGER STAKE PICKER MODAL */}
+          {showWagerModal && (
+            <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-3 sm:p-4">
+              <div className="w-full max-w-lg max-h-[92dvh] overflow-y-auto game-scroll rounded-2xl bg-slate-900 border-[3px] border-amber-400 p-4 text-white shadow-2xl">
+                <div className="flex items-center justify-between mb-3">
+                  <div className="flex items-center gap-2">
+                    <Coins className="w-5 h-5 text-amber-400" />
+                    <h3 className="font-display text-lg font-bold">
+                      {!wagerState ? 'Host Wager Game' : 'Join Wager Game'}
+                    </h3>
+                  </div>
+                  <button
+                    onClick={() => setShowWagerModal(false)}
+                    className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 mb-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-amber-300 mb-1">
+                      Gold Coins (You have {user.gold})
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={user.gold}
+                      value={wagerGold}
+                      onChange={e => setWagerGold(Math.max(0, Math.min(user.gold, Math.floor(Number(e.target.value) || 0))))}
+                      className="w-full px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-600 font-num text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-sky-300 mb-1">
+                      Blue Coins (You have {user.blue})
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={user.blue}
+                      value={wagerBlue}
+                      onChange={e => setWagerBlue(Math.max(0, Math.min(user.blue, Math.floor(Number(e.target.value) || 0))))}
+                      className="w-full px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-600 font-num text-sm"
+                    />
+                  </div>
+                </div>
+
+                <div className="mb-3">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-slate-300 mb-1.5">
+                    <span>Stake Inventory Items (Max 6, Multi-Copy Supported)</span>
+                    <span className="text-amber-300">{wagerItems.length} / 6 selected</span>
+                  </div>
+                  <div className="max-h-44 overflow-y-auto game-scroll grid grid-cols-1 sm:grid-cols-2 gap-1.5 p-1.5 bg-slate-950/60 rounded-xl border border-slate-800">
+                    {getUserOwnedTradeableItems(user).length === 0 ? (
+                      <div className="col-span-full text-center text-xs text-slate-500 py-4">
+                        No extra tradeable items in inventory — wager Coins!
+                      </div>
+                    ) : (
+                      getUserOwnedTradeableItems(user).map(it => {
+                        const rawCnt = getItemCount(user, it.kind, it.id);
+                        const avail =
+                          (it.kind === 'skin' && user.ownedSkins.length <= 1) || (it.kind === 'bg' && it.id === 'default')
+                            ? Math.max(0, rawCnt - 1)
+                            : rawCnt;
+                        if (avail <= 0) return null;
+                        const qty = wagerItems.filter(x => x.kind === it.kind && x.id === it.id).length;
+                        return (
+                          <div
+                            key={`${it.kind}:${it.id}`}
+                            className={`p-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 ${
+                              qty > 0
+                                ? 'bg-amber-400/20 border-amber-400 text-amber-200'
+                                : 'bg-slate-800/80 border-slate-700 text-slate-300'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <ItemVisualTile item={it} size="sm" />
+                              <div className="min-w-0">
+                                <div className="truncate font-bold">{it.name}</div>
+                                <div className="text-[10px] font-num text-slate-400">Avail: ×{avail}</div>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                disabled={qty <= 0}
+                                onClick={() => {
+                                  const idx = wagerItems.findIndex(x => x.kind === it.kind && x.id === it.id);
+                                  if (idx >= 0) {
+                                    setWagerItems(prev => [...prev.slice(0, idx), ...prev.slice(idx + 1)]);
+                                  }
+                                }}
+                                className="w-5 h-5 rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              <span className="font-num w-4 text-center font-bold text-amber-300">{qty}</span>
+                              <button
+                                type="button"
+                                disabled={qty >= avail || wagerItems.length >= 6}
+                                onClick={() => {
+                                  if (qty < avail && wagerItems.length < 6) {
+                                    setWagerItems(prev => [...prev, it]);
+                                  }
+                                }}
+                                className="w-5 h-5 rounded bg-emerald-600 hover:bg-emerald-500 disabled:opacity-35 flex items-center justify-center cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => setShowWagerModal(false)}
+                    className="px-4 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-xs font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    onClick={() => {
+                      const event = !wagerState ? 'race:wager_host' : 'race:wager_join';
+                      socket?.emit(event, {
+                        gold: wagerGold,
+                        blue: wagerBlue,
+                        items: wagerItems,
+                      });
+                      setShowWagerModal(false);
+                    }}
+                    className="arcade-btn flex-1 py-2 rounded-xl bg-gradient-to-b from-amber-400 to-amber-500 border-2 border-slate-950 text-slate-950 font-display text-sm font-extrabold cursor-pointer"
+                  >
+                    {!wagerState ? 'Lock Host Stake & Open Wager' : 'Lock Stake & Join Wager'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 3-ROUND CHAMPIONSHIP POINTS MODAL */}
+      {showPointsModal && (
+        <div className="absolute inset-0 z-40 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
+          <div className="w-full max-w-lg rounded-3xl bg-slate-900/95 border-2 border-amber-400/60 p-5 text-white shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <div className="flex items-center gap-2">
+                <Trophy className="w-6 h-6 text-amber-400" />
+                <h3 className="font-display text-xl font-bold text-amber-300">
+                  3-Round Championship Rules &amp; Points
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPointsModal(false)}
+                className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Every multiplayer running lobby is played across <strong>3 consecutive rounds</strong>.
+              After each round, runners earn Championship Points based on their finish placement.
+              The runner with the highest <strong>Total Points</strong> across all 3 rounds wins 1st place
+              and claims the podium gold &amp; the full Wager Pot!
+            </p>
+
+            <div className="rounded-2xl bg-black/40 border border-white/10 p-3">
+              <div className="text-[11px] font-bold text-amber-300 uppercase tracking-wider mb-2">
+                Placement Points Scale (Per Round)
+              </div>
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-center text-xs">
+                <div className="p-2 rounded-xl bg-amber-500/20 border border-amber-400/50">
+                  <div className="font-extrabold text-amber-300">1st 🥇</div>
+                  <div className="font-num font-black text-white text-base">10 pts</div>
+                </div>
+                <div className="p-2 rounded-xl bg-slate-400/20 border border-slate-300/50">
+                  <div className="font-extrabold text-slate-200">2nd 🥈</div>
+                  <div className="font-num font-black text-white text-base">6 pts</div>
+                </div>
+                <div className="p-2 rounded-xl bg-amber-700/20 border border-amber-600/50">
+                  <div className="font-extrabold text-amber-500">3rd 🥉</div>
+                  <div className="font-num font-black text-white text-base">4 pts</div>
+                </div>
+                <div className="p-2 rounded-xl bg-slate-800 border border-slate-700">
+                  <div className="font-extrabold text-slate-400">4th</div>
+                  <div className="font-num font-black text-white text-base">3 pts</div>
+                </div>
+                <div className="p-2 rounded-xl bg-slate-800 border border-slate-700">
+                  <div className="font-extrabold text-slate-400">5th</div>
+                  <div className="font-num font-black text-white text-base">2 pts</div>
+                </div>
+                <div className="p-2 rounded-xl bg-slate-800 border border-slate-700">
+                  <div className="font-extrabold text-slate-400">6th</div>
+                  <div className="font-num font-black text-white text-base">1 pt</div>
+                </div>
+              </div>
+            </div>
+
+            {lobbyPlayers.length > 0 && (
+              <div className="rounded-2xl bg-black/40 border border-white/10 p-3 space-y-2">
+                <div className="text-[11px] font-bold text-sky-300 uppercase tracking-wider">
+                  Current Match Runners ({lobbyPlayers.length})
+                </div>
+                <div className="space-y-1.5 text-xs">
+                  {lobbyPlayers.map((p, idx) => (
+                    <div
+                      key={p.id}
+                      className="flex items-center justify-between px-3 py-1.5 rounded-lg bg-slate-900 border border-white/10"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="font-num text-amber-300 font-bold">#{idx + 1}</span>
+                        <span className="font-bold">{p.username}</span>
+                        {p.isHost && (
+                          <span className="text-[9px] px-1 rounded bg-emerald-500/20 text-emerald-300">HOST</span>
+                        )}
+                      </div>
+                      <div className="font-num text-slate-400 text-xs">
+                        {p.totalPoints !== undefined ? (
+                          <span className="font-bold text-amber-300">{p.totalPoints} pts</span>
+                        ) : (
+                          <span>Ready for Round {currentRound}</span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowPointsModal(false)}
+              className="w-full py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-display font-extrabold text-sm cursor-pointer shadow-lg"
+            >
+              Got It
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* INTER-ROUND COUNTDOWN UI */}
+      {phase === 'intermission' && intermissionInfo && (
+        <div className="absolute inset-0 z-30 bg-slate-950/75 backdrop-blur-md overflow-y-auto game-scroll flex items-center justify-center p-4">
+          <div className="w-full max-w-lg rounded-3xl bg-slate-900/95 border border-sky-400/50 p-5 text-white shadow-2xl text-center space-y-4">
+            <div>
+              <div className="inline-block px-3 py-1 rounded-full bg-sky-500/20 border border-sky-400/40 text-sky-300 font-display text-xs font-bold mb-1">
+                ROUND {intermissionInfo.finishedRound} OF {intermissionInfo.maxRounds} COMPLETE
+              </div>
+              <h2 className="font-display text-2xl sm:text-3xl font-bold text-white text-outline-sm">
+                Round {intermissionInfo.nextRound} starts in...
+              </h2>
+              <div className="font-display text-6xl font-black text-amber-300 text-outline mt-1">
+                {intermissionSec}
+              </div>
+            </div>
+
+            <div className="bg-slate-950/75 rounded-2xl border border-white/10 p-3 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1">
+                <span>Cumulative 3-Round Championship Standings</span>
+                <span className="text-amber-300 font-bold">1st: 10p · 2nd: 6p · 3rd: 4p</span>
+              </div>
+              {intermissionInfo.standings.map(s => (
+                <div
+                  key={s.id}
+                  className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border ${
+                    s.id === socket?.id
+                      ? 'bg-sky-500/20 border-sky-400/50 text-white'
+                      : 'bg-slate-900 border-white/10 text-slate-200'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="font-num font-extrabold text-amber-300">#{s.rank}</span>
+                    <span className="font-display font-bold truncate">{s.username}</span>
+                    {s.lastRoundPlacement !== undefined && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-300 font-bold">
+                        R{intermissionInfo.finishedRound}: #{s.lastRoundPlacement} (+{s.lastRoundPoints ?? 0}p)
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3 font-num shrink-0">
+                    <span className="text-slate-400 text-[11px]">
+                      {s.score}m
+                    </span>
+                    <span className="font-black text-amber-300 text-sm px-2 py-0.5 rounded-lg bg-black/40 border border-amber-400/30">
+                      {s.totalPoints ?? 0} PTS
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 10-SECOND POST-GAME PODIUM & LEADERBOARD UI */}
+      {phase === 'podium' && raceResult && (() => {
+        const first = raceResult.standings[0];
+        const second = raceResult.standings[1];
+        const third = raceResult.standings[2];
+        const fourth = raceResult.standings[3];
+        const podiumOrder = [
+          second ? { entry: second, heightClass: 'h-24', medal: '🥈', bg: 'from-slate-300 to-slate-500', text: 'text-slate-950' } : null,
+          first ? { entry: first, heightClass: 'h-32', medal: '🥇', bg: 'from-amber-300 to-yellow-500', text: 'text-slate-950' } : null,
+          third ? { entry: third, heightClass: 'h-18', medal: '🥉', bg: 'from-amber-600 to-orange-800', text: 'text-white' } : null,
+        ].filter(Boolean) as Array<{
+          entry: RaceStanding;
+          heightClass: string;
+          medal: string;
+          bg: string;
+          text: string;
+        }>;
+
+        return (
+          <div className="absolute inset-0 z-30 bg-slate-950/80 backdrop-blur-md overflow-y-auto game-scroll flex items-center justify-center p-3 sm:p-5">
+            <div className="w-full max-w-2xl rounded-3xl bg-gradient-to-b from-slate-900 to-slate-950 border border-amber-400/50 p-4 sm:p-6 text-white shadow-2xl space-y-4 my-auto">
+              <div className="text-center">
+                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-400/20 border border-amber-400/60 text-amber-300 font-display text-xs font-bold mb-1">
+                  <Trophy className="w-4 h-4" /> {raceResult.maxRounds || 3}-ROUND RACE COMPLETE
+                </div>
+                <h2 className="font-display text-3xl sm:text-4xl font-black text-amber-300 text-outline">
+                  🏆 {raceResult.winnerName} Wins!
+                </h2>
+                {raceResult.wagerWinnerName && (
+                  <div className="mt-2 inline-block px-3.5 py-1.5 rounded-xl bg-emerald-500/20 border border-emerald-400 text-emerald-200 text-xs font-bold">
+                    🎲 Wager Pot Winner: <strong>{raceResult.wagerWinnerName}</strong> (+{raceResult.wagerPotGold || 0}🪙{' '}
+                    +{raceResult.wagerPotBlue || 0}💎 +{raceResult.wagerPotItems || 0} items)
+                  </div>
+                )}
+              </div>
+
+              {/* Visual Podium Pedestals */}
+              <div className="grid grid-cols-3 gap-2 sm:gap-4 items-end pt-2 px-2">
+                {podiumOrder.map(({ entry, heightClass, medal, bg, text }) => (
+                  <div key={entry.id} className="flex flex-col items-center text-center">
+                    <CharacterPreview
+                      skinId={entry.skin || 'stick_white'}
+                      equipped={
+                        entry.equipped || {
+                          head: 'none',
+                          eyes: 'none',
+                          mouth: 'none',
+                          neck: 'none',
+                          hands: 'none',
+                          shoes: 'none',
+                          wings: 'none',
+                        }
+                      }
+                      dogId={entry.dog}
+                      width={78}
+                      height={78}
+                      scale={0.62}
+                      animated={entry.rank === 1}
+                    />
+                    <div className="font-display text-xs sm:text-sm font-bold text-white truncate max-w-full mt-0.5">
+                      {entry.username}
+                    </div>
+                    <div className="font-num text-[11px] text-amber-300 font-bold mb-1">
+                      {entry.score}m · +{entry.prizeGold ?? 0}🪙
+                    </div>
+                    <div
+                      className={`w-full ${heightClass} rounded-t-2xl bg-gradient-to-b ${bg} ${text} border-2 border-slate-950 flex flex-col items-center justify-center shadow-lg`}
+                    >
+                      <span className="text-2xl">{medal}</span>
+                      <span className="font-display text-xs font-black">#{entry.rank}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {fourth && (
+                <div className="flex items-center justify-between px-3 py-1.5 rounded-xl bg-slate-800/70 border border-slate-700 text-xs text-slate-300">
+                  <span>#4 {fourth.username}</span>
+                  <span className="font-num">{fourth.score}m · +0🪙</span>
+                </div>
+              )}
+
+              {/* 3-Round Score Breakdown */}
+              <div className="bg-slate-900/90 rounded-2xl border border-slate-800 p-3 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                  <span>Final 3-Round Championship Leaderboard</span>
+                  <span className="text-amber-300 font-bold">Decided by Total Points</span>
+                </div>
+                {raceResult.standings.map(s => (
+                  <div
+                    key={s.id}
+                    className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg ${
+                      s.id === socket?.id ? 'bg-sky-500/20 border border-sky-400/50' : 'bg-slate-950/60'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 font-bold">
+                      <span className="font-num text-amber-300">#{s.rank}</span>
+                      <span>{s.username}</span>
+                      <span className="font-black text-amber-300 text-xs px-2 py-0.5 rounded bg-black/50 border border-amber-400/40">
+                        {s.totalPoints ?? 0} PTS
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3 font-num text-[11px]">
+                      {(s.roundScores || []).map((rs, idx) => (
+                        <span key={idx} className="text-slate-400">
+                          R{idx + 1}: {s.roundPoints?.[idx] ?? 0}p ({rs}m)
+                        </span>
+                      ))}
+                      <span className="text-white font-bold">{s.score}m total</span>
+                      <span className="text-amber-300 font-extrabold">+{s.prizeGold ?? 0}🪙</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Podium Return Countdown + Buttons */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div className="font-display text-xs sm:text-sm font-bold text-sky-300">
+                  Returning to lobby in <span className="font-num text-amber-300">{podiumSec}s</span>...
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => {
+                      if (podiumTimerRef.current) {
+                        clearInterval(podiumTimerRef.current);
+                        podiumTimerRef.current = null;
+                      }
+                      setRaceResult(null);
+                      setIsReady(false);
+                      gRef.current.phase = 'lobby';
+                      setPhase('lobby');
+                    }}
+                    className="arcade-btn px-4 py-2 rounded-xl bg-emerald-500 border-2 border-slate-950 text-slate-950 font-display text-xs sm:text-sm font-extrabold cursor-pointer"
+                  >
+                    Return to Lobby
+                  </button>
+                  <button
+                    onClick={onExit}
+                    className="px-4 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-xs sm:text-sm font-bold cursor-pointer"
+                  >
+                    Menu
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* YOU FAILED / RACE VICTORY OVERLAY */}
+      {phase === 'failed' && (() => {
+        const isRaceWinner =
+          mode === 'multi' && Boolean(raceResult && !raceResult.soloPractice && raceResult.winnerId === socket?.id);
+        return (
+        <div className="absolute inset-0 z-30 bg-slate-950/45 backdrop-blur-[2px] overflow-y-auto game-scroll flex flex-col items-center justify-center p-3 sm:p-4">
+          <div className="my-auto flex flex-col items-center">
+            <h2
+              className={`font-display text-4xl sm:text-6xl font-bold text-outline-lg tracking-wide mb-2 sm:mb-3 ${
+                isRaceWinner ? 'text-emerald-400' : 'text-[#ef4444]'
+              }`}
+            >
+              {isRaceWinner ? '🏆 YOU WIN!' : 'YOU FAILED'}
+            </h2>
+
+          <div className="space-y-0.5 text-center font-display text-lg sm:text-xl font-bold text-white text-outline-sm mb-4">
+            <div>
+              Score: <span className="font-num text-white">{failStats.score} m</span>
+            </div>
+            <div>
+              Coins: <span className="font-num text-amber-300">{failStats.gold + failStats.blue}</span>
+            </div>
+            <div>
+              Jumps: <span className="font-num">{failStats.jumps}</span>
+            </div>
+            <div>
+              Best: <span className="font-num text-lime-400">{Math.max(user.best, failStats.score)}</span>
+            </div>
+            <div className="text-amber-300 font-num pt-1">
+              +{failStats.gold} 🪙 {failStats.blue > 0 ? ` · +${failStats.blue} 💎` : ''}
+            </div>
+            <div className="text-lime-400 font-num text-base">+{failStats.gainedXp} XP</div>
+          </div>
+
+          {failStats.unlocked.length > 0 && (
+            <div className="mb-3 px-4 py-1.5 rounded-xl bg-amber-400 border-2 border-slate-900 text-slate-950 font-display text-sm font-bold shadow">
+              🏆 Unlocked: {failStats.unlocked.join(', ')}
+            </div>
+          )}
+
+          {raceResult && (
+            <div className="mb-3 px-4 py-2.5 rounded-xl bg-slate-900/95 border-2 border-sky-400 text-white text-xs min-w-[260px]">
+              {raceResult.soloPractice ? (
+                <div className="font-display text-sm font-bold text-sky-300 mb-1 flex items-center gap-1.5">
+                  <span>🏃 Solo Practice Run (No MP Podium Prize)</span>
+                </div>
+              ) : (
+                <div className="font-display text-sm font-bold text-amber-300 mb-1.5 flex items-center gap-1.5">
+                  <Trophy className="w-4 h-4" />
+                  <span>Winner: {raceResult.winnerName}</span>
+                </div>
+              )}
+
+              {raceResult.wagerWinnerName && (
+                <div className="mb-2 px-2.5 py-1.5 rounded-lg bg-amber-500/20 border border-amber-400 text-amber-200 font-bold">
+                  🏆 {raceResult.wagerWinnerName} won Wager Pot: {raceResult.wagerPotGold || 0}🪙{' '}
+                  {raceResult.wagerPotBlue || 0}💎 {raceResult.wagerPotItems || 0} items!
+                </div>
+              )}
+
+              <div className="space-y-1">
+                {raceResult.standings.map(s => (
+                  <div key={s.id} className="flex items-center justify-between gap-6 font-num">
+                    <span>
+                      #{s.rank} {s.username}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <span>{s.score} m</span>
+                      {!raceResult.soloPractice && (
+                        <span className={s.prizeGold ? 'text-amber-300 font-bold' : 'text-slate-500'}>
+                          +{s.prizeGold || 0}🪙
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {!failStats.usedSecondChance && !isRaceWinner && (
+              <button
+                onClick={handleSecondChance}
+                disabled={user.blue < 1}
+                className="arcade-btn px-4 py-2.5 rounded-xl bg-gradient-to-b from-white to-slate-200 border-[3px] border-slate-900 text-slate-900 font-display text-base font-bold flex items-center gap-2 shadow-lg cursor-pointer disabled:opacity-50"
+              >
+                <span className="w-4 h-4 rounded-full bg-sky-500 border border-slate-900 inline-block" />
+                <span>Second Chance (1)</span>
+              </button>
+            )}
+
+            <button
+              onClick={() => {
+                if (mode === 'multi') {
+                  setRaceResult(null);
+                  gRef.current.phase = 'lobby';
+                  setPhase('lobby');
+                } else {
+                  beginCountdown(Math.floor(Math.random() * 999999));
+                }
+              }}
+              className="arcade-btn px-6 py-2.5 rounded-xl bg-gradient-to-b from-[#4ade80] to-[#16a34a] border-[3px] border-slate-900 text-white font-display text-base font-bold flex items-center gap-2 shadow-lg cursor-pointer"
+            >
+              <RotateCcw className="w-4 h-4" />
+              <span>{mode === 'multi' ? 'Back to Lobby' : 'Play Again'}</span>
+            </button>
+
+            <button
+              onClick={onExit}
+              className="arcade-btn px-5 py-2.5 rounded-xl bg-gradient-to-b from-slate-200 to-slate-300 border-[3px] border-slate-900 text-slate-900 font-display text-base font-bold shadow-lg cursor-pointer"
+            >
+              {verifyMode ? 'Back to Editor' : customLevel ? 'Level Browser' : 'Menu'}
+            </button>
+          </div>
+
+            <p className="mt-2.5 text-xs font-bold text-white/90 text-outline-sm">
+              Space / Enter to play again · Esc for menu
+            </p>
+          </div>
+        </div>
+        );
+      })()}
+
+      {/* CUSTOM LEVEL COMPLETED / VERIFIED OVERLAY */}
+      {phase === 'completed' && (
+        <div className="absolute inset-0 z-30 bg-slate-950/55 backdrop-blur-sm overflow-y-auto game-scroll flex flex-col items-center justify-center p-3 sm:p-4">
+          <div className="my-auto flex flex-col items-center">
+            <h2 className="font-display text-4xl sm:text-6xl font-bold text-emerald-400 text-outline-lg tracking-wide mb-2">
+              LEVEL COMPLETE!
+            </h2>
+          {customLevel && (
+            <div className="text-base font-display font-bold text-amber-300 text-outline-sm mb-3">
+              {customLevel.name} · {customLevel.lengthMeters}m
+            </div>
+          )}
+
+          {verifyMode && (
+            <div className="mb-4 px-5 py-2.5 rounded-2xl bg-emerald-500/20 border-2 border-emerald-400 text-emerald-200 font-display text-base font-bold text-center shadow-lg">
+              {verifiedDone
+                ? '✓ Level Verified! Publish is now unlocked in your Level Editor.'
+                : 'Verifying completion...'}
+            </div>
+          )}
+
+          <div className="space-y-0.5 text-center font-display text-lg font-bold text-white text-outline-sm mb-5">
+            <div>
+              Distance: <span className="font-num text-white">{failStats.score} m</span>
+            </div>
+            {failStats.clearTimeMs > 0 && (
+              <div>
+                Clear Time: <span className="font-num text-cyan-300">{(failStats.clearTimeMs / 1000).toFixed(2)}s</span>
+              </div>
+            )}
+            <div>
+              Coins Reward: <span className="font-num text-amber-300">+{failStats.gold} 🪙</span>
+            </div>
+            <div className="text-lime-400 font-num text-base">+{failStats.gainedXp} XP</div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            {!verifyMode && (
+              <button
+                onClick={() => beginCountdown(Math.floor(Math.random() * 999999))}
+                className="arcade-btn px-6 py-2.5 rounded-xl bg-gradient-to-b from-[#4ade80] to-[#16a34a] border-[3px] border-slate-900 text-white font-display text-base font-bold flex items-center gap-2 shadow-lg cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>Play Again</span>
+              </button>
+            )}
+
+            <button
+              onClick={onExit}
+              className="arcade-btn px-6 py-2.5 rounded-xl bg-gradient-to-b from-amber-300 to-amber-500 border-[3px] border-slate-900 text-slate-950 font-display text-base font-bold shadow-lg cursor-pointer"
+            >
+              {verifyMode ? 'Back to Editor & Publish' : 'Back'}
+            </button>
+          </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------- GAMEPLAY OBJECT DRAWING HELPERS (matching Screenshot 4 & 5) ----------
+
+function drawGlassBlock(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number) {
+  ctx.save();
+  ctx.fillStyle = 'rgba(125, 211, 252, 0.55)';
+  ctx.strokeStyle = '#e0f2fe';
+  ctx.lineWidth = 2.5;
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeRect(x, y, w, h);
+
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.78)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(x + 8, y + h - 10);
+  ctx.lineTo(x + w - 10, y + 8);
+  ctx.moveTo(x + 14, y + h - 8);
+  ctx.lineTo(x + w - 8, y + 18);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawWoodenCrate(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number) {
+  ctx.save();
+  ctx.fillStyle = '#c58442';
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 2.5;
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeRect(x, y, w, h);
+
+  // Inner recessed panel
+  ctx.fillStyle = '#a4682c';
+  ctx.fillRect(x + 6, y + 6, w - 12, h - 12);
+  ctx.strokeRect(x + 6, y + 6, w - 12, h - 12);
+
+  // Diagonal X brace
+  ctx.strokeStyle = '#c58442';
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(x + 8, y + 8);
+  ctx.lineTo(x + w - 8, y + h - 8);
+  ctx.moveTo(x + w - 8, y + 8);
+  ctx.lineTo(x + 8, y + h - 8);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(x + 6, y + 6, w - 12, h - 12);
+  ctx.restore();
+}
+
+function drawWoodenBridge(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  clearance: number,
+) {
+  ctx.save();
+  // Support stilts
+  ctx.fillStyle = '#64748b';
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 2;
+  ctx.fillRect(x + 12, y + h, 10, clearance);
+  ctx.strokeRect(x + 12, y + h, 10, clearance);
+  ctx.fillRect(x + w - 22, y + h, 10, clearance);
+  ctx.strokeRect(x + w - 22, y + h, 10, clearance);
+
+  // Wooden deck planks
+  ctx.fillStyle = '#b47135';
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeRect(x, y, w, h);
+  ctx.fillStyle = '#d4904d';
+  ctx.fillRect(x + 3, y + 3, w - 6, 6);
+  ctx.restore();
+}
+
+function drawSawblade(ctx: CanvasRenderingContext2D, cx: number, cy: number, r: number, angle: number) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(angle);
+  const teeth = 12;
+  ctx.fillStyle = '#94a3b8';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  for (let i = 0; i < teeth * 2; i++) {
+    const a = (i * Math.PI) / teeth;
+    const rad = i % 2 === 0 ? r + 6 : r - 4;
+    const px = Math.cos(a) * rad;
+    const py = Math.sin(a) * rad;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = '#475569';
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 0.42, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawSpringPad(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  groundY: number,
+  w: number,
+  h: number,
+  bounced: boolean,
+) {
+  ctx.save();
+  const topH = bounced ? h + 8 : h;
+  // Zigzag coil
+  ctx.strokeStyle = '#94a3b8';
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(x + 12, groundY);
+  ctx.lineTo(x + w - 12, groundY - topH * 0.4);
+  ctx.lineTo(x + 12, groundY - topH * 0.75);
+  ctx.stroke();
+
+  // Red top bounce pad
+  ctx.fillStyle = '#ef4444';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(x, groundY - topH, w, 10, 4);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawOverheadBarrier(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  tick: number,
+) {
+  ctx.save();
+  // Overhead support struts & hazard warning bar
+  const pulse = 0.72 + Math.sin(tick * 0.25) * 0.28;
+  ctx.fillStyle = '#0f172a';
+  ctx.strokeStyle = '#fbbf24';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 8);
+  ctx.fill();
+  ctx.stroke();
+
+  // Emitter side caps
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(x + 4, y + 4, 10, h - 8);
+  ctx.fillRect(x + w - 14, y + 4, 10, h - 8);
+
+  // Glowing crimson laser beams across the bar
+  ctx.strokeStyle = `rgba(244, 63, 94, ${pulse})`;
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(x + 14, y + h * 0.35);
+  ctx.lineTo(x + w - 14, y + h * 0.35);
+  ctx.moveTo(x + 14, y + h * 0.72);
+  ctx.lineTo(x + w - 14, y + h * 0.72);
+  ctx.stroke();
+
+  // Downward arrow / SLIDE hint label
+  ctx.fillStyle = '#fde047';
+  ctx.font = 'bold 10px Fredoka, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('▼ SLIDE ▼', x + w / 2, y - 6);
+  ctx.restore();
+}
+
+function drawCoin(ctx: CanvasRenderingContext2D, x: number, y: number, isBlue: boolean, tick: number) {
+  ctx.save();
+  const squash = 0.65 + Math.abs(Math.cos(tick * 0.12)) * 0.35;
+  ctx.translate(x, y);
+  ctx.scale(squash, 1);
+
+  ctx.beginPath();
+  ctx.arc(0, 0, 13, 0, Math.PI * 2);
+  ctx.fillStyle = isBlue ? '#0ea5e9' : '#facc15';
+  ctx.fill();
+  ctx.lineWidth = 2.4;
+  ctx.strokeStyle = '#0f172a';
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.arc(0, 0, 8, 0, Math.PI * 2);
+  ctx.strokeStyle = isBlue ? '#bae6fd' : '#fef08a';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.restore();
+}

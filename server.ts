@@ -1,0 +1,6912 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import express from 'express';
+import http from 'node:http';
+import path from 'node:path';
+import { Server } from 'socket.io';
+import {
+  BACKGROUNDS,
+  DOGS,
+  getEffectiveBgs,
+  getEffectiveItems,
+  getEffectiveSkins,
+  ITEMS,
+  POWERUP_INFO,
+  SKINS,
+} from './src/data/catalog.ts';
+import {
+  CASINO_STATIONS,
+  getRoomDimensionsForId,
+  MARKET_STATIONS,
+} from './src/data/worldLayout.ts';
+import {
+  hasStaffPermission,
+  isStaffRank,
+  isSuperStaffRank,
+  type ActiveTradeSession,
+  type AdminCommandPermission,
+  type BallRaceColor,
+  type BallRaceLiveState,
+  type CoinFlipTableState,
+  type DiceRollBroadcast,
+  type DotsAndBoxesBoardState,
+  type MarketplaceChatMessage,
+  type MarketplaceOffer,
+  type MarketplaceSectorId,
+  type MarketplaceTrader,
+  type MillsBoardState,
+  type MiniGameChatMessage,
+  type MiniGameInvitePayload,
+  type MiniGameKind,
+  type MiniGamePlazaPlayer,
+  type MiniGamePostSummary,
+  type MiniGameSideState,
+  type MiniGameTableState,
+  type MiniGameTableSummary,
+  type OfferCategory,
+  type OfferChatMessage,
+  type OpenWorldRoomId,
+  type OpenWorldStationKey,
+  type OutfitCategory,
+  type PowerUpKey,
+  type RaceChatMessage,
+  type RaceLobbyId,
+  type RaceWagerState,
+  type RoomCountsResponse,
+  type RouletteSpinBroadcast,
+  type RpsBoardState,
+  type RpsChoice,
+  type SlotsSpinBroadcast,
+  type TicTacToeBoardState,
+  type TradeItemRef,
+  type UserRank,
+  type WheelSpinBroadcast,
+  type WorldChatMessage,
+  type WorldConfigPayload,
+  type WorldPlayerState,
+} from './src/types/game.ts';
+import { normalizeClientIp, store, toPublicUser } from './server/db.ts';
+import { createBotsEngine, isBotSocketId } from './server/botsEngine.ts';
+import { executeSlashCommand, type CommandActions, type CommandContext } from './server/commands.ts';
+
+const PORT = Number(process.env.PORT) || 3000;
+const app = express();
+app.set('trust proxy', 1);
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: {
+    origin: true,
+    credentials: true,
+    methods: ['GET', 'POST'],
+  },
+});
+
+const UPLOADS_DIR = store.getUploadsDir();
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  res.setHeader('Access-Control-Allow-Origin', origin || '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Credentials', 'true');
+  if (req.method === 'OPTIONS') {
+    res.sendStatus(204);
+    return;
+  }
+  next();
+});
+app.use(express.json({ limit: '15mb' }));
+app.use('/uploads', express.static(UPLOADS_DIR));
+app.get('/uploads/:filename', async (req, res) => {
+  try {
+    const file = await store.getUploadByFilename(req.params.filename);
+    if (!file) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(file.buffer);
+  } catch {
+    res.status(500).end();
+  }
+});
+
+function getBearer(req: express.Request): string {
+  return (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+}
+
+function getClientIp(req: express.Request): string {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return normalizeClientIp(fwd || req.ip || req.socket.remoteAddress || '') || 'unknown';
+}
+
+function getSocketIp(sock: { handshake?: { headers?: Record<string, unknown>; address?: string } }): string {
+  const fwd = String(sock?.handshake?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+  return normalizeClientIp(fwd || sock?.handshake?.address || '') || 'unknown';
+}
+
+const adminAuthAttempts = new Map<string, { count: number; resetAt: number }>();
+const ADMIN_RATE_WINDOW_MS = 15 * 60 * 1000;
+const ADMIN_RATE_MAX = 5;
+
+function checkAdminRateLimit(req: express.Request): { blocked: boolean; retryMin: number } {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const rec = adminAuthAttempts.get(ip);
+  if (!rec || rec.resetAt <= now) return { blocked: false, retryMin: 0 };
+  if (rec.count >= ADMIN_RATE_MAX) {
+    return { blocked: true, retryMin: Math.max(1, Math.ceil((rec.resetAt - now) / 60000)) };
+  }
+  return { blocked: false, retryMin: 0 };
+}
+
+function recordAdminAuthFailure(req: express.Request) {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const rec = adminAuthAttempts.get(ip);
+  if (!rec || rec.resetAt <= now) {
+    adminAuthAttempts.set(ip, { count: 1, resetAt: now + ADMIN_RATE_WINDOW_MS });
+  } else {
+    rec.count += 1;
+  }
+}
+
+function clearAdminAuthFailures(req: express.Request) {
+  adminAuthAttempts.delete(getClientIp(req));
+}
+
+async function requireAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  if (store.isMaintenance()) {
+    res.status(503).json({ error: 'Server is currently in maintenance mode.' });
+    return;
+  }
+  const ipBan = store.isIpBanned(getClientIp(req));
+  if (ipBan) {
+    res.status(403).json({ error: `Your IP address is banned (${ipBan.reason || 'Suspended'}).` });
+    return;
+  }
+  const user = await store.userByTokenAsync(getBearer(req));
+  if (!user) {
+    res.status(401).json({ error: 'Authentication required' });
+    return;
+  }
+  (req as express.Request & { authUser: typeof user }).authUser = user;
+  next();
+}
+
+interface AdminSessionContext {
+  actor: string;
+  rank: UserRank;
+  permissions: AdminCommandPermission[];
+  isMaster: boolean;
+}
+
+type AdminRequest = express.Request & {
+  adminActor?: string;
+  adminContext?: AdminSessionContext;
+};
+
+async function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const tok = getBearer(req);
+  const admin = await store.adminByTokenAsync(tok);
+  if (admin) {
+    const aReq = req as AdminRequest;
+    aReq.adminActor = admin.actor || 'ADMIN';
+    aReq.adminContext = {
+      actor: admin.actor || 'ADMIN',
+      rank: admin.rank || 'owner',
+      permissions: admin.permissions || [],
+      isMaster: Boolean(admin.isMaster),
+    };
+    next();
+    return;
+  }
+  res.status(401).json({ error: 'Administrator session expired or invalid' });
+}
+
+function getAdminActor(req: express.Request): string {
+  return (req as AdminRequest).adminActor || 'ADMIN';
+}
+
+function getAdminCtx(req: express.Request): AdminSessionContext {
+  return (req as AdminRequest).adminContext || {
+    actor: getAdminActor(req),
+    rank: 'admin',
+    permissions: [],
+    isMaster: false,
+  };
+}
+
+function hasAdminSessionPerm(req: express.Request, perm: AdminCommandPermission): boolean {
+  const ctx = getAdminCtx(req);
+  if (ctx.isMaster || isSuperStaffRank(ctx.rank)) return true;
+  return ctx.permissions.includes(perm);
+}
+
+function requireAdminPerm(perm: AdminCommandPermission): express.RequestHandler {
+  return (req, res, next) => {
+    if (hasAdminSessionPerm(req, perm)) {
+      next();
+      return;
+    }
+    res.status(403).json({ error: `Permission denied: missing "${perm}" permission.` });
+  };
+}
+
+function requireSuperStaff(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const ctx = getAdminCtx(req);
+  if (ctx.isMaster || isSuperStaffRank(ctx.rank)) {
+    next();
+    return;
+  }
+  res.status(403).json({ error: 'Only Owner, Developer, or Master Admin can perform this action.' });
+}
+
+async function commitAdminMutation(res: express.Response): Promise<boolean> {
+  try {
+    await store.flushPendingSaveStrict();
+    return true;
+  } catch (err) {
+    res.status(503).json({
+      error: err instanceof Error ? err.message : 'Supabase sync failed — changes were not persisted remotely.',
+    });
+    return false;
+  }
+}
+
+// ---------- HEALTH CHECK (Render / Uptime) ----------
+app.get('/api/health', (_req, res) => {
+  const dbStatus = store.getDbStatus();
+  res.json({
+    ok: true,
+    status: 'healthy',
+    storage: dbStatus.mode,
+    connected: dbStatus.connected,
+    profiles: dbStatus.counts.profiles,
+    uptime: Math.floor(process.uptime()),
+  });
+});
+
+// ---------- AUTH ROUTES ----------
+app.get('/api/auth/config', (_req, res) => {
+  res.json(store.getPublicAuthConfig());
+});
+
+app.post('/api/register', (req, res) => {
+  const ip = getClientIp(req);
+  const ua = String(req.headers['user-agent'] || '');
+  const r = store.register(req.body?.username, req.body?.email, req.body?.password, req.body?.starterSkin, ip, ua);
+  if ('error' in r) {
+    res.status(String(r.error || '').includes('IP address is banned') ? 403 : 400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/login', (req, res) => {
+  const ip = getClientIp(req);
+  const ua = String(req.headers['user-agent'] || '');
+  const unameInput = String(req.body?.username || '').trim();
+  if (unameInput && findSocketsByUsername(unameInput).length > 0) {
+    res.status(401).json({ error: 'This account is already signed in on another tab or device!' });
+    return;
+  }
+  const r = store.login(req.body?.username, req.body?.password, ip, ua);
+  if ('error' in r) {
+    res.status(String(r.error || '').includes('IP address is banned') ? 403 : 401).json(r);
+    return;
+  }
+  if (findSocketsByUsername(r.user.username).length > 0) {
+    res.status(401).json({ error: 'This account is already signed in on another tab or device!' });
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/guest', (req, res) => {
+  const ip = getClientIp(req);
+  const ua = String(req.headers['user-agent'] || '');
+  const r = store.createGuest(req.body?.starterSkin, ip, ua);
+  if ('error' in r) {
+    res.status(String(r.error || '').includes('IP address is banned') ? 403 : 400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/logout', requireAuth, (req, res) => {
+  const tok = getBearer(req);
+  for (const [sid, sTok] of socketSessionTokens.entries()) {
+    if (sTok === tok) {
+      const sock = io.sockets.sockets.get(sid);
+      if (sock) sock.disconnect(true);
+    }
+  }
+  store.logout(tok);
+  res.json({ ok: true });
+});
+
+app.get('/api/me', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  store.recordUserIp(user.username, getClientIp(req));
+  res.json({ user: toPublicUser(user) });
+});
+
+// ---------- GAME & SHOP ROUTES ----------
+app.get('/api/leaderboard', (_req, res) => {
+  res.json(store.topScores(15));
+});
+
+app.get('/api/leaderboard/global', (req, res) => {
+  const period = req.query.period === 'weekly' ? 'weekly' : 'all';
+  const sortBy =
+    req.query.sortBy === 'earnings' ? 'earnings' : req.query.sortBy === 'times' ? 'times' : 'wins';
+  res.json({ entries: store.getGlobalLeaderboard(period, sortBy), period, sortBy });
+});
+
+app.get('/api/catalog', (_req, res) => {
+  res.json(store.getCatalogSync());
+});
+
+app.get('/api/shop', (_req, res) => {
+  res.json({
+    skins: getEffectiveSkins(),
+    items: getEffectiveItems(),
+    bgs: getEffectiveBgs(),
+    dogs: DOGS,
+    powerups: POWERUP_INFO,
+    customPrices: store.getShopPrices(),
+    catalog: store.getCatalogSync(),
+  });
+});
+
+app.post('/api/equip', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.equipItem(user.username, String(req.body?.category || ''), String(req.body?.item || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  syncUserIntoLiveWorld(user.username);
+  res.json(r);
+});
+
+app.post('/api/unequip-all', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.unequipAll(user.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  syncUserIntoLiveWorld(user.username);
+  res.json(r);
+});
+
+app.post('/api/buy', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.buyItem(user.username, String(req.body?.category || ''), String(req.body?.item || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  syncUserIntoLiveWorld(user.username);
+  res.json(r);
+});
+
+app.post('/api/trade', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.tradeItemsForGold(
+    user.username,
+    String(req.body?.category || '') as OutfitCategory,
+    String(req.body?.item || ''),
+  );
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  syncUserIntoLiveWorld(user.username);
+  res.json(r);
+});
+
+app.post('/api/pack/buy', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const tier = req.body?.tier === 'premium' ? 'premium' : 'standard';
+  const r = store.buyPack(user.username, tier);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/pack/open', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.openPack(user.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/powerup/buy', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.buyPowerUp(user.username, String(req.body?.key || '') as PowerUpKey);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/powerup/use', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.consumePowerUp(user.username, String(req.body?.key || '') as PowerUpKey);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/dog', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.buyOrEquipDog(
+    user.username,
+    String(req.body?.dogId || 'none'),
+    req.body?.name,
+    Boolean(req.body?.buyCopy),
+  );
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  syncUserIntoLiveWorld(user.username);
+  res.json(r);
+});
+
+app.post('/api/daily/claim', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.claimDaily(user.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.get('/api/streak', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = await store.getStreakStatus(user.username);
+  if ('error' in r) {
+    res.status(404).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/streak/claim', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = await store.claimLoginStreak(user.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+function getWorldConfigPayload(): WorldConfigPayload {
+  const s = store.getSettings();
+  return {
+    ballRaceMultiplier: Math.max(1, Number(s.ballRaceMultiplier) || 4),
+    lockedStations: s.lockedStations || {},
+  };
+}
+
+function broadcastWorldConfig() {
+  io.emit('world:config', getWorldConfigPayload());
+}
+
+function validateWorldStationAccess(
+  username: string,
+  station: 'wheel' | 'slots' | 'minirace' | 'dice' | 'roulette',
+  isAdmin = false,
+): { wp?: WorldPlayerState; error?: string } {
+  if (!isAdmin && store.isWorldStationLocked(station)) {
+    return { error: 'This station is temporarily locked by an Administrator.' };
+  }
+  const wp = findWorldPlayerByUsername(username);
+  if (!wp) return { error: 'Enter the 3D Plaza or Casino first.' };
+  if (wp.sittingAt) {
+    return { error: 'Stand up from your seat or table before using another station!' };
+  }
+  const isCasino = Boolean(wp.roomId?.startsWith('casino'));
+  let coords: { x: number; y: number } | null = null;
+  if (isCasino) {
+    if (station === 'wheel') coords = CASINO_STATIONS.wheel;
+    else if (station === 'slots') coords = CASINO_STATIONS.slots;
+    else if (station === 'dice') coords = CASINO_STATIONS.dice;
+    else if (station === 'roulette') coords = CASINO_STATIONS.roulette;
+    else if (station === 'minirace') return { error: 'Go to Market Plaza to play Ball Race!' };
+  } else {
+    if (station === 'wheel') coords = MARKET_STATIONS.wheel;
+    else if (station === 'slots') coords = MARKET_STATIONS.slots;
+    else if (station === 'minirace') coords = MARKET_STATIONS.minirace;
+    else return { error: 'Visit the Grand Casino for that game!' };
+  }
+  if (coords) {
+    const dCur = Math.hypot(wp.x - coords.x, wp.y - coords.y);
+    const dTarget = Math.hypot((wp.targetX ?? wp.x) - coords.x, (wp.targetY ?? wp.y) - coords.y);
+    if (Math.min(dCur, dTarget) > 6.5) {
+      return { error: 'Walk closer to the station machine before playing!' };
+    }
+  }
+  return { wp };
+}
+
+app.get('/api/world/config', (_req, res) => {
+  res.json(getWorldConfigPayload());
+});
+
+app.post('/api/world/wheel', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const gate = validateWorldStationAccess(user.username, 'wheel', isStaffRank(user.rank));
+  if (gate.error) {
+    res.status(400).json({ error: gate.error });
+    return;
+  }
+  const r = store.spinWheel(user.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  const wp = gate.wp || findWorldPlayerByUsername(user.username);
+  if (wp) {
+    const payload: WheelSpinBroadcast = {
+      username: user.username,
+      segmentIndex: r.segmentIndex,
+      label: r.segment.label,
+      startedAt: Date.now(),
+      durationMs: 2200,
+      rewardText: r.grantedItem ? `${r.segment.label}: ${r.grantedItem}` : r.segment.label,
+    };
+    io.to(`world:${wp.roomId}`).emit('world:wheel_spin', payload);
+  }
+  res.json(r);
+});
+
+app.post('/api/world/slots', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const gate = validateWorldStationAccess(user.username, 'slots', isStaffRank(user.rank));
+  if (gate.error) {
+    res.status(400).json({ error: gate.error });
+    return;
+  }
+  const r = store.playSlots(user.username, req.body?.betBlue);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  const wp = gate.wp || findWorldPlayerByUsername(user.username);
+  if (wp) {
+    const payload: SlotsSpinBroadcast = {
+      username: user.username,
+      reels: r.reels,
+      winBlue: r.winBlue,
+      winGold: r.winGold,
+      wonItem: r.wonItem,
+      startedAt: Date.now(),
+      durationMs: 1400,
+    };
+    io.to(`world:${wp.roomId}`).emit('world:slots_spin', payload);
+  }
+  res.json(r);
+});
+
+app.post('/api/world/drink', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  if (!isStaffRank(user.rank) && store.isWorldStationLocked('bar')) {
+    res.status(400).json({ error: 'The Happy Hour Bar is currently locked by an Administrator.' });
+    return;
+  }
+  const wpCheck = findWorldPlayerByUsername(user.username);
+  const seatId = wpCheck?.sittingAt || '';
+  if (!wpCheck || (!seatId.startsWith('bar') && !seatId.startsWith('cbar'))) {
+    res.status(400).json({ error: 'Sit on a bar stool first to order from the bartender!' });
+    return;
+  }
+  const r = store.buyBarDrink(user.username, String(req.body?.drinkId || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  const now = Date.now();
+  const serveDurationMs = 1400;
+  const drinkUntil = now + serveDurationMs + 3800;
+  for (const [sid, wp] of worldPlayers.entries()) {
+    if (wp.username.toLowerCase() === user.username.toLowerCase()) {
+      wp.drunkLevel = r.drunkLevel;
+      wp.drunkUpdatedAt = r.drunkUpdatedAt;
+      wp.drinkKind = r.drink.id;
+      wp.drinkingUntil = drinkUntil;
+      worldPlayers.set(sid, wp);
+      io.to(`world:${wp.roomId}`).emit('world:player_drink', {
+        id: wp.id,
+        drinkId: r.drink.id,
+        drinkName: r.drink.name,
+        drunkLevel: r.drunkLevel,
+        drunkUpdatedAt: r.drunkUpdatedAt,
+        drinkingUntil: drinkUntil,
+        serveDurationMs,
+        seatId: wp.sittingAt,
+        x: wp.x,
+        y: wp.y,
+      });
+      broadcastWorldState(wp.roomId);
+    }
+  }
+  res.json(r);
+});
+
+app.post('/api/world/minirace', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const gate = validateWorldStationAccess(user.username, 'minirace', isStaffRank(user.rank));
+  if (gate.error) {
+    res.status(400).json({ error: gate.error });
+    return;
+  }
+  const wp = gate.wp!;
+  const roomId: OpenWorldRoomId = wp.roomId || 'marketroom-a';
+  let race = roomBallRaces.get(roomId);
+  if (race && race.status === 'racing') {
+    res.status(400).json({ error: 'Race already started — Spectator Mode only! Wait for the finish.' });
+    return;
+  }
+  if (!race || race.status === 'finished' || race.status === 'idle') {
+    if (race?.timer) clearTimeout(race.timer);
+    race = {
+      roomId,
+      raceId: crypto.randomBytes(6).toString('hex'),
+      status: 'lobby',
+      startedAt: 0,
+      durationMs: 10_000,
+      multiplier: Math.max(1, Number(store.getSettings().ballRaceMultiplier) || 4),
+      maxPlayers: 4,
+      winner: null,
+      lanes: { Red: [4], Blue: [4], Lime: [4], Gold: [4] },
+      bets: [],
+      timer: null,
+    };
+    roomBallRaces.set(roomId, race);
+  }
+
+  const existingIdx = race.bets.findIndex(b => b.username.toLowerCase() === user.username.toLowerCase());
+  if (existingIdx < 0 && race.bets.length >= race.maxPlayers) {
+    res.status(400).json({ error: 'Ball Race lobby is full (4/4 players max).' });
+    return;
+  }
+
+  // If updating existing pre-race entry, refund previous bet atomically first
+  if (existingIdx >= 0) {
+    const prev = race.bets[existingIdx];
+    store.refundBallRaceBet(user.username, prev.betBlue);
+    race.bets.splice(existingIdx, 1);
+  }
+
+  const betAmount = req.body?.betBlue ?? req.body?.betGold;
+  const betRes = store.placeBallRaceBet(user.username, betAmount, String(req.body?.pickedColor || ''));
+  if ('error' in betRes) {
+    const pubRace = toPublicBallRace(race);
+    io.to(`world:${roomId}`).emit('world:minirace_sync', pubRace);
+    res.status(400).json(betRes);
+    return;
+  }
+
+  race.bets.push({
+    username: user.username,
+    color: betRes.color,
+    betBlue: betRes.bet,
+    ready: false,
+  });
+  race.multiplier = Math.max(1, Number(store.getSettings().ballRaceMultiplier) || 4);
+
+  const pubRace = toPublicBallRace(race);
+  io.to(`world:${roomId}`).emit('world:minirace_sync', pubRace);
+  res.json({
+    user: betRes.user,
+    race: pubRace,
+    acceptedBet: { color: betRes.color, betBlue: betRes.bet },
+  });
+});
+
+app.post('/api/world/minirace/ready', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const wp = findWorldPlayerByUsername(user.username);
+  if (!wp) {
+    res.status(400).json({ error: 'Enter the 3D Plaza first.' });
+    return;
+  }
+  const roomId = wp.roomId || 'marketroom-a';
+  const race = roomBallRaces.get(roomId);
+  if (!race || race.status !== 'lobby') {
+    res.status(400).json({ error: 'No active Ball Race lobby to ready up for.' });
+    return;
+  }
+  const entry = race.bets.find(b => b.username.toLowerCase() === user.username.toLowerCase());
+  if (!entry) {
+    res.status(400).json({ error: 'Place a minimum 100 💎 stake in the lobby before readying up!' });
+    return;
+  }
+  entry.ready = req.body?.ready !== false;
+
+  if (race.bets.length >= 1 && race.bets.every(b => b.ready)) {
+    startBallRaceSprint(roomId, race);
+  } else {
+    io.to(`world:${roomId}`).emit('world:minirace_sync', toPublicBallRace(race));
+  }
+  res.json({ race: toPublicBallRace(race) });
+});
+
+app.post('/api/world/minirace/leave', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const wp = findWorldPlayerByUsername(user.username);
+  const roomId: OpenWorldRoomId = wp?.roomId || 'marketroom-a';
+  const race = roomBallRaces.get(roomId);
+  if (!race || race.status !== 'lobby') {
+    res.status(400).json({ error: 'Cannot leave after the race has started!' });
+    return;
+  }
+  const idx = race.bets.findIndex(b => b.username.toLowerCase() === user.username.toLowerCase());
+  if (idx < 0) {
+    res.json({ race: toPublicBallRace(race), user: toPublicUser(user) });
+    return;
+  }
+  const [removed] = race.bets.splice(idx, 1);
+  const refRes = store.refundBallRaceBet(user.username, removed.betBlue);
+  if (race.bets.length === 0) {
+    race.status = 'idle';
+  }
+  const pubRace = toPublicBallRace(race);
+  io.to(`world:${roomId}`).emit('world:minirace_sync', pubRace);
+  res.json({ race: pubRace, user: refRes || toPublicUser(user) });
+});
+
+app.post('/api/world/dice', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const gate = validateWorldStationAccess(user.username, 'dice', isStaffRank(user.rank));
+  if (gate.error) {
+    res.status(400).json({ error: gate.error });
+    return;
+  }
+  const r = store.playCasinoDice(
+    user.username,
+    req.body?.currency === 'blue' ? 'blue' : 'gold',
+    req.body?.bet,
+    req.body?.pick,
+  );
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  const wp = gate.wp || findWorldPlayerByUsername(user.username);
+  if (wp) {
+    const payload: DiceRollBroadcast = {
+      username: user.username,
+      die1: r.die1,
+      die2: r.die2,
+      sum: r.sum,
+      won: r.won,
+      payout: r.payout,
+      currency: r.currency === 'blue' ? 'blue' : 'gold',
+      startedAt: Date.now(),
+      durationMs: 1100,
+    };
+    io.to(`world:${wp.roomId}`).emit('world:dice_roll', payload);
+  }
+  res.json(r);
+});
+
+app.post('/api/world/roulette', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const gate = validateWorldStationAccess(user.username, 'roulette', isStaffRank(user.rank));
+  if (gate.error) {
+    res.status(400).json({ error: gate.error });
+    return;
+  }
+  const pick = req.body?.pick === 'black' ? 'black' : req.body?.pick === 'green' ? 'green' : 'red';
+  const r = store.playCasinoRoulette(user.username, req.body?.betGold, pick);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  const wp = gate.wp || findWorldPlayerByUsername(user.username);
+  if (wp) {
+    const payload: RouletteSpinBroadcast = {
+      username: user.username,
+      pocket: r.pocket,
+      color: r.color,
+      won: r.won,
+      payout: r.payout,
+      startedAt: Date.now(),
+      durationMs: 1300,
+    };
+    io.to(`world:${wp.roomId}`).emit('world:roulette_spin', payload);
+  }
+  res.json(r);
+});
+
+function verifyAtmSessionToken(username: string, atmTokenRaw: unknown): boolean {
+  const tok = String(atmTokenRaw || '').trim();
+  if (!tok) return false;
+  const rec = atmUnlockTokens.get(tok);
+  if (!rec) return false;
+  if (rec.expiresAt <= Date.now()) {
+    atmUnlockTokens.delete(tok);
+    return false;
+  }
+  return rec.username.toLowerCase() === username.toLowerCase();
+}
+
+app.post('/api/bank/verify-password', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.verifyUserPasswordForAtm(user.username, String(req.body?.password || ''));
+  if ('error' in r) {
+    res.status(401).json(r);
+    return;
+  }
+  const atmToken = crypto.randomBytes(18).toString('hex');
+  atmUnlockTokens.set(atmToken, { username: user.username, expiresAt: Date.now() + 15 * 60 * 1000 });
+  res.json({ ...r, atmToken });
+});
+
+app.get('/api/bank/status', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.getBankStatus(user.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/bank/open', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  if (!isStaffRank(user.rank) && store.isWorldStationLocked('bank')) {
+    res.status(400).json({ error: 'The Bank ATM Vault is currently locked by an Administrator.' });
+    return;
+  }
+  const atmTok = req.body?.atmToken || req.headers['x-atm-token'];
+  if (!verifyAtmSessionToken(user.username, atmTok)) {
+    res.status(401).json({ error: 'ATM password verification required.' });
+    return;
+  }
+  const r = store.openBankAccount(user.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/bank/transfer', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  if (!isStaffRank(user.rank) && store.isWorldStationLocked('bank')) {
+    res.status(400).json({ error: 'The Bank ATM Vault is currently locked by an Administrator.' });
+    return;
+  }
+  const atmTok = req.body?.atmToken || req.headers['x-atm-token'];
+  if (!verifyAtmSessionToken(user.username, atmTok)) {
+    res.status(401).json({ error: 'ATM password verification required.' });
+    return;
+  }
+  const action = req.body?.action === 'withdraw' ? 'withdraw' : 'deposit';
+  const currency = req.body?.currency === 'blue' ? 'blue' : 'gold';
+  const r = store.bankTransfer(user.username, action, currency, req.body?.amount);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/bank/lock-release', requireAuth, (req, res) => {
+  const atmTok = String(req.body?.atmToken || '').trim();
+  if (atmTok) atmUnlockTokens.delete(atmTok);
+  res.json({ ok: true });
+});
+
+app.get('/api/friends', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.getFriendsState(user.username, lookupLiveUserLocation);
+  if ('error' in r) {
+    res.status(404).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/friends/request', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.sendFriendRequest(user.username, String(req.body?.username || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  if ('targetUsername' in r && r.targetUsername) {
+    for (const sid of findSocketsByUsername(r.targetUsername)) {
+      io.to(sid).emit('friends:updated');
+    }
+  }
+  res.json(r);
+});
+
+app.post('/api/friends/respond', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.respondFriendRequest(user.username, String(req.body?.fromUsername || ''), Boolean(req.body?.accept));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  if ('fromUsername' in r && r.fromUsername) {
+    for (const sid of findSocketsByUsername(r.fromUsername)) {
+      io.to(sid).emit('friends:updated');
+    }
+  }
+  res.json(r);
+});
+
+app.post('/api/friends/remove', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const target = String(req.body?.username || '');
+  const r = store.removeFriend(user.username, target);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  for (const sid of findSocketsByUsername(target)) {
+    io.to(sid).emit('friends:updated');
+  }
+  res.json(r);
+});
+
+app.get('/api/players/online', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const friendSet = new Set((user.friends || []).map(f => f.toLowerCase()));
+  const seen = new Set<string>();
+  const players: Array<{
+    playerId?: number;
+    username: string;
+    skin: string;
+    level: number;
+    rank: UserRank;
+    isFriend: boolean;
+  }> = [];
+  for (const uname of onlineUsers.values()) {
+    const low = uname.toLowerCase();
+    if (low === user.username.toLowerCase() || seen.has(low)) continue;
+    seen.add(low);
+    const u = store.userByUsername(uname);
+    if (!u || u.banned) continue;
+    players.push({
+      playerId: u.playerId,
+      username: u.username,
+      skin: u.skin,
+      level: u.level || 1,
+      rank: u.rank || 'player',
+      isFriend: friendSet.has(low),
+    });
+  }
+  players.sort((a, b) => a.username.localeCompare(b.username));
+  res.json({ players });
+});
+
+app.post('/api/player/privacy', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.togglePrivacyLock(user.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  if ('user' in r && r.user) {
+    pushUpdatedUserToSockets(user.username, r.user);
+    syncUserIntoLiveWorld(user.username);
+  }
+  res.json(r);
+});
+
+app.get('/api/player/profile/:username', requireAuth, (req, res) => {
+  const target = String(req.params.username || '').trim();
+  if (!target) {
+    res.status(400).json({ error: 'Username is required.' });
+    return;
+  }
+  const isOnline = findSocketsByUsername(target).length > 0;
+  const profile = store.getInspectableProfile(target, isOnline);
+  if (!profile) {
+    res.status(404).json({ error: 'Player not found.' });
+    return;
+  }
+  res.json({ profile });
+});
+
+app.post('/api/profile/customize', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.updateProfileCustomization(user.username, {
+    bio: typeof req.body?.bio === 'string' ? req.body.bio : undefined,
+    avatarFrame: req.body?.avatarFrame,
+    favoritePet: typeof req.body?.favoritePet === 'string' ? req.body.favoritePet : undefined,
+  });
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  if (r.user) {
+    pushUpdatedUserToSockets(user.username, r.user);
+    syncUserIntoLiveWorld(user.username);
+  }
+  res.json(r);
+});
+
+app.post('/api/profile/change-password', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const oldPassword = String(req.body?.oldPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+  const r = store.changePassword(user.username, oldPassword, newPassword);
+  if ('error' in r) {
+    res.status(r.error === 'Current password is incorrect' ? 401 : 400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/mission/claim', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.claimMission(user.username, String(req.body?.missionId || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.get('/api/quests', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  res.json(store.getDailyQuests(user.username));
+});
+
+app.post('/api/quests/claim', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.claimDailyQuest(user.username, String(req.body?.questId || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/quests/heartbeat', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  res.json(store.tickMarketplaceTime(user.username));
+});
+
+app.post('/api/second-chance', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.useSecondChance(user.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/score', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.reportScore(user.username, req.body || {});
+  if (!r) {
+    res.status(400).json({ error: 'Could not save score' });
+    return;
+  }
+  io.emit('leaderboard', store.topScores(15));
+  res.json(r);
+});
+
+app.post('/api/report-player', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.fileReport(user.username, req.body?.target, req.body?.reason);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+// ---------- ROOMS & CUSTOM LEVELS ROUTES ----------
+app.get('/api/rooms', (_req, res) => {
+  res.json(getRoomCounts());
+});
+
+app.get('/api/levels', (_req, res) => {
+  res.json({ levels: store.getPublishedLevels() });
+});
+
+app.get('/api/levels/my-slots', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  res.json({ slots: store.getUserEditorSlots(user.username) });
+});
+
+app.post('/api/levels/save', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.saveEditorSlot(user.username, req.body?.slot, req.body || {});
+  res.json(r);
+});
+
+app.post('/api/levels/verify', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.verifyEditorLevel(user.username, String(req.body?.levelId || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/levels/publish', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.publishEditorLevel(user.username, String(req.body?.levelId || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/levels/delete', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.deleteEditorLevel(user.username, String(req.body?.levelId || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/levels/play', requireAuth, (req, res) => {
+  const r = store.recordLevelPlay(String(req.body?.levelId || ''), Boolean(req.body?.like));
+  if ('error' in r) {
+    res.status(404).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/levels/clear', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.recordCustomLevelClear(
+    user.username,
+    String(req.body?.levelId || ''),
+    Number(req.body?.elapsedMs || 0),
+  );
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+// ---------- ADMIN ROUTES ----------
+app.get('/api/admin/status', (_req, res) => {
+  res.json(store.getAdminStatus());
+});
+
+app.post('/api/admin/claim', (_req, res) => {
+  res.status(403).json({ error: 'Admin password is managed directly in Supabase (public.admin_access.admin_passcode).' });
+});
+
+app.post('/api/admin/login', async (req, res) => {
+  const limit = checkAdminRateLimit(req);
+  if (limit.blocked) {
+    res.status(429).json({ error: `Too many failed admin attempts. Try again in ${limit.retryMin} minute(s).` });
+    return;
+  }
+  const playerTok = String(req.body?.playerToken || '').trim();
+  const pu = playerTok ? await store.userByTokenAsync(playerTok) : null;
+  const actorName = pu ? pu.username : 'ADMIN';
+  const r = await store.adminLoginAsync(String(req.body?.passcode || ''), actorName);
+  if ('error' in r) {
+    recordAdminAuthFailure(req);
+    res.status(401).json(r);
+    return;
+  }
+  clearAdminAuthFailures(req);
+  await store.flushPendingSave();
+  res.json(r);
+});
+
+app.post('/api/admin/staff-session', async (req, res) => {
+  const tok = String(req.body?.playerToken || '').trim() || getBearer(req);
+  const r = store.staffAdminLogin(tok);
+  if ('error' in r) {
+    res.status(403).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  res.json(r);
+});
+
+app.post('/api/admin/change-passcode', requireAdmin, (_req, res) => {
+  res.status(403).json({
+    error: 'Admin password can only be changed directly in Supabase (public.admin_access.admin_passcode).',
+  });
+});
+
+app.post('/api/admin/logout', requireAdmin, async (req, res) => {
+  const actor = getAdminActor(req);
+  store.recordAdminAudit('admin.logout', actor, `admin ${actor} logged out`);
+  await store.logoutAdmin(getBearer(req));
+  res.json({ success: true });
+});
+
+app.get('/api/admin/audit-logs', requireAdmin, (_req, res) => {
+  res.json({ logs: store.getAdminAuditLogs() });
+});
+
+app.get('/api/admin/me', requireAdmin, (req, res) => {
+  const ctx = getAdminCtx(req);
+  res.json({
+    username: 'ADMIN',
+    actor: ctx.actor,
+    role: ctx.rank,
+    rank: ctx.rank,
+    permissions: ctx.permissions,
+    isMaster: ctx.isMaster,
+    idleTimeoutMs: 600000,
+  });
+});
+
+app.get('/api/admin/stats', requireAdmin, (_req, res) => {
+  res.json(store.getAdminStats(onlineUsers.size));
+});
+
+app.get('/api/admin/world-state', requireAdmin, (_req, res) => {
+  const allRacePlayers: Array<RacePlayer & { roomId: RaceLobbyId }> = [];
+  for (const [roomId, lobby] of raceLobbies.entries()) {
+    for (const p of lobby.players.values()) {
+      allRacePlayers.push({ ...p, roomId });
+    }
+  }
+  res.json({
+    online: [...onlineUsers.values()],
+    worldPlayers: [...worldPlayers.values()],
+    marketTraders: [...marketTraders.values()],
+    marketOffers: [...marketOffers.values()].map(toPublicOffer),
+    activeTrades: [...activeTrades.values()],
+    racePlayers: allRacePlayers,
+    roomCounts: getRoomCounts(),
+    lockedRooms: store.getLockedRooms(),
+    roomBans: store.getRoomBans(),
+  });
+});
+
+app.get('/api/admin/trades', requireAdmin, (_req, res) => {
+  res.json({ trades: store.getTradeLogs() });
+});
+
+app.get('/api/admin/game-logs', requireAdmin, (_req, res) => {
+  res.json({ logs: store.getGameLogs() });
+});
+
+app.get('/api/admin/levels', requireAdmin, (_req, res) => {
+  res.json({ levels: store.getAllLevelsForAdmin() });
+});
+
+app.post('/api/admin/levels/update', requireAdmin, async (req, res) => {
+  const levelId = String(req.body?.levelId || '');
+  const r = store.setLevelFlags(levelId, {
+    topRated: typeof req.body?.topRated === 'boolean' ? req.body.topRated : undefined,
+    hardest: typeof req.body?.hardest === 'boolean' ? req.body.hardest : undefined,
+    published: typeof req.body?.published === 'boolean' ? req.body.published : undefined,
+  });
+  if ('error' in r) {
+    res.status(404).json(r);
+    return;
+  }
+  store.recordAdminAudit('level.update', getAdminActor(req), `Updated flags for level ${levelId}`, levelId);
+  if (!(await commitAdminMutation(res))) return;
+  res.json(r);
+});
+
+app.post('/api/admin/levels/delete', requireAdmin, async (req, res) => {
+  const levelId = String(req.body?.levelId || '');
+  const r = store.adminDeleteLevel(levelId);
+  if ('error' in r) {
+    res.status(404).json(r);
+    return;
+  }
+  store.recordAdminAudit('level.delete', getAdminActor(req), `Deleted custom level ${levelId}`, levelId);
+  if (!(await commitAdminMutation(res))) return;
+  res.json(r);
+});
+
+app.get('/api/admin/rooms', requireAdmin, (_req, res) => {
+  res.json({
+    roomCounts: getRoomCounts(),
+    lockedRooms: store.getLockedRooms(),
+    roomBans: store.getRoomBans(),
+  });
+});
+
+function evictUserFromRoom(roomId: string, username: string, reason: string) {
+  const low = username.toLowerCase();
+  for (const [sid, trader] of marketTraders.entries()) {
+    if (isBotSocketId(sid)) continue;
+    if (trader.sectorId === roomId && trader.username.toLowerCase() === low) {
+      io.to(sid).emit('market:error', { message: reason });
+      io.to(sid).emit('room:locked_kick', { roomId });
+      removeTraderFromMarketplace(sid);
+    }
+  }
+  if ((RACE_LOBBIES as string[]).includes(roomId)) {
+    const lobby = raceLobbies.get(roomId as RaceLobbyId);
+    if (lobby) {
+      for (const [sid, p] of lobby.players.entries()) {
+        if (p.username.toLowerCase() === low) {
+          io.to(sid).emit('race:error', { message: reason });
+          io.to(sid).emit('room:locked_kick', { roomId });
+          io.sockets.sockets.get(sid)?.leave(`race:${roomId}`);
+          removeFromRaceLobby(sid);
+        }
+      }
+    }
+  }
+  if (roomId.startsWith('minigame:')) {
+    const kind = normalizeMiniGameKind(roomId.replace('minigame:', ''));
+    for (const [sid, mp] of miniGamePlazaPlayers.entries()) {
+      if (isBotSocketId(sid)) continue;
+      if (mp.gameKind === kind && mp.username.toLowerCase() === low) {
+        io.to(sid).emit('minigame:error', { message: reason });
+        io.to(sid).emit('room:locked_kick', { roomId });
+        leaveMiniGamePlaza(sid);
+        removeFromMiniGameTable(sid);
+      }
+    }
+  }
+  if ((OPEN_WORLD_ROOMS as string[]).includes(roomId)) {
+    for (const [sid, wp] of worldPlayers.entries()) {
+      if (wp.roomId === roomId && wp.username.toLowerCase() === low) {
+        io.to(sid).emit('world:error', { message: reason });
+        io.to(sid).emit('room:locked_kick', { roomId });
+        io.sockets.sockets.get(sid)?.leave(`world:${roomId}`);
+        removeSocketFromCoinFlip(sid, wp.roomId);
+        worldPlayers.delete(sid);
+        broadcastWorldState(wp.roomId);
+      }
+    }
+  }
+}
+
+app.post('/api/admin/rooms/ban-user', requireAdmin, requireAdminPerm('ban'), async (req, res) => {
+  const roomId = String(req.body?.roomId || '').trim();
+  const username = String(req.body?.username || '').trim();
+  if (!roomId || !username) {
+    res.status(400).json({ error: 'roomId and username are required' });
+    return;
+  }
+  const r = store.banUserFromRoom(roomId, username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('room.ban', getAdminActor(req), `Banned ${r.targetUsername || username} from ${roomId}`, r.targetUsername || username);
+  if (!(await commitAdminMutation(res))) return;
+  evictUserFromRoom(roomId, r.targetUsername || username, `You have been banned from ${roomId} by an administrator.`);
+  broadcastRoomCounts();
+  res.json(r);
+});
+
+app.post('/api/admin/rooms/unban-user', requireAdmin, requireAdminPerm('ban'), async (req, res) => {
+  const roomId = String(req.body?.roomId || '').trim();
+  const username = String(req.body?.username || '').trim();
+  if (!roomId || !username) {
+    res.status(400).json({ error: 'roomId and username are required' });
+    return;
+  }
+  const r = store.unbanUserFromRoom(roomId, username);
+  store.recordAdminAudit('room.unban', getAdminActor(req), `Unbanned ${username} from ${roomId}`, username);
+  if (!(await commitAdminMutation(res))) return;
+  broadcastRoomCounts();
+  res.json(r);
+});
+
+app.post('/api/admin/rooms/toggle-lock', requireAdmin, async (req, res) => {
+  const roomId = String(req.body?.roomId || '').trim();
+  if (!roomId) {
+    res.status(400).json({ error: 'roomId is required' });
+    return;
+  }
+  const r = store.toggleRoomLock(roomId);
+  store.recordAdminAudit('room.lock_toggle', getAdminActor(req), `${r.locked ? 'Locked' : 'Unlocked'} room ${roomId}`, roomId);
+  if (!(await commitAdminMutation(res))) return;
+  if (r.locked) {
+    // Evict non-staff players currently inside that locked room
+    for (const [sid, trader] of marketTraders.entries()) {
+      if (isBotSocketId(sid)) continue;
+      if (trader.sectorId === roomId && !isStaffRank(trader.rank)) {
+        io.to(sid).emit('market:error', { message: `Marketplace ${roomId} was locked by an administrator.` });
+        io.to(sid).emit('room:locked_kick', { roomId });
+        removeTraderFromMarketplace(sid);
+      }
+    }
+    if ((RACE_LOBBIES as string[]).includes(roomId)) {
+      const lobby = raceLobbies.get(roomId as RaceLobbyId);
+      if (lobby) {
+        for (const [sid, p] of lobby.players.entries()) {
+          const u = store.userByUsername(p.username);
+          if (!isStaffRank(u?.rank)) {
+            io.to(sid).emit('race:error', { message: `Lobby ${roomId} was locked by an administrator.` });
+            io.to(sid).emit('room:locked_kick', { roomId });
+            io.sockets.sockets.get(sid)?.leave(`race:${roomId}`);
+            removeFromRaceLobby(sid);
+          }
+        }
+      }
+    }
+    if (roomId.startsWith('minigame:')) {
+      const kind = normalizeMiniGameKind(roomId.replace('minigame:', ''));
+      for (const [sid, mp] of miniGamePlazaPlayers.entries()) {
+        if (isBotSocketId(sid)) continue;
+        if (mp.gameKind === kind && !isStaffRank(mp.rank)) {
+          io.to(sid).emit('minigame:error', { message: `Mini-Game room "${MINIGAME_DISPLAY[kind]}" was locked by an administrator.` });
+          io.to(sid).emit('room:locked_kick', { roomId });
+          leaveMiniGamePlaza(sid);
+          removeFromMiniGameTable(sid);
+        }
+      }
+    }
+    if ((OPEN_WORLD_ROOMS as string[]).includes(roomId)) {
+      for (const [sid, wp] of worldPlayers.entries()) {
+        if (wp.roomId === roomId && !isStaffRank(wp.rank)) {
+          io.to(sid).emit('world:error', { message: `${WORLD_ROOM_DISPLAY[wp.roomId]} was locked by an administrator.` });
+          io.to(sid).emit('room:locked_kick', { roomId });
+          io.sockets.sockets.get(sid)?.leave(`world:${roomId}`);
+          removeSocketFromCoinFlip(sid, wp.roomId);
+          worldPlayers.delete(sid);
+          broadcastWorldState(wp.roomId);
+        }
+      }
+    }
+  }
+  broadcastRoomCounts();
+  res.json(r);
+});
+
+app.get('/api/admin/market-offers', requireAdmin, (_req, res) => {
+  res.json({
+    offers: [...marketOffers.values()].map(toPublicOffer),
+    traders: [...marketTraders.values()],
+  });
+});
+
+app.post('/api/admin/chat/clear', requireAdmin, requireAdminPerm('clear'), async (req, res) => {
+  clearAllServerChats();
+  store.recordAdminAudit('chat.clear', getAdminActor(req), 'Cleared all live marketplace & race chats.');
+  await store.flushPendingSave();
+  res.json({ success: true });
+});
+
+app.post('/api/admin/event/bonus-online', requireAdmin, async (req, res) => {
+  const gold = Math.max(0, Math.floor(Number(req.body?.gold) || 0));
+  const blue = Math.max(0, Math.floor(Number(req.body?.blue) || 0));
+  const packs = Math.max(0, Math.floor(Number(req.body?.packs) || 0));
+  const updated = store.giveOnlineBonus([...onlineUsers.values()], gold, blue, packs);
+  store.recordAdminAudit(
+    'event.bonus_online',
+    getAdminActor(req),
+    `Gifted ${Object.keys(updated).length} online player(s): +${gold}g +${blue}b +${packs}p`,
+  );
+  if (!(await commitAdminMutation(res))) return;
+  for (const [uname, pubUser] of Object.entries(updated)) {
+    pushUpdatedUserToSockets(uname, pubUser);
+  }
+  const summary = [gold > 0 ? `+${gold} Gold` : '', blue > 0 ? `+${blue} Blue` : '', packs > 0 ? `+${packs} Packs` : '']
+    .filter(Boolean)
+    .join(', ');
+  if (summary) {
+    io.emit('system:announcement', { text: `🎁 ADMIN SERVER GIFT FOR ONLINE PLAYERS: ${summary}!`, ts: Date.now() });
+  }
+  res.json({ success: true, count: Object.keys(updated).length });
+});
+
+app.get('/api/admin/players', requireAdmin, (_req, res) => {
+  res.json(store.getAllPlayers());
+});
+
+app.post('/api/admin/player/update', requireAdmin, async (req, res) => {
+  const uname = String(req.body?.username || '');
+  const ctx = getAdminCtx(req);
+  const existing = store.resolvePlayer(uname);
+  if (existing && isSuperStaffRank(existing.rank) && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
+    res.status(403).json({ error: 'Only Owner, Developer, or Master Admin can modify a Developer/Owner account.' });
+    return;
+  }
+  const reqRank = req.body?.rank;
+  if ((reqRank === 'developer' || reqRank === 'owner' || req.body?.adminPermissions !== undefined) && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
+    res.status(403).json({ error: 'Only Owner, Developer, or Master Admin can assign Owner/Developer ranks or Admin permissions.' });
+    return;
+  }
+  const r = store.updatePlayerFull(uname, req.body || {});
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  const actor = getAdminActor(req);
+  store.recordAdminAudit('player.update', actor, `admin ${actor} updated profile fields for ${uname}`, uname);
+  if (!(await commitAdminMutation(res))) return;
+  pushUpdatedUserToSockets(r.user.username, r.user);
+  syncUserIntoLiveWorld(r.user.username);
+  res.json(r);
+});
+
+app.post('/api/admin/player/staff-permissions', requireAdmin, requireSuperStaff, async (req, res) => {
+  const target = String(req.body?.username || req.body?.playerId || '').trim();
+  const rank = req.body?.rank as UserRank | undefined;
+  const permissions = Array.isArray(req.body?.adminPermissions) ? req.body.adminPermissions : undefined;
+  const r = store.updateStaffAccess(target, rank, permissions);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  const actor = getAdminActor(req);
+  store.recordAdminAudit(
+    'player.staff_permissions',
+    actor,
+    `${actor} set ${r.user.username} rank=${r.user.rank}, perms=${(r.user.adminPermissions || []).join(',') || 'none'}`,
+    r.user.username,
+  );
+  if (!(await commitAdminMutation(res))) return;
+  pushUpdatedUserToSockets(r.user.username, r.user);
+  syncUserIntoLiveWorld(r.user.username);
+  res.json(r);
+});
+
+app.post('/api/admin/command', requireAdmin, async (req, res) => {
+  const commandText = String(req.body?.command || '').trim();
+  if (!commandText) {
+    res.status(400).json({ error: 'Command text is required.' });
+    return;
+  }
+  const ctx = getAdminCtx(req);
+  const cmdRes = executeSlashCommand(
+    commandText.startsWith('/') ? commandText : `/${commandText}`,
+    {
+      actor: {
+        username: ctx.actor,
+        rank: ctx.rank,
+        adminPermissions: ctx.permissions,
+        isMaster: ctx.isMaster,
+      },
+      source: 'admin_panel',
+    },
+    serverCommandActions,
+  );
+  if (!cmdRes.handled) {
+    res.status(400).json({ error: 'Unknown slash command. Try /clear, /alert-hey, /give-id-item-qty, /addcoins-id-qty, etc.' });
+    return;
+  }
+  if (!cmdRes.ok) {
+    res.status(403).json({ error: cmdRes.feedback });
+    return;
+  }
+  await store.flushPendingSave();
+  res.json({ success: true, message: cmdRes.feedback });
+});
+
+app.post('/api/world/admin/player-action', requireAuth, async (req, res) => {
+  const actor = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  if (!isStaffRank(actor.rank)) {
+    res.status(403).json({ error: 'Staff rank required.' });
+    return;
+  }
+  const action = String(req.body?.action || '').trim();
+  const targetIdOrName = String(req.body?.target || '').trim();
+  const target = store.resolvePlayer(targetIdOrName);
+  if (!target) {
+    res.status(404).json({ error: 'Target player not found.' });
+    return;
+  }
+  const isTargetSuper = isSuperStaffRank(target.rank);
+  const actorSuper = isSuperStaffRank(actor.rank);
+
+  const permMap: Record<string, AdminCommandPermission> = {
+    kick: 'kick',
+    mute: 'mute',
+    ban: 'ban',
+    give_item: 'give',
+    remove_item: 'remove',
+    add_coins: 'addcoins',
+    remove_coins: 'removecoins',
+    add_diamonds: 'adddiamonds',
+    remove_diamonds: 'removediamonds',
+    give_trust: 'trust',
+    remove_trust: 'trust',
+    give_scam: 'scam',
+    remove_scam: 'scam',
+    rewipe: 'rewipe',
+  };
+  const neededPerm = permMap[action];
+  if (!neededPerm) {
+    res.status(400).json({ error: 'Unknown player action.' });
+    return;
+  }
+  if (!hasStaffPermission(actor, neededPerm)) {
+    res.status(403).json({ error: `Permission denied: you lack "${neededPerm}" permission.` });
+    return;
+  }
+  const destructive = action !== 'give_item' && action !== 'add_coins' && action !== 'add_diamonds' && action !== 'give_trust';
+  if (destructive && isTargetSuper && !actorSuper) {
+    res.status(403).json({ error: 'Cannot perform destructive actions on a Developer or Owner.' });
+    return;
+  }
+
+  let message = '';
+  if (action === 'kick') {
+    const reason = String(req.body?.reason || `Kicked in OpenWorld by ${actor.username}`).slice(0, 140);
+    kickUsernameFromSockets(target.username, reason);
+    store.recordAdminAudit('world.kick', actor.username, `Kicked ${target.username} (#${target.playerId})`, target.username);
+    message = `👢 Kicked ${target.username} (#${target.playerId}).`;
+  } else if (action === 'mute') {
+    const r = store.toggleMute(target.username);
+    if ('error' in r) { res.status(400).json(r); return; }
+    pushUpdatedUserToSockets(r.user.username, r.user);
+    syncUserIntoLiveWorld(r.user.username);
+    store.recordAdminAudit('world.mute', actor.username, `${r.muted ? 'Muted' : 'Unmuted'} ${target.username}`, target.username);
+    message = `🔇 ${target.username} is now ${r.muted ? 'MUTED' : 'UNMUTED'}.`;
+  } else if (action === 'ban') {
+    const r = store.toggleBan(target.username);
+    if ('error' in r) { res.status(400).json(r); return; }
+    if (r.banned) kickUsernameFromSockets(target.username, `Banned by ${actor.username}`);
+    store.recordAdminAudit('world.ban', actor.username, `${r.banned ? 'Banned' : 'Unbanned'} ${target.username}`, target.username);
+    message = `⛔ ${target.username} is now ${r.banned ? 'BANNED' : 'UNBANNED'}.`;
+  } else if (action === 'give_item' || action === 'remove_item') {
+    const query = String(req.body?.itemQuery || req.body?.itemId || '').trim();
+    const kind = String(req.body?.kind || '').trim();
+    const qty = Math.max(1, Math.min(100, Math.floor(Number(req.body?.amount) || 1)));
+    const resolved = kind && query
+      ? { kind, id: query, name: query }
+      : store.findCatalogItemByQuery(query);
+    if (!resolved) {
+      res.status(400).json({ error: `Item "${query}" not found.` });
+      return;
+    }
+    const r = action === 'give_item'
+      ? store.grantItemToPlayer(target.username, resolved.kind, resolved.id, qty)
+      : store.revokeItemFromPlayer(target.username, resolved.kind, resolved.id, qty);
+    if ('error' in r) { res.status(400).json(r); return; }
+    pushUpdatedUserToSockets(r.user.username, r.user);
+    syncUserIntoLiveWorld(r.user.username);
+    store.recordAdminAudit(`world.${action}`, actor.username, `${action} ${qty}x ${resolved.kind}:${resolved.id} for ${target.username}`, target.username);
+    message = action === 'give_item'
+      ? `🎁 Gave ${qty}× ${resolved.name} to ${target.username}.`
+      : `🗑️ Removed ${qty}× ${resolved.name} from ${target.username}.`;
+  } else if (action === 'add_coins' || action === 'remove_coins' || action === 'add_diamonds' || action === 'remove_diamonds') {
+    const isDiamonds = action.endsWith('diamonds');
+    const isRemove = action.startsWith('remove');
+    const amount = Math.max(1, Math.min(isDiamonds ? 1_000_000 : 10_000_000, Math.floor(Number(req.body?.amount) || 0)));
+    if (!amount) { res.status(400).json({ error: 'Enter a valid amount > 0.' }); return; }
+    const delta = isRemove ? -amount : amount;
+    const r = store.giveCoins(target.username, isDiamonds ? 0 : delta, isDiamonds ? delta : 0);
+    if ('error' in r) { res.status(400).json(r); return; }
+    pushUpdatedUserToSockets(r.user.username, r.user);
+    store.recordAdminAudit(`world.${action}`, actor.username, `${isRemove ? '-' : '+'}${amount} ${isDiamonds ? 'Diamonds' : 'Coins'} for ${target.username}`, target.username);
+    message = `${isDiamonds ? '💎' : '🪙'} ${isRemove ? 'Removed' : 'Added'} ${amount} ${isDiamonds ? 'Diamonds' : 'Coins'}.`;
+  } else if (action === 'give_trust' || action === 'remove_trust' || action === 'give_scam' || action === 'remove_scam') {
+    const isScam = action.endsWith('scam');
+    const isRemove = action.startsWith('remove');
+    const amount = Math.max(1, Math.min(10_000, Math.floor(Number(req.body?.amount) || 1)));
+    const r = store.adjustReputation(target.username, isScam ? 'scamPoints' : 'trustPoints', isRemove ? -amount : amount);
+    if ('error' in r) { res.status(400).json(r); return; }
+    pushUpdatedUserToSockets(r.user.username, r.user);
+    syncUserIntoLiveWorld(r.user.username);
+    store.recordAdminAudit(`world.${action}`, actor.username, `${isRemove ? '-' : '+'}${amount} ${isScam ? 'Scam' : 'Trust'} for ${target.username}`, target.username);
+    message = `${isScam ? '⚠️' : '🛡️'} ${target.username} now has ${r.trustPoints} Trust / ${r.scamPoints} Scam.`;
+  } else if (action === 'rewipe') {
+    const r = store.rewipePlayer(target.username);
+    if ('error' in r) { res.status(400).json(r); return; }
+    pushUpdatedUserToSockets(r.user.username, r.user);
+    syncUserIntoLiveWorld(r.user.username);
+    store.recordAdminAudit('world.rewipe', actor.username, `Rewiped ${target.username} (#${target.playerId})`, target.username);
+    message = `♻️ Rewiped ${target.username} (#${target.playerId}).`;
+  }
+
+  await store.flushPendingSave();
+  res.json({ success: true, message, targetUser: toPublicUser(target) });
+});
+
+app.post('/api/admin/player/grant-item', requireAdmin, requireAdminPerm('give'), async (req, res) => {
+  const uname = String(req.body?.username || '');
+  const kind = String(req.body?.kind || '');
+  const itemId = String(req.body?.itemId || '');
+  const qty = Math.max(1, Math.min(100, Math.floor(Number(req.body?.qty) || 1)));
+  const r = store.grantItemToPlayer(uname, kind, itemId, qty);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  const actor = getAdminActor(req);
+  store.recordAdminAudit('player.grant_item', actor, `admin ${actor} granted ${qty}x ${kind}:${itemId} to ${uname}`, uname);
+  if (!(await commitAdminMutation(res))) return;
+  pushUpdatedUserToSockets(r.user.username, r.user);
+  res.json(r);
+});
+
+app.post('/api/admin/player/revoke-item', requireAdmin, requireAdminPerm('remove'), async (req, res) => {
+  const uname = String(req.body?.username || '');
+  const kind = String(req.body?.kind || '');
+  const itemId = String(req.body?.itemId || '');
+  const qty = Math.max(1, Math.min(100, Math.floor(Number(req.body?.qty) || 1)));
+  const ctx = getAdminCtx(req);
+  const target = store.resolvePlayer(uname);
+  if (target && isSuperStaffRank(target.rank) && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
+    res.status(403).json({ error: 'Cannot remove items from a Developer or Owner.' });
+    return;
+  }
+  const r = store.revokeItemFromPlayer(uname, kind, itemId, qty);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  const actor = getAdminActor(req);
+  store.recordAdminAudit('player.revoke_item', actor, `admin ${actor} revoked ${r.removed}x ${kind}:${itemId} from ${uname}`, uname);
+  if (!(await commitAdminMutation(res))) return;
+  pushUpdatedUserToSockets(r.user.username, r.user);
+  syncUserIntoLiveWorld(r.user.username);
+  res.json(r);
+});
+
+app.post('/api/admin/player/give-coins', requireAdmin, async (req, res) => {
+  const uname = String(req.body?.username || '');
+  const g = Number(req.body?.gold) || 0;
+  const b = Number(req.body?.blue) || 0;
+  if (g > 0 && !hasAdminSessionPerm(req, 'addcoins')) {
+    res.status(403).json({ error: 'Permission denied: missing "addcoins" permission.' });
+    return;
+  }
+  if (g < 0 && !hasAdminSessionPerm(req, 'removecoins')) {
+    res.status(403).json({ error: 'Permission denied: missing "removecoins" permission.' });
+    return;
+  }
+  if (b > 0 && !hasAdminSessionPerm(req, 'adddiamonds')) {
+    res.status(403).json({ error: 'Permission denied: missing "adddiamonds" permission.' });
+    return;
+  }
+  if (b < 0 && !hasAdminSessionPerm(req, 'removediamonds')) {
+    res.status(403).json({ error: 'Permission denied: missing "removediamonds" permission.' });
+    return;
+  }
+  const r = store.giveCoins(uname, g, b);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  const actor = getAdminActor(req);
+  store.recordAdminAudit('player.give_coins', actor, `admin ${actor} adjusted ${g} gold / ${b} blue for ${uname}`, uname);
+  if (!(await commitAdminMutation(res))) return;
+  pushUpdatedUserToSockets(r.user.username, r.user);
+  res.json(r);
+});
+
+app.post('/api/admin/player/toggle-mute', requireAdmin, requireAdminPerm('mute'), async (req, res) => {
+  const uname = String(req.body?.username || '');
+  const ctx = getAdminCtx(req);
+  const target = store.resolvePlayer(uname);
+  if (target && isSuperStaffRank(target.rank) && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
+    res.status(403).json({ error: 'Cannot mute a Developer or Owner.' });
+    return;
+  }
+  const r = store.toggleMute(uname);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  const actor = getAdminActor(req);
+  store.recordAdminAudit('player.mute', actor, `admin ${actor} ${r.muted ? 'muted' : 'unmuted'} ${uname}`, uname);
+  if (!(await commitAdminMutation(res))) return;
+  pushUpdatedUserToSockets(r.user.username, r.user);
+  syncUserIntoLiveWorld(r.user.username);
+  res.json(r);
+});
+
+app.post('/api/admin/player/toggle-ban', requireAdmin, requireAdminPerm('ban'), async (req, res) => {
+  const uname = String(req.body?.username || '');
+  const ctx = getAdminCtx(req);
+  const target = store.resolvePlayer(uname);
+  if (target && isSuperStaffRank(target.rank) && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
+    res.status(403).json({ error: 'Cannot ban a Developer or Owner.' });
+    return;
+  }
+  const r = store.toggleBan(uname);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  const actor = getAdminActor(req);
+  store.recordAdminAudit('player.ban', actor, `admin ${actor} ${r.banned ? 'banned' : 'unbanned'} ${uname}`, uname);
+  if (!(await commitAdminMutation(res))) return;
+  if (r.banned) {
+    kickUsernameFromSockets(uname, 'Your account has been suspended by an administrator.');
+  }
+  res.json(r);
+});
+
+app.post('/api/admin/player/kick', requireAdmin, requireAdminPerm('kick'), (req, res) => {
+  const uname = String(req.body?.username || '');
+  const ctx = getAdminCtx(req);
+  const target = store.resolvePlayer(uname);
+  if (target && isSuperStaffRank(target.rank) && !ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
+    res.status(403).json({ error: 'Cannot kick a Developer or Owner.' });
+    return;
+  }
+  const reason = String(req.body?.reason || 'Kicked from server by administrator.');
+  const kicked = kickUsernameFromSockets(uname, reason);
+  store.recordAdminAudit('player.kick', getAdminActor(req), `Kicked ${uname} (${kicked} socket(s))`, uname);
+  res.json({ success: true, kicked });
+});
+
+app.post('/api/admin/player/delete', requireAdmin, requireSuperStaff, async (req, res) => {
+  const uname = String(req.body?.username || '');
+  const r = store.deletePlayer(uname);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('player.delete', getAdminActor(req), `Deleted player account ${uname}`, uname);
+  if (!(await commitAdminMutation(res))) return;
+  kickUsernameFromSockets(uname, 'Account deleted by administrator.');
+  res.json(r);
+});
+
+app.get('/api/admin/player/details/:username', requireAdmin, (req, res) => {
+  const uname = decodeURIComponent(String(req.params.username || ''));
+  const r = store.getPlayerActivityDetails(uname);
+  if ('error' in r) {
+    res.status(404).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.get('/api/admin/banned-ips', requireAdmin, (_req, res) => {
+  res.json({ bannedIps: store.getBannedIps() });
+});
+
+app.post('/api/admin/player/ip-ban', requireAdmin, async (req, res) => {
+  const rawIp = String(req.body?.ip || '').trim();
+  const uname = String(req.body?.username || '').trim();
+  const reason = String(req.body?.reason || '').trim() || 'IP Banned by administrator.';
+  const alsoBanAccount = req.body?.alsoBanAccount !== false;
+
+  let targetIp = normalizeClientIp(rawIp);
+  if (!targetIp && uname) {
+    const found = store.getAllPlayers().find(p => p.username.toLowerCase() === uname.toLowerCase());
+    if (found) {
+      targetIp = normalizeClientIp(found.lastIp || found.registeredIp || '');
+    }
+    if (!targetIp) {
+      for (const sid of findSocketsByUsername(uname)) {
+        const sIp = socketIps.get(sid);
+        if (sIp && sIp !== 'unknown') {
+          targetIp = normalizeClientIp(sIp);
+          break;
+        }
+      }
+    }
+  }
+  if (!targetIp) {
+    res.status(400).json({ error: 'No recorded IP address found for this player yet.' });
+    return;
+  }
+
+  const r = store.banIp(targetIp, reason, uname || undefined, alsoBanAccount);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit(
+    'player.ip_ban',
+    getAdminActor(req),
+    `IP Banned ${targetIp}${uname ? ` (${uname})` : ''}: ${reason}`,
+    uname || targetIp,
+  );
+  if (!(await commitAdminMutation(res))) return;
+
+  let kickedCount = 0;
+  for (const [sid, sIp] of [...socketIps.entries()]) {
+    if (normalizeClientIp(sIp) === targetIp) {
+      const sock = io.sockets.sockets.get(sid);
+      const sockUser = onlineUsers.get(sid);
+      if (sock) {
+        sock.emit('system:kicked', { reason: `Your IP address has been banned: ${reason}` });
+        kickedCount += 1;
+        if (sockUser) kickUsernameFromSockets(sockUser, `Your IP address has been banned: ${reason}`);
+        else sock.disconnect(true);
+      }
+    }
+  }
+  for (const affected of r.affectedUsernames || []) {
+    if (kickUsernameFromSockets(affected, `Your IP address has been banned: ${reason}`)) {
+      kickedCount += 1;
+    }
+  }
+  res.json({ success: true, bannedIp: targetIp, bannedIps: r.bannedIps, kickedCount });
+});
+
+app.post('/api/admin/player/ip-unban', requireAdmin, async (req, res) => {
+  const ip = String(req.body?.ip || '').trim();
+  const r = store.unbanIp(ip);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('player.ip_unban', getAdminActor(req), `Unbanned IP ${ip}`, ip);
+  if (!(await commitAdminMutation(res))) return;
+  res.json(r);
+});
+
+app.post('/api/admin/report/resolve', requireAdmin, async (req, res) => {
+  const id = String(req.body?.id || '');
+  const r = store.resolveReport(id);
+  store.recordAdminAudit('report.resolve', getAdminActor(req), `Resolved player report ${id}`, id);
+  if (!(await commitAdminMutation(res))) return;
+  res.json(r);
+});
+
+app.post('/api/admin/item/upsert', requireAdmin, async (req, res) => {
+  const kind = String(req.body?.kind || '');
+  const id = String(req.body?.id || '');
+  const price = Number(req.body?.price || 0);
+  const currency = req.body?.currency === 'blue' ? 'blue' : 'gold';
+  const r = store.upsertItemPrice(kind, id, price, currency);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('catalog.price', getAdminActor(req), `Updated price ${kind}:${id} -> ${price} ${currency}`, `${kind}:${id}`);
+  if (!(await commitAdminMutation(res))) return;
+  io.emit('catalog:sync', r.catalog);
+  res.json(r);
+});
+
+app.post('/api/admin/upload-png', requireAdmin, async (req, res) => {
+  const dataUrl = String(req.body?.dataUrl || '');
+  const prefixRaw = String(req.body?.prefix || 'asset')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_');
+  const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match) {
+    res.status(400).json({ error: 'Please select a valid PNG/WEBP/JPG image file.' });
+    return;
+  }
+  const buf = Buffer.from(match[2], 'base64');
+  if (buf.length > 6 * 1024 * 1024) {
+    res.status(400).json({ error: 'Image file must be under 6 MB.' });
+    return;
+  }
+  const ext = match[1].toLowerCase() === 'jpeg' || match[1].toLowerCase() === 'jpg' ? 'png' : match[1].toLowerCase();
+  const filename = `${prefixRaw}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext === 'webp' ? 'webp' : 'png'}`;
+  try {
+    await store.saveUploadFileAsync(filename, dataUrl);
+    store.recordAdminAudit('catalog.upload_png', getAdminActor(req), `Uploaded asset ${filename}`, filename);
+    await store.flushPendingSave();
+    res.json({ url: `/uploads/${filename}` });
+  } catch (err) {
+    res.status(503).json({
+      error: err instanceof Error ? err.message : 'Failed to upload image to Supabase cloud storage.',
+    });
+  }
+});
+
+app.post('/api/admin/catalog/add-item', requireAdmin, async (req, res) => {
+  const r = store.adminUpsertCatalogItem(req.body || {});
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit(
+    'catalog.upsert_item',
+    getAdminActor(req),
+    `Saved ${r.entry.kind}:${r.entry.id} (${r.entry.name})`,
+    `${r.entry.kind}:${r.entry.id}`,
+  );
+  if (!(await commitAdminMutation(res))) return;
+  io.emit('catalog:sync', r.catalog);
+  res.json(r);
+});
+
+app.post('/api/admin/catalog/update-offset', requireAdmin, async (req, res) => {
+  const kind = String(req.body?.kind || '');
+  const id = String(req.body?.id || '');
+  const r = store.adminUpdateItemOffset(kind, id, {
+    offsetX: req.body?.offsetX,
+    offsetY: req.body?.offsetY,
+    scale: req.body?.scale,
+    scaleX: req.body?.scaleX,
+    scaleY: req.body?.scaleY,
+    topScale: req.body?.topScale,
+    bottomScale: req.body?.bottomScale,
+    flipX: req.body?.flipX,
+    rotation: req.body?.rotation,
+    imageUrl: req.body?.imageUrl,
+  });
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('catalog.offset', getAdminActor(req), `Updated offset/warp for ${kind}:${id}`, `${kind}:${id}`);
+  if (!(await commitAdminMutation(res))) return;
+  io.emit('catalog:sync', r.catalog);
+  res.json(r);
+});
+
+app.post('/api/admin/catalog/toggle-not-for-sale', requireAdmin, async (req, res) => {
+  const kind = String(req.body?.kind || '');
+  const id = String(req.body?.id || '');
+  const r = store.toggleItemNotForSale(kind, id);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('catalog.exclusive', getAdminActor(req), `Marked ${kind}:${id} notForSale=${r.notForSale}`, `${kind}:${id}`);
+  if (!(await commitAdminMutation(res))) return;
+  io.emit('catalog:sync', r.catalog);
+  res.json(r);
+});
+
+app.get('/api/admin/catalog/export', requireAdmin, (_req, res) => {
+  res.json(store.exportCatalogBundle());
+});
+
+app.post('/api/admin/catalog/import', requireAdmin, async (req, res) => {
+  const mode = req.body?.mode === 'replace' ? 'replace' : 'merge';
+  const r = store.importCatalogBundle(req.body?.bundle || req.body?.data, mode);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('catalog.import', getAdminActor(req), `Imported ${r.importedItems} catalog items (${mode}).`);
+  if (!(await commitAdminMutation(res))) return;
+  io.emit('catalog:sync', r.catalog);
+  res.json(r);
+});
+
+app.post('/api/admin/catalog/remove-item', requireAdmin, async (req, res) => {
+  const kind = String(req.body?.kind || '');
+  const id = String(req.body?.id || '');
+  const r = store.adminRemoveCatalogItem(kind, id);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('catalog.delete', getAdminActor(req), `Deleted ${kind}:${id} (${r.affectedUsers.length} user(s) cleaned)`, `${kind}:${id}`);
+  if (!(await commitAdminMutation(res))) return;
+  io.emit('catalog:sync', r.catalog);
+  for (const pubUser of r.affectedUsers) {
+    pushUpdatedUserToSockets(pubUser.username, pubUser);
+    syncUserIntoLiveWorld(pubUser.username);
+  }
+  res.json({ success: true, affectedCount: r.affectedUsers.length, catalog: r.catalog });
+});
+
+app.post('/api/admin/force-reload', requireAdmin, (req, res) => {
+  store.recordAdminAudit('system.force_reload', getAdminActor(req), `Broadcasted force reload (${io.engine.clientsCount} sockets).`);
+  io.emit('catalog:sync', store.getCatalogSync());
+  io.emit('system:force_reload', { ts: Date.now() });
+  res.json({ success: true, notifiedSockets: io.engine.clientsCount });
+});
+
+app.post('/api/admin/announce', requireAdmin, requireAdminPerm('alert'), (req, res) => {
+  const text = String(req.body?.message || '').trim().slice(0, 220);
+  if (!text) {
+    res.status(400).json({ error: 'Announcement message required' });
+    return;
+  }
+  store.recordAdminAudit('system.announce', getAdminActor(req), `Announcement: ${text}`);
+  broadcastAdminAnnouncement(text);
+  res.json({ success: true });
+});
+
+app.get('/api/admin/settings', requireAdmin, (_req, res) => {
+  res.json(store.getSettings());
+});
+
+app.post('/api/admin/settings/update', requireAdmin, async (req, res) => {
+  const r = store.updateSettings(req.body || {});
+  store.recordAdminAudit('settings.update', getAdminActor(req), 'Updated global server economy & access settings.');
+  if (!(await commitAdminMutation(res))) return;
+  broadcastWorldConfig();
+  for (const [rId, br] of roomBallRaces.entries()) {
+    if (br.status !== 'racing') {
+      br.multiplier = Math.max(1, Number(r.settings.ballRaceMultiplier) || 4);
+      io.to(`world:${rId}`).emit('world:minirace_sync', toPublicBallRace(br));
+    }
+  }
+  res.json(r);
+});
+
+app.post('/api/admin/world/station-lock', requireAdmin, async (req, res) => {
+  const station = String(req.body?.station || '').trim() as OpenWorldStationKey;
+  const validKeys: OpenWorldStationKey[] = ['minirace', 'slots', 'wheel', 'dice', 'roulette', 'coinflip', 'bank', 'bar'];
+  if (!validKeys.includes(station)) {
+    res.status(400).json({ error: 'Invalid station key.' });
+    return;
+  }
+  const r = store.toggleWorldStationLock(station);
+  store.recordAdminAudit('world.station_lock', getAdminActor(req), `${r.locked ? 'Locked' : 'Unlocked'} OpenWorld station: ${station}`, station);
+  if (!(await commitAdminMutation(res))) return;
+  broadcastWorldConfig();
+  res.json({ ...r, worldConfig: getWorldConfigPayload() });
+});
+
+app.get('/api/admin/db/export', requireAdmin, (_req, res) => {
+  res.json(store.exportDB());
+});
+
+app.post('/api/admin/db/import', requireAdmin, requireSuperStaff, async (req, res) => {
+  const r = store.importDB(req.body?.data);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('db.import', getAdminActor(req), 'Imported JSON database snapshot.');
+  if (!(await commitAdminMutation(res))) return;
+  res.json(r);
+});
+
+app.post('/api/admin/db/reset', requireAdmin, requireSuperStaff, async (req, res) => {
+  const r = store.resetDB();
+  store.recordAdminAudit('db.reset', getAdminActor(req), 'Reset server database to clean initial state.');
+  if (!(await commitAdminMutation(res))) return;
+  res.json(r);
+});
+
+app.get('/api/admin/supabase/status', requireAdmin, (_req, res) => {
+  res.json(store.getDbStatus());
+});
+
+app.post('/api/admin/supabase/migrate', requireAdmin, async (_req, res) => {
+  const result = await store.migrateLocalToSupabase();
+  if (!result.ok) {
+    res.status(400).json(result);
+    return;
+  }
+  io.emit('catalog:sync', store.getCatalogSync());
+  res.json(result);
+});
+
+app.post('/api/admin/supabase/reload', requireAdmin, async (_req, res) => {
+  const status = await store.reloadFromSupabase();
+  io.emit('catalog:sync', store.getCatalogSync());
+  res.json({ ok: status.connected, status });
+});
+
+// ---------- ADMIN BOT CONTROL & MONITORING ROUTES (SEPARATED) ----------
+let botsEngine!: ReturnType<typeof createBotsEngine>;
+
+app.get('/api/admin/bots/state', requireAdmin, (_req, res) => {
+  res.json(botsEngine.getAdminBotsPayload());
+});
+
+app.post('/api/admin/bots/market/config', requireAdmin, async (req, res) => {
+  store.updateMarketBotConfig(req.body || {});
+  store.recordAdminAudit('bots.market_config', getAdminActor(req), 'Updated Marketplace Bot config & valuation rules.');
+  if (!(await commitAdminMutation(res))) return;
+  botsEngine.syncAllPresence();
+  res.json(botsEngine.getAdminBotsPayload());
+});
+
+app.post('/api/admin/bots/minigames/config', requireAdmin, async (req, res) => {
+  const gameKind = normalizeMiniGameKind(req.body?.gameKind);
+  store.updateMiniGameBotConfig(gameKind, req.body || {});
+  store.recordAdminAudit('bots.minigame_config', getAdminActor(req), `Updated ${gameKind} bot config.`, gameKind);
+  if (!(await commitAdminMutation(res))) return;
+  botsEngine.syncAllPresence();
+  res.json(botsEngine.getAdminBotsPayload());
+});
+
+app.post('/api/admin/bots/inventory', requireAdmin, async (req, res) => {
+  const username = String(req.body?.username || '').trim();
+  const action = String(req.body?.action || '').trim();
+  const target = store.userByUsername(username);
+  if (!target || !target.isBot) {
+    res.status(404).json({ error: 'Bot account not found.' });
+    return;
+  }
+
+  let r: { success?: boolean; error?: string } = { error: 'Invalid inventory action.' };
+  if (action === 'set_balance') {
+    r = store.adminSetBotBalance(username, Number(req.body?.gold) || 0, Number(req.body?.blue) || 0);
+  } else if (action === 'grant_item') {
+    r = store.grantItemToPlayer(username, String(req.body?.kind || ''), String(req.body?.itemId || ''));
+  } else if (action === 'revoke_item') {
+    r = store.revokeItemFromPlayer(username, String(req.body?.kind || ''), String(req.body?.itemId || ''));
+  }
+
+  if (r.error) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('bots.inventory', getAdminActor(req), `Bot ${username} (${action})`, username);
+  if (!(await commitAdminMutation(res))) return;
+  botsEngine.syncAllPresence();
+  res.json(botsEngine.getAdminBotsPayload());
+});
+
+app.post('/api/admin/bots/command', requireAdmin, (req, res) => {
+  const r = botsEngine.executeCommand(req.body || {});
+  if (r && 'error' in r && r.error) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('bots.command', getAdminActor(req), `Executed ${req.body?.scope || 'bot'} command: ${req.body?.action || ''}`);
+  res.json({ ...(r || {}), state: botsEngine.getAdminBotsPayload() });
+});
+
+app.post('/api/admin/bots/logs/clear', requireAdmin, async (req, res) => {
+  store.clearBotLogs();
+  store.recordAdminAudit('bots.logs_clear', getAdminActor(req), 'Cleared Bot Monitoring logs.');
+  if (!(await commitAdminMutation(res))) return;
+  botsEngine.emitAdminState();
+  res.json({ success: true, state: botsEngine.getAdminBotsPayload() });
+});
+
+// ---------- REAL-TIME SOCKET.IO (MULTIPLAYER RACE + OPEN WORLD + LIVE TRADING + COINFLIP) ----------
+const OPEN_WORLD_ROOMS: OpenWorldRoomId[] = [
+  'marketroom-a',
+  'marketroom-b',
+  'casino-a',
+  'casino-b',
+];
+
+type PublicRaceLobbyId = 'fast-lane' | 'chill-runs' | 'run-crew' | 'speed-trials';
+const RACE_LOBBIES: PublicRaceLobbyId[] = ['fast-lane', 'chill-runs', 'run-crew', 'speed-trials'];
+
+const WORLD_ROOM_DISPLAY: Record<OpenWorldRoomId, string> = {
+  'marketroom-a': 'MarketRooms A',
+  'marketroom-b': 'MarketRooms B',
+  'casino-a': 'Casino A',
+  'casino-b': 'Casino B',
+};
+
+const RACE_LOBBY_DISPLAY: Record<PublicRaceLobbyId, string> = {
+  'fast-lane': 'Fast Lane',
+  'chill-runs': 'Chill Runs',
+  'run-crew': 'Run Crew',
+  'speed-trials': 'Speed Trials',
+};
+
+function getRaceLobbyDisplay(roomId: string, lobby?: RaceLobbyState): string {
+  if ((RACE_LOBBIES as string[]).includes(roomId)) {
+    return RACE_LOBBY_DISPLAY[roomId as PublicRaceLobbyId];
+  }
+  if (lobby?.isPrivate) {
+    return lobby.hostUsername ? `Private Race (${lobby.hostUsername})` : 'Private Race';
+  }
+  return 'Private Race';
+}
+
+function normalizeWorldRoom(raw: unknown): OpenWorldRoomId {
+  const s = String(raw || '');
+  return (OPEN_WORLD_ROOMS as string[]).includes(s) ? (s as OpenWorldRoomId) : 'marketroom-a';
+}
+
+function normalizeRaceLobby(raw: unknown): RaceLobbyId {
+  const s = String(raw || '');
+  if ((RACE_LOBBIES as string[]).includes(s)) return s as RaceLobbyId;
+  if (s.startsWith('private-') && raceLobbies.has(s as RaceLobbyId)) {
+    return s as RaceLobbyId;
+  }
+  return 'fast-lane';
+}
+
+interface RacePlayer {
+  id: string;
+  username: string;
+  playerId?: number;
+  skin: string;
+  equipped: ReturnType<typeof toPublicUser>['equipped'];
+  dog: string;
+  ready: boolean;
+  alive: boolean;
+  score: number;
+  roundScores: number[];
+  totalScore: number;
+  roundPlacements: number[];
+  roundPoints: number[];
+  totalPoints: number;
+  y: number;
+  vy: number;
+  frame: number;
+  flipAngle?: number;
+  pxOffset?: number;
+  sliding?: boolean;
+}
+
+interface RaceLobbyState {
+  phase: 'lobby' | 'countdown' | 'running' | 'intermission' | 'podium';
+  seed: number;
+  round: number;
+  maxRounds: number;
+  countdownTimer: ReturnType<typeof setTimeout> | null;
+  roundTimer: ReturnType<typeof setTimeout> | null;
+  players: Map<string, RacePlayer>;
+  chat: RaceChatMessage[];
+  wager: RaceWagerState | null;
+  isPrivate?: boolean;
+  hostUsername?: string;
+  invitedUsernames?: Set<string>;
+}
+
+interface WorldPlayerRecord extends WorldPlayerState {
+  roomId: OpenWorldRoomId;
+}
+
+interface PendingTradeInvite {
+  tradeId: string;
+  fromSocketId: string;
+  fromUsername: string;
+  toSocketId: string;
+  toUsername: string;
+  createdAt: number;
+}
+
+interface ServerTradeState extends ActiveTradeSession {
+  socketA: string;
+  socketB: string;
+}
+
+interface CasinoRoomCoinFlipState {
+  tables: CoinFlipTableState[];
+  history: Array<'H' | 'T'>;
+}
+
+const MARKET_SECTORS: MarketplaceSectorId[] = ['sector-a', 'sector-b', 'sector-c'];
+const MARKET_SECTOR_DISPLAY: Record<MarketplaceSectorId, string> = {
+  'sector-a': 'Marketplace Sector A',
+  'sector-b': 'Marketplace Sector B',
+  'sector-c': 'Marketplace Sector C',
+};
+const VALID_OFFER_CATEGORIES: OfferCategory[] = ['normal', 'prem', 'rare', 'event', 'ultra', 'cash'];
+
+function normalizeMarketSector(raw: unknown): MarketplaceSectorId {
+  const s = String(raw || '');
+  return (MARKET_SECTORS as string[]).includes(s) ? (s as MarketplaceSectorId) : 'sector-a';
+}
+
+interface ServerMarketOffer extends MarketplaceOffer {
+  makerSocketId: string;
+  buyerSocketId: string | null;
+}
+
+const onlineUsers = new Map<string, string>();
+const socketSessionTokens = new Map<string, string>();
+const socketIps = new Map<string, string>();
+const onlinePlaytimeSeconds = new Map<string, number>();
+const worldPlayers = new Map<string, WorldPlayerRecord>();
+const roomAtmLocks = new Map<
+  string,
+  { socketId: string; username: string; state: 'pin' | 'active'; updatedAt: number; pulseTs: number }
+>();
+const atmUnlockTokens = new Map<string, { username: string; expiresAt: number }>();
+
+function getAtmStatusPayload(roomId: string): {
+  occupiedBy: string | null;
+  busy: boolean;
+  state?: 'pin' | 'active';
+  pulseTs: number;
+} {
+  const lock = roomAtmLocks.get(roomId);
+  if (!lock) {
+    return { occupiedBy: null, busy: false, pulseTs: Date.now() };
+  }
+  const now = Date.now();
+  const socketAlive = io.sockets.sockets.has(lock.socketId);
+  if (!socketAlive || now - lock.updatedAt > 90_000) {
+    roomAtmLocks.delete(roomId);
+    return { occupiedBy: null, busy: false, pulseTs: now };
+  }
+  return {
+    occupiedBy: lock.username,
+    busy: true,
+    state: lock.state,
+    pulseTs: lock.pulseTs,
+  };
+}
+
+function releaseAtmLockForSocket(socketId: string) {
+  for (const [roomId, lock] of roomAtmLocks.entries()) {
+    if (lock.socketId === socketId) {
+      roomAtmLocks.delete(roomId);
+      io.to(`world:${roomId}`).emit('atm:status', getAtmStatusPayload(roomId));
+    }
+  }
+}
+const pendingTradeInvites = new Map<string, PendingTradeInvite>();
+const activeTrades = new Map<string, ServerTradeState>();
+const socketRaceLobby = new Map<string, RaceLobbyId>();
+
+const marketTraders = new Map<string, MarketplaceTrader>();
+const marketOffers = new Map<string, ServerMarketOffer>();
+const marketChatHistory = new Map<MarketplaceSectorId, MarketplaceChatMessage[]>(
+  MARKET_SECTORS.map(id => [
+    id,
+    [
+      {
+        id: `welcome-${id}`,
+        username: 'SYSTEM',
+        text: 'Welcome to the marketplace!',
+        isSystem: true,
+        ts: Date.now(),
+      },
+    ],
+  ]),
+);
+
+// Anti-spam tracker: 5+ messages in 6 seconds => 5-minute mute
+const chatBurstTracker = new Map<string, number[]>();
+
+function checkSpamAndMute(
+  socket: { id: string; emit: (ev: string, data: unknown) => void },
+  username: string,
+): { blocked: boolean; reason?: string } {
+  const u = store.userByUsername(username);
+  if (!u) return { blocked: true, reason: 'User not found' };
+  const muteState = store.checkUserMute(username);
+  if (muteState.muted) {
+    const mins = Math.ceil(muteState.remainingSec / 60);
+    const reason = muteState.permanent
+      ? 'You are muted by an administrator.'
+      : `You are temporarily muted for spamming (${mins}m remaining).`;
+    return { blocked: true, reason };
+  }
+
+  if (isStaffRank(u.rank)) return { blocked: false };
+
+  const key = username.toLowerCase();
+  const now = Date.now();
+  const recent = (chatBurstTracker.get(key) || []).filter(ts => now - ts <= 6000);
+  recent.push(now);
+  chatBurstTracker.set(key, recent);
+
+  if (recent.length >= 5) {
+    chatBurstTracker.set(key, []);
+    const synced = store.setAutoMute(username, 5 * 60 * 1000);
+    if (synced) pushUpdatedUserToSockets(username, synced);
+    socket.emit('chat:spam_alert', {
+      message: 'Spamming is not allowed! You have been automatically muted from all chats for 5 minutes.',
+      durationSec: 300,
+    });
+    return { blocked: true, reason: 'Auto-muted 5m for spamming.' };
+  }
+  return { blocked: false };
+}
+
+function clearAllServerChats() {
+  for (const sId of MARKET_SECTORS) {
+    const notice: MarketplaceChatMessage = {
+      id: crypto.randomBytes(6).toString('hex'),
+      username: 'SYSTEM',
+      text: '🧹 Chat history was cleared by an Administrator.',
+      isSystem: true,
+      ts: Date.now(),
+    };
+    marketChatHistory.set(sId, [notice]);
+    io.to(`market:${sId}`).emit('market:chat_history', [notice]);
+  }
+  for (const [rId, lobby] of raceLobbies.entries()) {
+    const notice: RaceChatMessage = {
+      id: crypto.randomBytes(6).toString('hex'),
+      username: 'SYSTEM',
+      text: '🧹 Chat cleared by Administrator.',
+      isSystem: true,
+      ts: Date.now(),
+    };
+    lobby.chat = [notice];
+    io.to(`race:${rId}`).emit('race:chat_history', [notice]);
+  }
+  for (const kind of MINIGAME_KINDS) {
+    const notice: MiniGameChatMessage = {
+      id: crypto.randomBytes(5).toString('hex'),
+      username: 'SYSTEM',
+      text: '🧹 Chat cleared by Staff.',
+      isSystem: true,
+      ts: Date.now(),
+    };
+    miniGameRoomChats.set(kind, [notice]);
+    io.to(`minigame:room:${kind}`).emit('minigame:room_chat_history', [notice]);
+  }
+  for (const table of miniGameTables.values()) {
+    table.chat = [
+      {
+        id: crypto.randomBytes(5).toString('hex'),
+        username: 'SYSTEM',
+        text: '🧹 Table chat cleared by Staff.',
+        isSystem: true,
+        ts: Date.now(),
+      },
+    ];
+    syncMiniGameTable(table.tableId);
+  }
+  for (const rId of OPEN_WORLD_ROOMS) {
+    io.to(`world:${rId}`).emit('world:clear_chat', {
+      notice: {
+        id: crypto.randomBytes(6).toString('hex'),
+        username: 'SYSTEM',
+        text: '🧹 OpenWorld chat cleared by Staff.',
+        channel: 'system',
+        ts: Date.now(),
+      } satisfies WorldChatMessage,
+    });
+  }
+}
+
+function broadcastAdminAnnouncement(text: string) {
+  io.emit('system:announcement', { text, ts: Date.now() });
+  const wMsg: WorldChatMessage = {
+    id: crypto.randomBytes(6).toString('hex'),
+    username: 'SYSTEM',
+    text,
+    channel: 'system',
+    ts: Date.now(),
+  };
+  for (const rId of OPEN_WORLD_ROOMS) {
+    io.to(`world:${rId}`).emit('world:chat', wMsg);
+  }
+  for (const sId of MARKET_SECTORS) {
+    const mMsg: MarketplaceChatMessage = {
+      id: crypto.randomBytes(6).toString('hex'),
+      username: 'ALERT',
+      text,
+      isSystem: true,
+      isAdmin: true,
+      ts: Date.now(),
+    };
+    const arr = marketChatHistory.get(sId) || [];
+    arr.push(mMsg);
+    if (arr.length > 60) arr.shift();
+    marketChatHistory.set(sId, arr);
+    io.to(`market:${sId}`).emit('market:chat', mMsg);
+  }
+  for (const kind of MINIGAME_KINDS) {
+    const mgMsg: MiniGameChatMessage = {
+      id: crypto.randomBytes(5).toString('hex'),
+      username: 'ALERT',
+      text,
+      isSystem: true,
+      isAdmin: true,
+      ts: Date.now(),
+    };
+    const arr = miniGameRoomChats.get(kind) || [];
+    arr.push(mgMsg);
+    if (arr.length > 50) arr.shift();
+    miniGameRoomChats.set(kind, arr);
+    io.to(`minigame:room:${kind}`).emit('minigame:public_chat', mgMsg);
+  }
+}
+
+const serverCommandActions: CommandActions = {
+  clearAllChats: clearAllServerChats,
+  broadcastAlert: (text) => broadcastAdminAnnouncement(text),
+  kickPlayer: (username, reason) => kickUsernameFromSockets(username, reason),
+  pushUserSync: (username, pubUser) => pushUpdatedUserToSockets(username, pubUser),
+  syncLiveWorld: (username) => syncUserIntoLiveWorld(username),
+  forcePlayContext: (ctx: CommandContext) => {
+    if (ctx.source === 'race' && ctx.raceLobbyId) {
+      const lobby = raceLobbies.get(ctx.raceLobbyId as RaceLobbyId);
+      if (!lobby) return { ok: false, message: 'Race lobby not found.' };
+      if (lobby.phase !== 'lobby') return { ok: false, message: 'Race is already in progress.' };
+      if (lobby.players.size < 1) return { ok: false, message: 'Need at least 1 player in the race lobby.' };
+      startRaceCountdown(ctx.raceLobbyId as RaceLobbyId);
+      return { ok: true, message: `🏁 Force-started race countdown in ${ctx.raceLobbyId}!` };
+    }
+    if (ctx.source === 'world' && ctx.worldRoomId) {
+      const rId = ctx.worldRoomId as OpenWorldRoomId;
+      const race = roomBallRaces.get(rId);
+      if (race && race.status === 'lobby' && race.bets.length >= 1) {
+        startBallRaceSprint(rId, race);
+        return { ok: true, message: `🏁 Force-started Ball Race sprint in ${rId}!` };
+      }
+      return { ok: false, message: 'No active Ball Race lobby with bets waiting in this room.' };
+    }
+    if (ctx.miniGameTableId) {
+      const table = miniGameTables.get(ctx.miniGameTableId);
+      if (!table) return { ok: false, message: 'Table not found.' };
+      if (table.status === 'playing' || table.flipping) return { ok: false, message: 'Game is already running on this table.' };
+      if (!table.heads.username || !table.tails.username) {
+        return { ok: false, message: 'Both seats must be filled before /play can start the table.' };
+      }
+      table.heads.accepted = true;
+      table.tails.accepted = true;
+      if (table.gameKind !== 'coinflip') {
+        table.status = 'playing';
+        table.flipping = false;
+        initMiniGameBoard(table);
+        syncMiniGameTable(table.tableId);
+        botsEngine.onMiniGameTableUpdated(table.tableId);
+        return { ok: true, message: `🎮 Force-started ${MINIGAME_DISPLAY[table.gameKind]} match!` };
+      }
+      table.status = 'playing';
+      table.flipping = true;
+      table.animStyle = (Math.floor(Math.random() * 5) + 1) as 1 | 2 | 3 | 4 | 5;
+      syncMiniGameTable(table.tableId);
+      table.flipTimer = setTimeout(() => {
+        const cur = miniGameTables.get(table.tableId);
+        if (!cur) return;
+        cur.flipping = false;
+        cur.flipTimer = null;
+        if (!cur.heads.username || !cur.tails.username) return;
+        const flipSide: 'heads' | 'tails' = Math.random() < 0.5 ? 'heads' : 'tails';
+        const winnerUsername = flipSide === 'heads' ? cur.heads.username : cur.tails.username;
+        const potGold = cur.heads.gold + cur.tails.gold;
+        const potBlue = cur.heads.blue + cur.tails.blue;
+        const potItemsCount = cur.heads.items.length + cur.tails.items.length;
+        finishMiniGameTable(
+          cur,
+          flipSide,
+          `🪙 ${flipSide.toUpperCase()}! ${winnerUsername} won ${potGold}🪙 ${potBlue}💎 ${potItemsCount} item(s)!`,
+        );
+      }, 2600);
+      return { ok: true, message: '🪙 Force-started CoinFlip match!' };
+    }
+    let startedCount = 0;
+    for (const [rId, lobby] of raceLobbies.entries()) {
+      if (lobby.phase === 'lobby' && lobby.players.size >= 1) {
+        startRaceCountdown(rId);
+        startedCount += 1;
+      }
+    }
+    for (const [rId, race] of roomBallRaces.entries()) {
+      if (race.status === 'lobby' && race.bets.length >= 1) {
+        startBallRaceSprint(rId, race);
+        startedCount += 1;
+      }
+    }
+    return startedCount > 0
+      ? { ok: true, message: `🏁 Force-started ${startedCount} waiting game/race lobby(s).` }
+      : { ok: false, message: 'No waiting race or ball-race lobby with players found.' };
+  },
+};
+
+function toPublicOffer(o: ServerMarketOffer): MarketplaceOffer {
+  const makerItems = o.makerItems && o.makerItems.length > 0 ? o.makerItems : [o.makerItem];
+  return {
+    offerId: o.offerId,
+    sectorId: o.sectorId,
+    category: o.category,
+    note: o.note,
+    makerUsername: o.makerUsername,
+    makerSkin: o.makerSkin,
+    makerRank: o.makerRank,
+    makerItem: makerItems[0],
+    makerItems,
+    makerGold: o.makerGold,
+    makerBlue: o.makerBlue,
+    buyerUsername: o.buyerUsername,
+    buyerSkin: o.buyerSkin,
+    buyerItems: o.buyerItems,
+    buyerGold: o.buyerGold,
+    buyerBlue: o.buyerBlue,
+    buyerLocked: o.buyerLocked,
+    chat: o.chat,
+    createdAt: o.createdAt,
+  };
+}
+
+function broadcastMarketSector(sectorId: MarketplaceSectorId) {
+  const traders = [...marketTraders.values()].filter(t => t.sectorId === sectorId);
+  const offers = [...marketOffers.values()]
+    .filter(o => o.sectorId === sectorId)
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .map(toPublicOffer);
+  io.to(`market:${sectorId}`).emit('market:traders', traders);
+  io.to(`market:${sectorId}`).emit('market:offers', offers);
+}
+
+function emitOfferSync(offer: ServerMarketOffer) {
+  const pub = toPublicOffer(offer);
+  io.to(offer.makerSocketId).emit('market:offer_sync', pub);
+  if (offer.buyerSocketId) io.to(offer.buyerSocketId).emit('market:offer_sync', pub);
+  io.to(`spectate:${offer.offerId}`).emit('market:offer_sync', pub);
+}
+
+function removeTraderFromMarketplace(socketId: string) {
+  const trader = marketTraders.get(socketId);
+  const touchedSectors = new Set<MarketplaceSectorId>();
+  if (trader) {
+    touchedSectors.add(trader.sectorId);
+    marketTraders.delete(socketId);
+    io.sockets.sockets.get(socketId)?.leave(`market:${trader.sectorId}`);
+  }
+
+  for (const [offerId, offer] of marketOffers.entries()) {
+    if (offer.makerSocketId === socketId) {
+      if (offer.buyerSocketId) {
+        io.to(offer.buyerSocketId).emit('market:offer_kicked', {
+          offerId,
+          reason: `${offer.makerUsername} left the Marketplace.`,
+        });
+      }
+      io.to(`spectate:${offerId}`).emit('market:offer_kicked', {
+        offerId,
+        reason: `${offer.makerUsername} closed the offer.`,
+      });
+      marketOffers.delete(offerId);
+      touchedSectors.add(offer.sectorId);
+    } else if (offer.buyerSocketId === socketId) {
+      offer.buyerSocketId = null;
+      offer.buyerUsername = null;
+      offer.buyerSkin = null;
+      offer.buyerItems = [];
+      offer.buyerGold = 0;
+      offer.buyerBlue = 0;
+      offer.buyerLocked = false;
+      emitOfferSync(offer);
+      touchedSectors.add(offer.sectorId);
+    }
+  }
+
+  for (const sId of touchedSectors) {
+    broadcastMarketSector(sId);
+  }
+  broadcastRoomCounts();
+}
+
+function createEmptySide() {
+  return {
+    socketId: null,
+    username: null,
+    items: [],
+    gold: 0,
+    blue: 0,
+    accepted: false,
+  };
+}
+
+function createCasinoTables(): CoinFlipTableState[] {
+  return [1, 2, 3, 4].map(n => ({
+    tableId: `cf-${n}`,
+    label: `CoinFlip #${n}`,
+    heads: createEmptySide(),
+    tails: createEmptySide(),
+    flipping: false,
+    lastResult: null,
+    lastWinner: null,
+    potGold: 0,
+    potBlue: 0,
+    potItemsCount: 0,
+  }));
+}
+
+const casinoCoinFlipRooms = new Map<string, CasinoRoomCoinFlipState>([
+  ['casino-a', { tables: createCasinoTables(), history: [] }],
+  ['casino-b', { tables: createCasinoTables(), history: [] }],
+]);
+
+interface ServerBallRaceState extends BallRaceLiveState {
+  timer: ReturnType<typeof setTimeout> | null;
+}
+const roomBallRaces = new Map<OpenWorldRoomId, ServerBallRaceState>();
+
+function findWorldPlayerByUsername(username: string): WorldPlayerRecord | undefined {
+  const lower = username.toLowerCase();
+  for (const wp of worldPlayers.values()) {
+    if (wp.username.toLowerCase() === lower) return wp;
+  }
+  return undefined;
+}
+
+function generateBallRaceKeyframes(winner: BallRaceColor): Record<BallRaceColor, number[]> {
+  const colors: BallRaceColor[] = ['Red', 'Blue', 'Lime', 'Gold'];
+  const lanes: Record<BallRaceColor, number[]> = { Red: [], Blue: [], Lime: [], Gold: [] };
+  const steps = 21; // 0..20 => 10s (0.5s each)
+  for (const c of colors) {
+    const isWin = c === winner;
+    const finishPct = isWin ? 100 : 76 + Math.floor(Math.random() * 17);
+    const pts: number[] = [0];
+    for (let i = 1; i < steps - 1; i++) {
+      const t = i / (steps - 1);
+      const wave = Math.sin(t * Math.PI * (2 + Math.random() * 1.4) + (isWin ? 0.25 : Math.random() * 2.2)) * 5.2;
+      const base = (finishPct) * Math.pow(t, isWin ? 0.94 : 1.02);
+      const val = Math.max(pts[i - 1] + 1.1, Math.min(finishPct - 2, base + wave));
+      pts.push(Number(val.toFixed(2)));
+    }
+    pts.push(finishPct);
+    lanes[c] = pts;
+  }
+  return lanes;
+}
+
+function toPublicBallRace(r: ServerBallRaceState): BallRaceLiveState {
+  return {
+    roomId: r.roomId,
+    raceId: r.raceId,
+    status: r.status,
+    startedAt: r.startedAt,
+    durationMs: r.durationMs,
+    multiplier: r.multiplier,
+    maxPlayers: r.maxPlayers,
+    winner: r.winner,
+    lanes: r.lanes,
+    bets: r.bets,
+    finishedAt: r.finishedAt,
+  };
+}
+
+function getOrIdleBallRace(roomId: OpenWorldRoomId): BallRaceLiveState {
+  const existing = roomBallRaces.get(roomId);
+  const mult = Math.max(1, Number(store.getSettings().ballRaceMultiplier) || 4);
+  if (existing) {
+    if (existing.status !== 'racing') existing.multiplier = mult;
+    return toPublicBallRace(existing);
+  }
+  return {
+    roomId,
+    raceId: 'idle',
+    status: 'idle',
+    startedAt: 0,
+    durationMs: 10_000,
+    multiplier: mult,
+    maxPlayers: 4,
+    winner: null,
+    lanes: { Red: [0], Blue: [0], Lime: [0], Gold: [0] },
+    bets: [],
+  };
+}
+
+function startBallRaceSprint(roomId: OpenWorldRoomId, race: ServerBallRaceState) {
+  if (race.timer) clearTimeout(race.timer);
+  const colors: BallRaceColor[] = ['Red', 'Blue', 'Lime', 'Gold'];
+  const winner = colors[Math.floor(Math.random() * colors.length)];
+  const durationMs = 10_000;
+  race.status = 'racing';
+  race.startedAt = Date.now();
+  race.durationMs = durationMs;
+  race.multiplier = Math.max(1, Number(store.getSettings().ballRaceMultiplier) || 4);
+  race.winner = winner;
+  race.lanes = generateBallRaceKeyframes(winner);
+
+  io.to(`world:${roomId}`).emit('world:minirace_sync', toPublicBallRace(race));
+  io.to(`world:${roomId}`).emit('world:chat', {
+    id: crypto.randomBytes(5).toString('hex'),
+    username: 'SYSTEM',
+    text: `🏁 Ball Race started! (${race.bets.length} racer(s), ${race.multiplier}× win pool — Spectator Mode active for 10s)`,
+    channel: 'system',
+    ts: Date.now(),
+  } satisfies WorldChatMessage);
+
+  race.timer = setTimeout(() => {
+    race.status = 'finished';
+    race.finishedAt = Date.now();
+    race.timer = null;
+
+    const winningBettorsCount = Math.max(1, race.bets.filter(b => b.color === race.winner).length);
+    const settledNames = new Set<string>();
+    for (const b of race.bets) {
+      const won = b.color === race.winner;
+      const settled = store.settleBallRacePayout(b.username, b.betBlue, won, winningBettorsCount);
+      b.won = won;
+      b.payout = settled?.payout || 0;
+      if (settled && !settledNames.has(b.username.toLowerCase())) {
+        settledNames.add(b.username.toLowerCase());
+        pushUpdatedUserToSockets(b.username, settled.user);
+      }
+    }
+
+    const totalPot = race.bets.reduce((s, b) => s + b.betBlue, 0);
+    const winnerNames = race.bets.filter(b => b.color === race.winner).map(b => b.username);
+    io.to(`world:${roomId}`).emit('world:minirace_sync', toPublicBallRace(race));
+    io.to(`world:${roomId}`).emit('world:chat', {
+      id: crypto.randomBytes(5).toString('hex'),
+      username: 'SYSTEM',
+      text: `🏁 ${race.winner} Ball won! ${winnerNames.length > 0 ? `Winners (${winnerNames.join(', ')}) split ${race.multiplier}× (${winningBettorsCount} share(s))` : `No winners from ${totalPot} 💎 staked.`}`,
+      channel: 'system',
+      ts: Date.now(),
+    } satisfies WorldChatMessage);
+  }, durationMs);
+}
+
+function refundBallRacePlayerIfLobby(roomId: OpenWorldRoomId, username: string) {
+  const race = roomBallRaces.get(roomId);
+  if (!race || race.status !== 'lobby') return;
+  const idx = race.bets.findIndex(b => b.username.toLowerCase() === username.toLowerCase());
+  if (idx < 0) return;
+  const [removed] = race.bets.splice(idx, 1);
+  const ref = store.refundBallRaceBet(username, removed.betBlue);
+  if (ref) pushUpdatedUserToSockets(username, ref);
+  if (race.bets.length === 0) race.status = 'idle';
+  io.to(`world:${roomId}`).emit('world:minirace_sync', toPublicBallRace(race));
+}
+
+// ---------- STANDALONE 5-ROOM MINI-GAMES ARENA + INTERACTIVE PLAZA ----------
+const MINIGAME_KINDS: MiniGameKind[] = ['coinflip', 'tictactoe', 'dotsandboxes', 'mills', 'rps'];
+const MINIGAME_DISPLAY: Record<MiniGameKind, string> = {
+  coinflip: 'CoinFlip Arena',
+  tictactoe: 'Tic-Tac-Toe 1v1',
+  dotsandboxes: 'Dots & Boxes',
+  mills: 'Mills (Morris)',
+  rps: 'Rock-Paper-Scissors',
+};
+
+function normalizeMiniGameKind(raw: unknown): MiniGameKind {
+  const s = String(raw || '').toLowerCase();
+  return (MINIGAME_KINDS as string[]).includes(s) ? (s as MiniGameKind) : 'coinflip';
+}
+
+const EMPTY_EQUIPPED = {
+  head: 'none',
+  eyes: 'none',
+  mouth: 'none',
+  neck: 'none',
+  hands: 'none',
+  shoes: 'none',
+  wings: 'none',
+};
+
+interface ServerMiniGameTable extends MiniGameTableState {
+  password?: string;
+  flipTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const miniGameTables = new Map<string, ServerMiniGameTable>();
+const socketMiniGameTable = new Map<string, { tableId: string; role: 'heads' | 'tails' | 'spectator' }>();
+const miniGamePlazaPlayers = new Map<string, MiniGamePlazaPlayer>();
+const miniGameRoomChats = new Map<MiniGameKind, MiniGameChatMessage[]>(
+  MINIGAME_KINDS.map(kind => [
+    kind,
+    [
+      {
+        id: `mg-welcome-${kind}`,
+        username: 'SYSTEM',
+        text: `Welcome to ${MINIGAME_DISPLAY[kind]}! Walk around, inspect players, or create/join a 1v1 table.`,
+        isSystem: true,
+        ts: Date.now(),
+      },
+    ],
+  ]),
+);
+
+function broadcastMiniGamePlaza(kind: MiniGameKind) {
+  const players = [...miniGamePlazaPlayers.values()].filter(p => p.gameKind === kind);
+  io.to(`minigame:room:${kind}`).emit('minigame:plaza_state', { gameKind: kind, players });
+}
+
+function leaveMiniGamePlaza(socketId: string) {
+  const existing = miniGamePlazaPlayers.get(socketId);
+  if (!existing) return;
+  miniGamePlazaPlayers.delete(socketId);
+  const sock = io.sockets.sockets.get(socketId);
+  if (sock) sock.leave(`minigame:room:${existing.gameKind}`);
+  broadcastMiniGamePlaza(existing.gameKind);
+  broadcastRoomCounts();
+}
+
+function createEmptyMiniGameSide(): MiniGameSideState {
+  return {
+    socketId: null,
+    username: null,
+    playerId: null,
+    skin: 'ember',
+    equipped: { ...EMPTY_EQUIPPED },
+    dog: 'none',
+    items: [],
+    gold: 0,
+    blue: 0,
+    accepted: false,
+  };
+}
+
+function toMiniGameSummary(t: ServerMiniGameTable): MiniGameTableSummary {
+  return {
+    tableId: t.tableId,
+    gameKind: t.gameKind,
+    title: t.title,
+    hostUsername: t.hostUsername,
+    hasPassword: t.hasPassword,
+    status: t.status,
+    headsUsername: t.heads.username,
+    headsSkin: t.heads.username ? t.heads.skin : null,
+    tailsUsername: t.tails.username,
+    tailsSkin: t.tails.username ? t.tails.skin : null,
+    potGold: (t.heads.gold || 0) + (t.tails.gold || 0),
+    potBlue: (t.heads.blue || 0) + (t.tails.blue || 0),
+    potItemsCount: (t.heads.items?.length || 0) + (t.tails.items?.length || 0),
+    spectatorCount: t.spectatorCount,
+  };
+}
+
+function toPublicMiniGameTable(
+  t: ServerMiniGameTable,
+  viewerRole?: 'heads' | 'tails' | 'spectator',
+): MiniGameTableState {
+  let publicRpsBoard: RpsBoardState | null = t.rpsBoard ? { ...t.rpsBoard, picks: { ...t.rpsBoard.picks } } : null;
+  if (publicRpsBoard && t.status === 'playing') {
+    if (viewerRole !== 'heads' && publicRpsBoard.picks.heads) {
+      publicRpsBoard.picks.heads = 'hidden';
+    }
+    if (viewerRole !== 'tails' && publicRpsBoard.picks.tails) {
+      publicRpsBoard.picks.tails = 'hidden';
+    }
+  }
+  const activePostSummary =
+    t.postMatchSummary && t.postMatchSummary.expiresAt > Date.now() ? t.postMatchSummary : null;
+  return {
+    tableId: t.tableId,
+    gameKind: t.gameKind,
+    title: t.title,
+    hostUsername: t.hostUsername,
+    hasPassword: t.hasPassword,
+    status: t.status,
+    heads: t.heads,
+    tails: t.tails,
+    flipping: t.flipping,
+    animStyle: t.animStyle,
+    lastResult: t.lastResult,
+    lastWinner: t.lastWinner,
+    lastPotGold: t.lastPotGold,
+    lastPotBlue: t.lastPotBlue,
+    lastPotItemsCount: t.lastPotItemsCount,
+    playAgainPrompt: t.playAgainPrompt,
+    playAgainReady: t.playAgainReady,
+    starterRole: t.starterRole || 'heads',
+    matchNumber: t.matchNumber || 1,
+    spectatorCount: t.spectatorCount,
+    chat: t.chat,
+    tttBoard: t.tttBoard || null,
+    dabBoard: t.dabBoard || null,
+    millsBoard: t.millsBoard || null,
+    rpsBoard: publicRpsBoard,
+    postMatchSummary: activePostSummary,
+  };
+}
+
+function broadcastMiniGameTables(kind?: MiniGameKind) {
+  const kindsToEmit = kind ? [kind] : MINIGAME_KINDS;
+  for (const k of kindsToEmit) {
+    const summaries = [...miniGameTables.values()]
+      .filter(t => t.gameKind === k)
+      .map(toMiniGameSummary);
+    io.to(`minigame:room:${k}`).emit('minigame:tables', summaries);
+  }
+}
+
+function syncMiniGameTable(tableId: string) {
+  const t = miniGameTables.get(tableId);
+  if (!t) return;
+  let specCount = 0;
+  const members: Array<{ socketId: string; role: 'heads' | 'tails' | 'spectator' }> = [];
+  for (const [sid, entry] of socketMiniGameTable.entries()) {
+    if (entry.tableId === tableId) {
+      members.push({ socketId: sid, role: entry.role });
+      if (entry.role === 'spectator') specCount += 1;
+    }
+  }
+  t.spectatorCount = specCount;
+  if (t.gameKind === 'rps' && t.status === 'playing') {
+    for (const m of members) {
+      io.to(m.socketId).emit('minigame:table_sync', toPublicMiniGameTable(t, m.role));
+    }
+  } else {
+    io.to(`minigame:table:${tableId}`).emit('minigame:table_sync', toPublicMiniGameTable(t));
+  }
+  broadcastMiniGameTables(t.gameKind);
+}
+
+// --- Board Game Rules (Tic-Tac-Toe, Dots & Boxes 3x3, Nine Men's Morris) ---
+const TTT_LINES = [
+  [0, 1, 2],
+  [3, 4, 5],
+  [6, 7, 8],
+  [0, 3, 6],
+  [1, 4, 7],
+  [2, 5, 8],
+  [0, 4, 8],
+  [2, 4, 6],
+];
+
+const MILLS_ADJ: number[][] = [
+  [1, 7], // 0
+  [0, 2, 9], // 1
+  [1, 3], // 2
+  [2, 4, 11], // 3
+  [3, 5], // 4
+  [4, 6, 13], // 5
+  [5, 7], // 6
+  [6, 0, 15], // 7
+  [9, 15], // 8
+  [8, 10, 1, 17], // 9
+  [9, 11], // 10
+  [10, 12, 3, 19], // 11
+  [11, 13], // 12
+  [12, 14, 5, 21], // 13
+  [13, 15], // 14
+  [14, 8, 7, 23], // 15
+  [17, 23], // 16
+  [16, 18, 9], // 17
+  [17, 19], // 18
+  [18, 20, 11], // 19
+  [19, 21], // 20
+  [20, 22, 13], // 21
+  [21, 23], // 22
+  [22, 16, 15], // 23
+];
+
+const MILLS_LINES: number[][] = [
+  [0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 0],
+  [8, 9, 10], [10, 11, 12], [12, 13, 14], [14, 15, 8],
+  [16, 17, 18], [18, 19, 20], [20, 21, 22], [22, 23, 16],
+  [1, 9, 17], [3, 11, 19], [5, 13, 21], [7, 15, 23],
+];
+
+function isNodeInMill(nodes: Array<'heads' | 'tails' | null>, idx: number, owner: 'heads' | 'tails'): boolean {
+  return MILLS_LINES.some(line => line.includes(idx) && line.every(n => nodes[n] === owner));
+}
+
+function countMillsPieces(nodes: Array<'heads' | 'tails' | null>, owner: 'heads' | 'tails'): number {
+  let c = 0;
+  for (const n of nodes) if (n === owner) c++;
+  return c;
+}
+
+function playerHasMillsLegalMove(board: MillsBoardState, role: 'heads' | 'tails'): boolean {
+  if (board.toPlace[role] > 0) return board.nodes.some(n => n === null);
+  const ownedCount = countMillsPieces(board.nodes, role);
+  if (ownedCount < 3) return false;
+  if (ownedCount === 3) return board.nodes.some(n => n === null); // fly to any empty
+  for (let i = 0; i < 24; i++) {
+    if (board.nodes[i] === role && MILLS_ADJ[i].some(nb => board.nodes[nb] === null)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function initMiniGameBoard(table: ServerMiniGameTable) {
+  table.tttBoard = null;
+  table.dabBoard = null;
+  table.millsBoard = null;
+  table.rpsBoard = null;
+  table.postMatchSummary = null;
+  const starter: 'heads' | 'tails' = table.starterRole === 'tails' ? 'tails' : 'heads';
+  const starterName = starter === 'heads' ? (table.heads.username || 'Player 1') : (table.tails.username || 'Player 2');
+  if (table.gameKind === 'tictactoe') {
+    table.tttBoard = {
+      cells: Array(9).fill(null),
+      turn: starter,
+      winLine: null,
+      draw: false,
+    };
+  } else if (table.gameKind === 'dotsandboxes') {
+    table.dabBoard = {
+      size: 3,
+      hEdges: Array(12).fill(null),
+      vEdges: Array(12).fill(null),
+      boxes: Array(9).fill(null),
+      scores: { heads: 0, tails: 0 },
+      turn: starter,
+    };
+  } else if (table.gameKind === 'mills') {
+    table.millsBoard = {
+      nodes: Array(24).fill(null),
+      phase: 'placing',
+      turn: starter,
+      toPlace: { heads: 9, tails: 9 },
+      selectedNode: null,
+      mustCapture: false,
+      lastActionText: `Place Phase: ${starterName} (${starter === 'heads' ? 'Blue' : 'Pink'}) places first`,
+    };
+  } else if (table.gameKind === 'rps') {
+    table.rpsBoard = {
+      round: 1,
+      maxRounds: 3,
+      scores: { heads: 0, tails: 0 },
+      picks: { heads: null, tails: null },
+      history: [],
+    };
+  }
+}
+
+function finishMiniGameTable(
+  cur: ServerMiniGameTable,
+  outcome: 'heads' | 'tails' | 'draw',
+  summaryText: string,
+) {
+  const hUser = cur.heads.username || 'Player 1';
+  const tUser = cur.tails.username || 'Player 2';
+  const potGold = cur.heads.gold + cur.tails.gold;
+  const potBlue = cur.heads.blue + cur.tails.blue;
+  const potItemsCount = cur.heads.items.length + cur.tails.items.length;
+
+  const snapshotHeads = {
+    username: cur.heads.username,
+    gold: cur.heads.gold,
+    blue: cur.heads.blue,
+    items: [...(cur.heads.items || [])],
+  };
+  const snapshotTails = {
+    username: cur.tails.username,
+    gold: cur.tails.gold,
+    blue: cur.tails.blue,
+    items: [...(cur.tails.items || [])],
+  };
+
+  let winnerUsername: string | null = null;
+  if (outcome === 'heads') winnerUsername = hUser;
+  else if (outcome === 'tails') winnerUsername = tUser;
+
+  if (winnerUsername && potGold + potBlue + potItemsCount > 0) {
+    const result = store.resolveEscrowWinner(
+      winnerUsername,
+      [
+        { username: hUser, items: cur.heads.items, gold: cur.heads.gold, blue: cur.heads.blue },
+        { username: tUser, items: cur.tails.items, gold: cur.tails.gold, blue: cur.tails.blue },
+      ],
+      'coinflip',
+      `${MINIGAME_DISPLAY[cur.gameKind]}: ${cur.title}`,
+    );
+    if ('error' in result) {
+      cur.status = 'open';
+      cur.heads.accepted = false;
+      cur.tails.accepted = false;
+      io.to(`minigame:table:${cur.tableId}`).emit('minigame:error', { message: result.error });
+      syncMiniGameTable(cur.tableId);
+      return;
+    }
+    for (const [uname, pubUser] of Object.entries(result.updatedUsers)) {
+      pushUpdatedUserToSockets(uname, pubUser);
+      syncUserIntoLiveWorld(uname);
+    }
+  }
+
+  const stakesParts: string[] = [];
+  if (potGold > 0) stakesParts.push(`${potGold} Gold`);
+  if (potBlue > 0) stakesParts.push(`${potBlue} Blue`);
+  if (potItemsCount > 0) stakesParts.push(`${potItemsCount} item(s)`);
+  const loserUsernames =
+    outcome === 'heads' ? [tUser] : outcome === 'tails' ? [hUser] : [];
+
+  store.recordGameLog({
+    gameType: cur.gameKind,
+    roomOrTable: cur.title,
+    players: [hUser, tUser],
+    winnerUsername,
+    loserUsernames,
+    stakesText: stakesParts.length > 0 ? stakesParts.join(' · ') : 'Friendly (0 stake)',
+    potGold,
+    potBlue,
+    potItemsCount,
+    summary: summaryText,
+  });
+
+  let scoreText = outcome === 'draw' ? 'Draw' : `${winnerUsername} Won`;
+  if (cur.gameKind === 'dotsandboxes' && cur.dabBoard) {
+    scoreText = `${cur.dabBoard.scores.heads} - ${cur.dabBoard.scores.tails}`;
+  } else if (cur.gameKind === 'rps' && cur.rpsBoard) {
+    scoreText = `${cur.rpsBoard.scores.heads} - ${cur.rpsBoard.scores.tails} (Best of 3)`;
+  } else if (cur.gameKind === 'coinflip') {
+    scoreText = outcome === 'heads' ? 'Heads' : 'Tails';
+  }
+
+  const postSummary: MiniGamePostSummary = {
+    id: crypto.randomBytes(6).toString('hex'),
+    gameKind: cur.gameKind,
+    winnerUsername,
+    result: outcome,
+    scoreText,
+    headsSide: snapshotHeads,
+    tailsSide: snapshotTails,
+    rpsHistory: cur.rpsBoard ? [...cur.rpsBoard.history] : undefined,
+    expiresAt: Date.now() + 15000,
+  };
+
+  cur.status = 'open';
+  cur.postMatchSummary = postSummary;
+  cur.lastResult = outcome;
+  cur.lastWinner = winnerUsername;
+  cur.lastPotGold = potGold;
+  cur.lastPotBlue = potBlue;
+  cur.lastPotItemsCount = potItemsCount;
+  cur.playAgainPrompt = true;
+  cur.playAgainReady = { heads: false, tails: false };
+  cur.heads.items = [];
+  cur.heads.gold = 0;
+  cur.heads.blue = 0;
+  cur.heads.accepted = false;
+  cur.tails.items = [];
+  cur.tails.gold = 0;
+  cur.tails.blue = 0;
+  cur.tails.accepted = false;
+  cur.chat.push({
+    id: crypto.randomBytes(5).toString('hex'),
+    username: 'SYSTEM',
+    text: summaryText,
+    isSystem: true,
+    ts: Date.now(),
+  });
+  if (cur.chat.length > 50) cur.chat.shift();
+  io.to(`minigame:table:${cur.tableId}`).emit('minigame:flip_result', {
+    tableId: cur.tableId,
+    gameKind: cur.gameKind,
+    result: outcome,
+    winnerUsername,
+    potGold,
+    potBlue,
+    potItemsCount,
+    summary: summaryText,
+  });
+  syncMiniGameTable(cur.tableId);
+  if (botsEngine) {
+    botsEngine.onMiniGameTableUpdated(cur.tableId);
+  }
+}
+
+function removeFromMiniGameTable(socketId: string) {
+  const membership = socketMiniGameTable.get(socketId);
+  if (!membership) return;
+  socketMiniGameTable.delete(socketId);
+  const sock = io.sockets.sockets.get(socketId);
+  if (sock) sock.leave(`minigame:table:${membership.tableId}`);
+
+  const table = miniGameTables.get(membership.tableId);
+  if (!table) return;
+
+  if (membership.role === 'spectator') {
+    syncMiniGameTable(table.tableId);
+    return;
+  }
+
+  // If a player forfeits mid-match while playing a board game with both seats filled, award win to remaining opponent!
+  if (table.status === 'playing' && !table.flipping && table.gameKind !== 'coinflip') {
+    if (table.heads.socketId === socketId && table.tails.username) {
+      finishMiniGameTable(table, 'tails', `🏆 ${table.tails.username} won because ${table.heads.username} forfeited!`);
+    } else if (table.tails.socketId === socketId && table.heads.username) {
+      finishMiniGameTable(table, 'heads', `🏆 ${table.heads.username} won because ${table.tails.username} forfeited!`);
+    }
+  }
+
+  let leftUser = '';
+  if (table.heads.socketId === socketId) {
+    leftUser = table.heads.username || 'Player';
+    table.heads = createEmptyMiniGameSide();
+  } else if (table.tails.socketId === socketId) {
+    leftUser = table.tails.username || 'Player';
+    table.tails = createEmptyMiniGameSide();
+  }
+
+  if (!table.heads.socketId && table.tails.socketId) {
+    // Promote tails to heads so table remains playable
+    table.heads = { ...table.tails, accepted: false };
+    table.tails = createEmptyMiniGameSide();
+    table.hostUsername = table.heads.username || table.hostUsername;
+  }
+
+  if (!table.heads.socketId && !table.tails.socketId) {
+    if (table.flipTimer) clearTimeout(table.flipTimer);
+    io.to(`minigame:table:${table.tableId}`).emit('minigame:table_closed', {
+      reason: 'Table closed because all players left.',
+    });
+    for (const [sid, entry] of socketMiniGameTable.entries()) {
+      if (entry.tableId === table.tableId) {
+        socketMiniGameTable.delete(sid);
+        io.sockets.sockets.get(sid)?.leave(`minigame:table:${table.tableId}`);
+      }
+    }
+    miniGameTables.delete(table.tableId);
+    broadcastMiniGameTables(table.gameKind);
+    return;
+  }
+
+  table.status = 'open';
+  table.flipping = false;
+  if (table.flipTimer) {
+    clearTimeout(table.flipTimer);
+    table.flipTimer = null;
+  }
+  table.tttBoard = null;
+  table.dabBoard = null;
+  table.millsBoard = null;
+  table.rpsBoard = null;
+  table.heads.accepted = false;
+  table.tails.accepted = false;
+  table.playAgainPrompt = false;
+  table.playAgainReady = { heads: false, tails: false };
+  table.starterRole = 'heads';
+  table.matchNumber = 1;
+  table.chat.push({
+    id: crypto.randomBytes(5).toString('hex'),
+    username: 'SYSTEM',
+    text: `${leftUser} left the table.`,
+    isSystem: true,
+    ts: Date.now(),
+  });
+  if (table.chat.length > 50) table.chat.shift();
+  syncMiniGameTable(table.tableId);
+  if (isBotSocketId(table.heads.socketId) || isBotSocketId(table.tails.socketId)) {
+    botsEngine.onMiniGameTableUpdated(table.tableId);
+  }
+}
+
+const raceLobbies = new Map<RaceLobbyId, RaceLobbyState>(
+  RACE_LOBBIES.map(id => [
+    id,
+    {
+      phase: 'lobby',
+      seed: Math.floor(Math.random() * 999999),
+      round: 1,
+      maxRounds: 3,
+      countdownTimer: null,
+      roundTimer: null,
+      players: new Map<string, RacePlayer>(),
+      chat: [],
+      wager: null,
+    },
+  ]),
+);
+
+function getRoomCounts(): RoomCountsResponse {
+  const world: Record<OpenWorldRoomId, number> = {
+    'marketroom-a': 0,
+    'marketroom-b': 0,
+    'casino-a': 0,
+    'casino-b': 0,
+  };
+  for (const wp of worldPlayers.values()) {
+    world[wp.roomId] = (world[wp.roomId] || 0) + 1;
+  }
+
+  const marketplace: Record<MarketplaceSectorId, number> = {
+    'sector-a': 0,
+    'sector-b': 0,
+    'sector-c': 0,
+  };
+  for (const tr of marketTraders.values()) {
+    marketplace[tr.sectorId] = (marketplace[tr.sectorId] || 0) + 1;
+  }
+
+  const race: Record<PublicRaceLobbyId, number> = {
+    'fast-lane': 0,
+    'chill-runs': 0,
+    'run-crew': 0,
+    'speed-trials': 0,
+  };
+  for (const id of RACE_LOBBIES) {
+    race[id] = raceLobbies.get(id)?.players.size || 0;
+  }
+
+  const minigame: Record<MiniGameKind, number> = {
+    coinflip: 0,
+    tictactoe: 0,
+    dotsandboxes: 0,
+    mills: 0,
+    rps: 0,
+  };
+  for (const mp of miniGamePlazaPlayers.values()) {
+    minigame[mp.gameKind] = (minigame[mp.gameKind] || 0) + 1;
+  }
+
+  return {
+    world,
+    marketplace,
+    race,
+    minigame,
+    lockedRooms: store.getLockedRooms(),
+    roomBans: store.getRoomBans(),
+  };
+}
+
+function broadcastRoomCounts() {
+  io.to('lobby').emit('rooms:counts', getRoomCounts());
+}
+
+function findSocketsByUsername(username: string): string[] {
+  const target = (username || '').toLowerCase();
+  const ids: string[] = [];
+  for (const [sid, uname] of onlineUsers.entries()) {
+    const sock = io.sockets.sockets.get(sid);
+    if (!sock || !sock.connected) {
+      onlineUsers.delete(sid);
+      socketSessionTokens.delete(sid);
+      socketIps.delete(sid);
+      continue;
+    }
+    if (uname.toLowerCase() === target) ids.push(sid);
+  }
+  return ids;
+}
+
+function lookupLiveUserLocation(username: string): { online: boolean; location: string; roomId?: string } {
+  const sids = findSocketsByUsername(username);
+  if (sids.length === 0) {
+    return { online: false, location: 'Offline' };
+  }
+  for (const sid of sids) {
+    const tr = marketTraders.get(sid);
+    if (tr) {
+      return { online: true, location: MARKET_SECTOR_DISPLAY[tr.sectorId] || tr.sectorId, roomId: tr.sectorId };
+    }
+    const mp = miniGamePlazaPlayers.get(sid);
+    if (mp) {
+      return { online: true, location: MINIGAME_DISPLAY[mp.gameKind] || mp.gameKind, roomId: `minigame:${mp.gameKind}` };
+    }
+    const wp = worldPlayers.get(sid);
+    if (wp) {
+      return { online: true, location: WORLD_ROOM_DISPLAY[wp.roomId] || wp.roomId, roomId: wp.roomId };
+    }
+    const rId = socketRaceLobby.get(sid);
+    if (rId) {
+      const lobby = raceLobbies.get(rId);
+      return { online: true, location: `Race: ${getRaceLobbyDisplay(rId, lobby)}`, roomId: rId };
+    }
+  }
+  return { online: true, location: 'Main Menu' };
+}
+
+function pushUpdatedUserToSockets(username: string, pubUser?: ReturnType<typeof toPublicUser>) {
+  if (!pubUser) return;
+  for (const sid of findSocketsByUsername(username)) {
+    io.to(sid).emit('user:sync', pubUser);
+  }
+}
+
+function syncUserIntoLiveWorld(username: string) {
+  const u = store.userByUsername(username);
+  if (!u) return;
+  const pub = toPublicUser(u);
+  const touchedRooms = new Set<OpenWorldRoomId>();
+  for (const [sid, wp] of worldPlayers.entries()) {
+    if (wp.username.toLowerCase() === username.toLowerCase()) {
+      wp.playerId = pub.playerId;
+      wp.skin = pub.skin;
+      wp.equipped = pub.equipped;
+      wp.dog = pub.dog.equipped;
+      wp.dogName = pub.dog.name;
+      wp.rank = pub.rank;
+      wp.trustPoints = pub.trustPoints;
+      wp.scamPoints = pub.scamPoints;
+      wp.avatarFrame = pub.avatarFrame || 'classic';
+      wp.drunkLevel = pub.drunkLevel || 0;
+      wp.drunkUpdatedAt = pub.drunkUpdatedAt || 0;
+      worldPlayers.set(sid, wp);
+      touchedRooms.add(wp.roomId);
+    }
+  }
+  for (const rId of touchedRooms) {
+    broadcastWorldState(rId);
+  }
+
+  const touchedSectors = new Set<MarketplaceSectorId>();
+  for (const [sid, tr] of marketTraders.entries()) {
+    if (tr.username.toLowerCase() === username.toLowerCase()) {
+      tr.playerId = pub.playerId;
+      tr.skin = pub.skin;
+      tr.equipped = pub.equipped;
+      tr.dog = pub.dog.equipped;
+      tr.rank = pub.rank;
+      tr.level = pub.level;
+      tr.hideInventory = pub.hideInventory;
+      marketTraders.set(sid, tr);
+      touchedSectors.add(tr.sectorId);
+    }
+  }
+  const touchedMiniKinds = new Set<MiniGameKind>();
+  for (const [sid, mp] of miniGamePlazaPlayers.entries()) {
+    if (mp.username.toLowerCase() === username.toLowerCase()) {
+      mp.playerId = pub.playerId;
+      mp.skin = pub.skin;
+      mp.equipped = pub.equipped;
+      mp.dog = pub.dog.equipped;
+      mp.rank = pub.rank;
+      miniGamePlazaPlayers.set(sid, mp);
+      touchedMiniKinds.add(mp.gameKind);
+    }
+  }
+  for (const k of touchedMiniKinds) {
+    broadcastMiniGamePlaza(k);
+  }
+  for (const offer of marketOffers.values()) {
+    if (offer.makerUsername.toLowerCase() === username.toLowerCase()) {
+      offer.makerSkin = pub.skin;
+      offer.makerRank = pub.rank;
+      touchedSectors.add(offer.sectorId);
+    }
+    if (offer.buyerUsername && offer.buyerUsername.toLowerCase() === username.toLowerCase()) {
+      offer.buyerSkin = pub.skin;
+      touchedSectors.add(offer.sectorId);
+    }
+  }
+  for (const sId of touchedSectors) {
+    broadcastMarketSector(sId);
+  }
+}
+
+botsEngine = createBotsEngine({
+  io,
+  store,
+  MARKET_SECTORS,
+  MARKET_SECTOR_DISPLAY,
+  marketTraders,
+  marketOffers,
+  marketChatHistory,
+  broadcastMarketSector,
+  emitOfferSync,
+  toPublicOffer,
+  MINIGAME_KINDS,
+  MINIGAME_DISPLAY,
+  miniGameTables,
+  socketMiniGameTable,
+  miniGamePlazaPlayers,
+  miniGameRoomChats,
+  toPublicMiniGameTable,
+  syncMiniGameTable,
+  broadcastMiniGameTables,
+  broadcastMiniGamePlaza,
+  createEmptyMiniGameSide,
+  initMiniGameBoard,
+  finishMiniGameTable,
+  TTT_LINES,
+  MILLS_ADJ,
+  isNodeInMill,
+  countMillsPieces,
+  playerHasMillsLegalMove,
+  pushUpdatedUserToSockets,
+  syncUserIntoLiveWorld,
+  broadcastRoomCounts,
+});
+
+function broadcastCoinFlipRoom(roomId: OpenWorldRoomId) {
+  const cf = casinoCoinFlipRooms.get(roomId);
+  if (!cf) return;
+  for (const t of cf.tables) {
+    t.potGold = (t.heads.gold || 0) + (t.tails.gold || 0);
+    t.potBlue = (t.heads.blue || 0) + (t.tails.blue || 0);
+    t.potItemsCount = (t.heads.items?.length || 0) + (t.tails.items?.length || 0);
+  }
+  io.to(`world:${roomId}`).emit('coinflip:sync', {
+    tables: cf.tables,
+    history: cf.history,
+  });
+}
+
+function removeSocketFromCoinFlip(socketId: string, roomId?: OpenWorldRoomId) {
+  const roomsToCheck = roomId ? [roomId] : (['casino-a', 'casino-b'] as OpenWorldRoomId[]);
+  for (const rId of roomsToCheck) {
+    const cf = casinoCoinFlipRooms.get(rId);
+    if (!cf) continue;
+    let changed = false;
+    for (const t of cf.tables) {
+      if (t.flipping) continue;
+      if (t.heads.socketId === socketId) {
+        t.heads = createEmptySide();
+        t.tails.accepted = false;
+        changed = true;
+      }
+      if (t.tails.socketId === socketId) {
+        t.tails = createEmptySide();
+        t.heads.accepted = false;
+        changed = true;
+      }
+    }
+    if (changed) broadcastCoinFlipRoom(rId);
+  }
+}
+
+function pushRaceSystemChat(lobbyId: RaceLobbyId, text: string) {
+  const lobby = raceLobbies.get(lobbyId);
+  if (!lobby) return;
+  const msg: RaceChatMessage = {
+    id: crypto.randomBytes(6).toString('hex'),
+    username: 'SYSTEM',
+    text,
+    isSystem: true,
+    ts: Date.now(),
+  };
+  lobby.chat.push(msg);
+  if (lobby.chat.length > 40) lobby.chat.shift();
+  io.to(`race:${lobbyId}`).emit('race:chat', msg);
+}
+
+function removeFromRaceLobby(socketId: string) {
+  const lobbyId = socketRaceLobby.get(socketId);
+  if (!lobbyId) return;
+  socketRaceLobby.delete(socketId);
+  const lobby = raceLobbies.get(lobbyId);
+  if (!lobby) return;
+  const leaving = lobby.players.get(socketId);
+  lobby.players.delete(socketId);
+
+  if (lobby.wager && lobby.phase === 'lobby') {
+    if (lobby.wager.hostSocketId === socketId) {
+      lobby.wager = null;
+      pushRaceSystemChat(lobbyId, `${leaving?.username || 'Host'} left — Wager Match cancelled.`);
+    } else {
+      const before = lobby.wager.participants.length;
+      lobby.wager.participants = lobby.wager.participants.filter(p => p.socketId !== socketId);
+      if (lobby.wager.participants.length !== before) {
+        pushRaceSystemChat(lobbyId, `${leaving?.username || 'Runner'} withdrew from the Wager Match.`);
+      }
+    }
+  }
+
+  if (lobby.players.size === 0) {
+    lobby.phase = 'lobby';
+    lobby.round = 1;
+    lobby.wager = null;
+    if (lobby.countdownTimer) clearTimeout(lobby.countdownTimer);
+    if (lobby.roundTimer) clearTimeout(lobby.roundTimer);
+    lobby.countdownTimer = null;
+    lobby.roundTimer = null;
+    if (lobby.isPrivate) {
+      raceLobbies.delete(lobbyId);
+      broadcastRoomCounts();
+      return;
+    }
+  } else if (
+    lobby.players.size === 1 &&
+    (lobby.phase === 'countdown' || lobby.phase === 'running' || lobby.phase === 'intermission')
+  ) {
+    // 2-player race where 1 left -> remaining survivor wins immediately by forfeit
+    if (lobby.countdownTimer) clearTimeout(lobby.countdownTimer);
+    if (lobby.roundTimer) clearTimeout(lobby.roundTimer);
+    lobby.countdownTimer = null;
+    lobby.roundTimer = null;
+
+    const remaining = [...lobby.players.values()][0];
+    remaining.roundScores[lobby.round - 1] = Math.floor(remaining.score);
+    remaining.roundPlacements[lobby.round - 1] = 1;
+    remaining.roundPoints[lobby.round - 1] = 10;
+    remaining.totalScore = remaining.roundScores.reduce((acc, v) => acc + (v || 0), 0);
+    remaining.totalPoints = remaining.roundPoints.reduce((acc, v) => acc + (v || 0), 0);
+
+    const standings = [
+      {
+        rank: 1,
+        username: remaining.username,
+        score: remaining.totalScore,
+        totalPoints: remaining.totalPoints,
+        lastRoundScore: Math.floor(remaining.score),
+        lastRoundPlacement: 1,
+        lastRoundPoints: 10,
+        roundScores: [...remaining.roundScores],
+        roundPlacements: [...remaining.roundPlacements],
+        roundPoints: [...remaining.roundPoints],
+        id: remaining.id,
+        skin: remaining.skin,
+        equipped: remaining.equipped,
+        dog: remaining.dog,
+        prizeGold: 100,
+      },
+      ...(leaving
+        ? [
+            {
+              rank: 2,
+              username: leaving.username,
+              score: Math.floor(leaving.totalScore || leaving.score),
+              totalPoints: leaving.totalPoints || 0,
+              lastRoundScore: Math.floor(leaving.score),
+              lastRoundPlacement: 2,
+              lastRoundPoints: 0,
+              roundScores: [...leaving.roundScores],
+              roundPlacements: [...(leaving.roundPlacements || [])],
+              roundPoints: [...(leaving.roundPoints || [])],
+              id: leaving.id,
+              skin: leaving.skin,
+              equipped: leaving.equipped,
+              dog: leaving.dog,
+              prizeGold: 0,
+            },
+          ]
+        : []),
+    ];
+
+    const podiumUpdated = store.awardRacePodium(
+      standings.map(s => ({ rank: s.rank, username: s.username, score: s.totalPoints || s.score })),
+    );
+    for (const [uname, entry] of Object.entries(podiumUpdated)) {
+      pushUpdatedUserToSockets(uname, entry.user);
+    }
+
+    let wagerWinnerName: string | undefined;
+    let wagerPotGold = 0;
+    let wagerPotBlue = 0;
+    let wagerPotItems = 0;
+    if (lobby.wager && lobby.wager.participants.length >= 2) {
+      wagerWinnerName = remaining.username;
+      wagerPotGold = lobby.wager.participants.reduce((s, wp) => s + wp.gold, 0);
+      wagerPotBlue = lobby.wager.participants.reduce((s, wp) => s + wp.blue, 0);
+      wagerPotItems = lobby.wager.participants.reduce((s, wp) => s + wp.items.length, 0);
+      const escrowRes = store.resolveEscrowWinner(
+        wagerWinnerName,
+        lobby.wager.participants.map(wp => ({
+          username: wp.username,
+          items: wp.items,
+          gold: wp.gold,
+          blue: wp.blue,
+        })),
+        'wager',
+        getRaceLobbyDisplay(lobbyId, lobby),
+      );
+      if ('updatedUsers' in escrowRes && escrowRes.updatedUsers) {
+        for (const [uname, pubUser] of Object.entries(escrowRes.updatedUsers)) {
+          pushUpdatedUserToSockets(uname, pubUser);
+        }
+      }
+    }
+    const raceStakesParts: string[] = [];
+    if (wagerPotGold > 0) raceStakesParts.push(`${wagerPotGold} Gold`);
+    if (wagerPotBlue > 0) raceStakesParts.push(`${wagerPotBlue} Blue`);
+    if (wagerPotItems > 0) raceStakesParts.push(`${wagerPotItems} item(s)`);
+    store.recordGameLog({
+      gameType: 'race',
+      roomOrTable: getRaceLobbyDisplay(lobbyId, lobby),
+      players: standings.map(s => s.username),
+      winnerUsername: remaining.username,
+      loserUsernames: standings.filter(s => s.username !== remaining.username).map(s => s.username),
+      placements: standings.map(s => ({ username: s.username, rank: s.rank, score: s.totalPoints || s.score })),
+      stakesText: raceStakesParts.length > 0 ? raceStakesParts.join(' · ') : 'Podium Prizes',
+      potGold: wagerPotGold,
+      potBlue: wagerPotBlue,
+      potItemsCount: wagerPotItems,
+      summary: `${remaining.username} won by opponent forfeit (${leaving?.username || 'Runner'} left)`,
+    });
+    pushRaceSystemChat(lobbyId, `🏆 ${remaining.username} wins by forfeit (${leaving?.username || 'opponent'} disconnected)!`);
+
+    lobby.wager = null;
+    lobby.phase = 'podium';
+    io.to(`race:${lobbyId}`).emit('race:finish', {
+      soloPractice: false,
+      podiumDurationSec: 10,
+      maxRounds: 3,
+      winnerId: remaining.id,
+      winnerName: remaining.username,
+      wagerWinnerName,
+      wagerPotGold,
+      wagerPotBlue,
+      wagerPotItems,
+      standings,
+    });
+    broadcastRaceState(lobbyId);
+
+    lobby.roundTimer = setTimeout(() => {
+      const cur = raceLobbies.get(lobbyId);
+      if (!cur || cur.phase !== 'podium') return;
+      cur.phase = 'lobby';
+      cur.round = 1;
+      cur.maxRounds = 3;
+      for (const pl of cur.players.values()) {
+        pl.ready = false;
+        pl.alive = true;
+        pl.score = 0;
+        pl.roundScores = [];
+        pl.totalScore = 0;
+        pl.roundPlacements = [];
+        pl.roundPoints = [];
+        pl.totalPoints = 0;
+      }
+      io.to(`race:${lobbyId}`).emit('race:podium_end');
+      broadcastRaceState(lobbyId);
+    }, 10000);
+    broadcastRoomCounts();
+    return;
+  } else if (lobby.phase === 'running') {
+    checkAndFinalizeRaceRound(lobbyId);
+  }
+  broadcastRaceState(lobbyId);
+  broadcastRoomCounts();
+}
+
+function kickUsernameFromSockets(username: string, reason: string): boolean {
+  let kicked = false;
+  const touchedRooms = new Set<OpenWorldRoomId>();
+  for (const sid of findSocketsByUsername(username)) {
+    io.to(sid).emit('system:kicked', { reason });
+    const wp = worldPlayers.get(sid);
+    if (wp) {
+      touchedRooms.add(wp.roomId);
+      removeSocketFromCoinFlip(socketIdOrSid(sid), wp.roomId);
+      worldPlayers.delete(sid);
+    }
+    leaveMiniGamePlaza(sid);
+    removeFromMiniGameTable(sid);
+    removeTraderFromMarketplace(sid);
+    removeFromRaceLobby(sid);
+    cancelTradesForSocket(sid, 'Trader disconnected');
+    onlineUsers.delete(sid);
+    socketSessionTokens.delete(sid);
+    socketIps.delete(sid);
+    const sock = io.sockets.sockets.get(sid);
+    if (sock) sock.disconnect(true);
+    kicked = true;
+  }
+  if (kicked) {
+    for (const rId of touchedRooms) broadcastWorldState(rId);
+    broadcastRoomCounts();
+  }
+  return kicked;
+}
+
+function socketIdOrSid(sid: string) {
+  return sid;
+}
+
+function broadcastRaceState(lobbyId: RaceLobbyId) {
+  const lobby = raceLobbies.get(lobbyId);
+  if (!lobby) return;
+  io.to(`race:${lobbyId}`).emit('race:state', {
+    roomId: lobbyId,
+    phase: lobby.phase,
+    seed: lobby.seed,
+    round: lobby.round,
+    maxRounds: 3,
+    isPrivate: Boolean(lobby.isPrivate),
+    hostUsername: lobby.hostUsername || undefined,
+    players: [...lobby.players.values()],
+    wager: lobby.wager,
+  });
+}
+
+function broadcastWorldState(roomId: OpenWorldRoomId) {
+  const inRoom = [...worldPlayers.values()].filter(p => p.roomId === roomId);
+  io.to(`world:${roomId}`).emit('world:state', inRoom);
+}
+
+function getTradeForSocket(socketId: string): ServerTradeState | undefined {
+  for (const t of activeTrades.values()) {
+    if (t.socketA === socketId || t.socketB === socketId) return t;
+  }
+  return undefined;
+}
+
+function cancelTradesForSocket(socketId: string, reason: string) {
+  for (const [id, inv] of pendingTradeInvites.entries()) {
+    if (inv.fromSocketId === socketId || inv.toSocketId === socketId) {
+      pendingTradeInvites.delete(id);
+      io.to(inv.fromSocketId).emit('trade:closed', { reason });
+      io.to(inv.toSocketId).emit('trade:closed', { reason });
+    }
+  }
+  for (const [id, tr] of activeTrades.entries()) {
+    if (tr.socketA === socketId || tr.socketB === socketId) {
+      activeTrades.delete(id);
+      io.to(tr.socketA).emit('trade:closed', { reason });
+      io.to(tr.socketB).emit('trade:closed', { reason });
+    }
+  }
+}
+
+function emitTradeSession(tr: ServerTradeState) {
+  const payload: ActiveTradeSession = {
+    tradeId: tr.tradeId,
+    a: tr.a,
+    b: tr.b,
+  };
+  io.to(tr.socketA).emit('trade:state', payload);
+  io.to(tr.socketB).emit('trade:state', payload);
+}
+
+const RACE_POINTS_BY_RANK = [10, 6, 4, 3, 2, 1];
+
+function checkAndFinalizeRaceRound(lobbyId: RaceLobbyId) {
+  const lobby = raceLobbies.get(lobbyId);
+  if (!lobby || lobby.phase !== 'running') return;
+  const aliveCount = [...lobby.players.values()].filter(x => x.alive).length;
+  if (aliveCount > 0) return;
+
+  lobby.maxRounds = 3;
+  // Determine round finish placement (highest round distance wins placement #1 -> #N)
+  const roundOrder = [...lobby.players.values()].sort((a, b) => Math.floor(b.score) - Math.floor(a.score));
+  roundOrder.forEach((p, idx) => {
+    const place = idx + 1;
+    const pts = RACE_POINTS_BY_RANK[idx] ?? 1;
+    p.roundScores[lobby.round - 1] = Math.floor(p.score);
+    p.roundPlacements[lobby.round - 1] = place;
+    p.roundPoints[lobby.round - 1] = pts;
+    p.totalScore = p.roundScores.reduce((acc, v) => acc + (v || 0), 0);
+    p.totalPoints = p.roundPoints.reduce((acc, v) => acc + (v || 0), 0);
+  });
+
+  // Overall 3-round standing sorted by totalPoints descending, tie-breaker totalScore meters
+  const ranked = [...lobby.players.values()].sort(
+    (a, b) => b.totalPoints - a.totalPoints || b.totalScore - a.totalScore || b.score - a.score,
+  );
+  const standings = ranked.map((r, i) => ({
+    rank: i + 1,
+    username: r.username,
+    score: r.totalScore,
+    totalPoints: r.totalPoints,
+    lastRoundScore: Math.floor(r.score),
+    lastRoundPlacement: r.roundPlacements[lobby.round - 1] || i + 1,
+    lastRoundPoints: r.roundPoints[lobby.round - 1] || 0,
+    roundScores: [...r.roundScores],
+    roundPlacements: [...r.roundPlacements],
+    roundPoints: [...r.roundPoints],
+    id: r.id,
+    skin: r.skin,
+    equipped: r.equipped,
+    dog: r.dog,
+    prizeGold: lobby.round >= 3 ? ([100, 50, 25, 0][i] ?? 0) : 0,
+  }));
+
+  if (lobby.roundTimer) {
+    clearTimeout(lobby.roundTimer);
+    lobby.roundTimer = null;
+  }
+
+  if (lobby.round < 3) {
+    const finishedRound = lobby.round;
+    lobby.round += 1;
+    lobby.phase = 'intermission';
+    lobby.seed = Math.floor(Math.random() * 999999);
+    io.to(`race:${lobbyId}`).emit('race:round_end', {
+      finishedRound,
+      nextRound: lobby.round,
+      maxRounds: 3,
+      countdownSec: 4,
+      seed: lobby.seed,
+      standings,
+    });
+    broadcastRaceState(lobbyId);
+
+    lobby.roundTimer = setTimeout(() => {
+      const cur = raceLobbies.get(lobbyId);
+      if (!cur || cur.phase !== 'intermission' || cur.players.size === 0) return;
+      cur.phase = 'countdown';
+      io.to(`race:${lobbyId}`).emit('race:round_countdown', {
+        round: cur.round,
+        maxRounds: 3,
+        seed: cur.seed,
+        countdownSec: 3,
+      });
+      broadcastRaceState(lobbyId);
+
+      cur.roundTimer = setTimeout(() => {
+        const active = raceLobbies.get(lobbyId);
+        if (!active || active.phase !== 'countdown' || active.players.size === 0) return;
+        active.phase = 'running';
+        for (const pl of active.players.values()) {
+          pl.alive = true;
+          pl.score = 0;
+          pl.y = 0;
+          pl.vy = 0;
+          pl.flipAngle = 0;
+          pl.pxOffset = 0;
+          pl.sliding = false;
+        }
+        io.to(`race:${lobbyId}`).emit('race:round_start', {
+          round: active.round,
+          maxRounds: 3,
+          seed: active.seed,
+        });
+        broadcastRaceState(lobbyId);
+      }, 3000);
+    }, 4000);
+    return;
+  }
+
+  // Final round completed -> 10s podium ceremony & rewards decided by 3-Round Points!
+  const podiumUpdated = store.awardRacePodium(
+    standings.map(s => ({ rank: s.rank, username: s.username, score: s.totalPoints })),
+  );
+  for (const [uname, entry] of Object.entries(podiumUpdated)) {
+    pushUpdatedUserToSockets(uname, entry.user);
+  }
+
+  let wagerWinnerName: string | undefined;
+  let wagerPotGold = 0;
+  let wagerPotBlue = 0;
+  let wagerPotItems = 0;
+
+  if (lobby.wager && lobby.wager.participants.length >= 2) {
+    const wagerUserSet = new Set(lobby.wager.participants.map(wp => wp.username.toLowerCase()));
+    const topWagerRunner = standings.find(s => wagerUserSet.has(s.username.toLowerCase())) || standings[0];
+    if (topWagerRunner) {
+      wagerWinnerName = topWagerRunner.username;
+      wagerPotGold = lobby.wager.participants.reduce((s, wp) => s + wp.gold, 0);
+      wagerPotBlue = lobby.wager.participants.reduce((s, wp) => s + wp.blue, 0);
+      wagerPotItems = lobby.wager.participants.reduce((s, wp) => s + wp.items.length, 0);
+
+      const escrowRes = store.resolveEscrowWinner(
+        wagerWinnerName,
+        lobby.wager.participants.map(wp => ({
+          username: wp.username,
+          items: wp.items,
+          gold: wp.gold,
+          blue: wp.blue,
+        })),
+        'wager',
+        getRaceLobbyDisplay(lobbyId, lobby),
+      );
+      if ('updatedUsers' in escrowRes && escrowRes.updatedUsers) {
+        for (const [uname, pubUser] of Object.entries(escrowRes.updatedUsers)) {
+          pushUpdatedUserToSockets(uname, pubUser);
+        }
+        pushRaceSystemChat(
+          lobbyId,
+          `🏆 ${wagerWinnerName} WON THE WAGER POT (${topWagerRunner.totalPoints} pts — ${wagerPotGold}🪙 ${wagerPotBlue}💎 ${wagerPotItems} items)!`,
+        );
+      }
+    }
+  }
+  lobby.wager = null;
+  lobby.phase = 'podium';
+
+  const winner = ranked[0];
+  const fullRaceStakes: string[] = [];
+  if (wagerPotGold > 0) fullRaceStakes.push(`${wagerPotGold} Gold`);
+  if (wagerPotBlue > 0) fullRaceStakes.push(`${wagerPotBlue} Blue`);
+  if (wagerPotItems > 0) fullRaceStakes.push(`${wagerPotItems} item(s)`);
+  store.recordGameLog({
+    gameType: 'race',
+    roomOrTable: getRaceLobbyDisplay(lobbyId, lobby),
+    players: standings.map(s => s.username),
+    winnerUsername: winner?.username || null,
+    loserUsernames: standings.slice(1).map(s => s.username),
+    placements: standings.map(s => ({ username: s.username, rank: s.rank, score: s.totalPoints })),
+    stakesText: fullRaceStakes.length > 0 ? fullRaceStakes.join(' · ') : 'Podium Prizes (100/50/25g)',
+    potGold: wagerPotGold,
+    potBlue: wagerPotBlue,
+    potItemsCount: wagerPotItems,
+    summary: `3-Round Race won by ${winner?.username || 'Runner'} (${winner?.totalPoints || 0} pts / ${winner?.totalScore || 0}m)`,
+  });
+
+  io.to(`race:${lobbyId}`).emit('race:finish', {
+    soloPractice: false,
+    podiumDurationSec: 10,
+    maxRounds: 3,
+    winnerId: winner?.id,
+    winnerName: winner?.username,
+    wagerWinnerName,
+    wagerPotGold,
+    wagerPotBlue,
+    wagerPotItems,
+    standings,
+  });
+  broadcastRaceState(lobbyId);
+
+  lobby.roundTimer = setTimeout(() => {
+    const cur = raceLobbies.get(lobbyId);
+    if (!cur || cur.phase !== 'podium') return;
+    cur.phase = 'lobby';
+    cur.round = 1;
+    cur.maxRounds = 3;
+    for (const pl of cur.players.values()) {
+      pl.ready = false;
+      pl.alive = true;
+      pl.score = 0;
+      pl.roundScores = [];
+      pl.totalScore = 0;
+      pl.roundPlacements = [];
+      pl.roundPoints = [];
+      pl.totalPoints = 0;
+    }
+    io.to(`race:${lobbyId}`).emit('race:podium_end');
+    broadcastRaceState(lobbyId);
+  }, 10000);
+}
+
+function startRaceCountdown(lobbyId: RaceLobbyId) {
+  const lobby = raceLobbies.get(lobbyId);
+  if (!lobby || lobby.phase !== 'lobby') return;
+  if (lobby.players.size < 2) {
+    io.to(`race:${lobbyId}`).emit('race:error', {
+      message: 'Multiplayer requires at least 2 runners (2–4 players) to start!',
+    });
+    return;
+  }
+  if (lobby.wager && lobby.wager.participants.length < 2) {
+    io.to(`race:${lobbyId}`).emit('race:error', {
+      message: 'A Wager Match requires at least 2 wagered runners to start!',
+    });
+    return;
+  }
+  if (lobby.wager) {
+    lobby.wager.started = true;
+  }
+  if (lobby.roundTimer) {
+    clearTimeout(lobby.roundTimer);
+    lobby.roundTimer = null;
+  }
+  lobby.phase = 'countdown';
+  lobby.round = 1;
+  lobby.maxRounds = 3;
+  lobby.seed = Math.floor(Math.random() * 999999);
+  for (const p of lobby.players.values()) {
+    p.alive = true;
+    p.score = 0;
+    p.roundScores = [];
+    p.totalScore = 0;
+    p.roundPlacements = [];
+    p.roundPoints = [];
+    p.totalPoints = 0;
+    p.y = 0;
+    p.vy = 0;
+    p.flipAngle = 0;
+    p.pxOffset = 0;
+    p.sliding = false;
+  }
+  broadcastRaceState(lobbyId);
+  if (lobby.countdownTimer) clearTimeout(lobby.countdownTimer);
+  lobby.countdownTimer = setTimeout(() => {
+    lobby.countdownTimer = null;
+    if (lobby.phase !== 'countdown') return;
+    lobby.phase = 'running';
+    broadcastRaceState(lobbyId);
+    checkAndFinalizeRaceRound(lobbyId);
+  }, 2850);
+}
+
+// 10-minute active playtime loyalty reward (+20 Gold every 600 seconds)
+setInterval(() => {
+  const seen = new Set<string>();
+  for (const uname of onlineUsers.values()) {
+    const low = uname.toLowerCase();
+    if (seen.has(low)) continue;
+    seen.add(low);
+    const nextSec = (onlinePlaytimeSeconds.get(low) || 0) + 10;
+    if (nextSec >= 600) {
+      onlinePlaytimeSeconds.set(low, nextSec - 600);
+      const rewardedUser = store.grantPlaytimeReward(uname, 20);
+      if (rewardedUser) {
+        pushUpdatedUserToSockets(uname, rewardedUser);
+        for (const sid of findSocketsByUsername(uname)) {
+          io.to(sid).emit('playtime:reward', {
+            gold: 20,
+            message: '+20 Gold · 10-Min Online Reward!',
+          });
+        }
+      }
+    } else {
+      onlinePlaytimeSeconds.set(low, nextSec);
+    }
+  }
+}, 10_000);
+
+io.on('connection', socket => {
+  socket.emit('catalog:sync', store.getCatalogSync());
+
+  socket.on('auth', async (token: string) => {
+    const clientIp = getSocketIp(socket);
+    const ipBan = store.isIpBanned(clientIp);
+    if (ipBan) {
+      socket.emit('system:kicked', {
+        reason: `Your IP address is banned (${ipBan.reason || 'Suspended'}).`,
+      });
+      setTimeout(() => socket.disconnect(true), 200);
+      return;
+    }
+
+    const u = await store.userByTokenAsync(token);
+    if (!u) return;
+
+    // Single-session lock: allow reload with same token, block different tab/device logins
+    const existingSids = findSocketsByUsername(u.username);
+    for (const exSid of existingSids) {
+      if (exSid === socket.id) continue;
+      const exTok = socketSessionTokens.get(exSid);
+      if (exTok && exTok === token) {
+        // Same session token (tab reload reconnect race) — cleanly retire stale socket
+        const exSock = io.sockets.sockets.get(exSid);
+        onlineUsers.delete(exSid);
+        socketSessionTokens.delete(exSid);
+        socketIps.delete(exSid);
+        if (exSock) exSock.disconnect(true);
+      } else {
+        // Different session — block duplicate simultaneous login
+        socket.emit('system:kicked', {
+          reason: 'This account is already signed in on another tab or device!',
+        });
+        setTimeout(() => socket.disconnect(true), 200);
+        return;
+      }
+    }
+
+    if (clientIp && clientIp !== 'unknown') {
+      socketIps.set(socket.id, clientIp);
+      store.recordUserIp(u.username, clientIp);
+    }
+    (socket as typeof socket & { username?: string }).username = u.username;
+    socketSessionTokens.set(socket.id, token);
+    socket.join('lobby');
+    onlineUsers.set(socket.id, u.username);
+    io.to('lobby').emit('online', {
+      count: onlineUsers.size,
+      players: [...onlineUsers.values()],
+    });
+    socket.emit('catalog:sync', store.getCatalogSync());
+    socket.emit('rooms:counts', getRoomCounts());
+    for (const fName of u.friends || []) {
+      for (const fSid of findSocketsByUsername(fName)) {
+        io.to(fSid).emit('friends:updated');
+      }
+    }
+  });
+
+  // ===== ADMIN LIVE OFFER SPECTATING & CHAT =====
+  socket.on('admin:auth', async (payload: { adminToken?: string }) => {
+    const tok = String(payload?.adminToken || '');
+    const admin = await store.adminByTokenAsync(tok);
+    const u = !admin ? await store.userByTokenAsync(tok) : null;
+    if (!admin && !isStaffRank(u?.rank)) {
+      socket.emit('admin:auth_error', { message: 'Invalid admin token' });
+      return;
+    }
+    const extSock = socket as typeof socket & { isAdminSocket?: boolean; adminActorName?: string };
+    extSock.isAdminSocket = Boolean(admin?.isMaster || isSuperStaffRank(admin?.rank || u?.rank) || hasStaffPermission(admin || u, 'admin_panel'));
+    extSock.adminActorName = admin?.actor || u?.username || 'ADMIN';
+    socket.join('admin:monitors');
+    socket.emit('admin:auth_ok');
+    socket.emit('admin:bots_state', botsEngine.getAdminBotsPayload());
+  });
+
+  socket.on('admin:spectate_offer', (payload: { offerId?: string }) => {
+    const isAdm = (socket as typeof socket & { isAdminSocket?: boolean }).isAdminSocket;
+    const uname = (socket as typeof socket & { username?: string }).username;
+    const u = uname ? store.userByUsername(uname) : null;
+    if (!isAdm && !isStaffRank(u?.rank)) return;
+    const offerId = String(payload?.offerId || '');
+    const offer = marketOffers.get(offerId);
+    if (!offer) {
+      socket.emit('market:error', { message: 'Offer is no longer active.' });
+      return;
+    }
+    socket.join(`spectate:${offerId}`);
+    socket.emit('market:offer_sync', toPublicOffer(offer));
+  });
+
+  socket.on('admin:leave_spectate', (payload: { offerId?: string }) => {
+    const offerId = String(payload?.offerId || '');
+    if (offerId) socket.leave(`spectate:${offerId}`);
+  });
+
+  socket.on('admin:offer_chat', (payload: { offerId?: string; text?: string }) => {
+    const isAdm = (socket as typeof socket & { isAdminSocket?: boolean }).isAdminSocket;
+    const uname = (socket as typeof socket & { username?: string }).username;
+    const u = uname ? store.userByUsername(uname) : null;
+    if (!isAdm && !isStaffRank(u?.rank)) return;
+
+    const offerId = String(payload?.offerId || '');
+    const offer = marketOffers.get(offerId);
+    if (!offer) return;
+    const clean = String(payload?.text || '').trim().slice(0, 180);
+    if (!clean) return;
+
+    const msg: OfferChatMessage = {
+      id: crypto.randomBytes(6).toString('hex'),
+      username: u?.username || (socket as typeof socket & { adminActorName?: string }).adminActorName || 'ADMIN',
+      playerId: u?.playerId,
+      text: clean,
+      isAdmin: true,
+      ts: Date.now(),
+    };
+    offer.chat.push(msg);
+    if (offer.chat.length > 50) offer.chat.shift();
+    emitOfferSync(offer);
+  });
+
+  // ===== OFFER-BASED MARKETPLACE =====
+  socket.on('market:join', (payload?: { sectorId?: MarketplaceSectorId; token?: string }) => {
+    let uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname && payload?.token) {
+      const authU = store.userByToken(String(payload.token));
+      if (authU) {
+        uname = authU.username;
+        (socket as typeof socket & { username?: string }).username = authU.username;
+        socket.join('lobby');
+        onlineUsers.set(socket.id, authU.username);
+        io.to('lobby').emit('online', {
+          count: onlineUsers.size,
+          players: [...onlineUsers.values()],
+        });
+      }
+    }
+    if (!uname) return;
+    const u = store.userByUsername(uname);
+    if (!u) return;
+
+    const sectorId = normalizeMarketSector(payload?.sectorId);
+    if (store.isRoomLocked(sectorId) && !isStaffRank(u.rank)) {
+      socket.emit('market:error', { message: `${MARKET_SECTOR_DISPLAY[sectorId]} is locked by an Administrator.` });
+      socket.emit('room:locked_kick', { roomId: sectorId });
+      return;
+    }
+    if (store.isUserBannedFromRoom(sectorId, u.username) && !isStaffRank(u.rank)) {
+      socket.emit('market:error', { message: `You are banned from ${MARKET_SECTOR_DISPLAY[sectorId]}.` });
+      socket.emit('room:locked_kick', { roomId: sectorId });
+      return;
+    }
+
+    const prev = marketTraders.get(socket.id);
+    if (prev && prev.sectorId !== sectorId) {
+      removeTraderFromMarketplace(socket.id);
+    }
+
+    const pub = toPublicUser(u);
+    socket.join(`market:${sectorId}`);
+    marketTraders.set(socket.id, {
+      socketId: socket.id,
+      username: pub.username,
+      playerId: pub.playerId,
+      skin: pub.skin,
+      equipped: pub.equipped,
+      dog: pub.dog.equipped,
+      rank: pub.rank,
+      level: pub.level,
+      hideInventory: pub.hideInventory,
+      sectorId,
+    });
+
+    socket.emit('market:chat_history', marketChatHistory.get(sectorId) || []);
+    broadcastMarketSector(sectorId);
+    broadcastRoomCounts();
+  });
+
+  socket.on('market:admin_moderate', (payload: { targetUsername?: string; action?: 'mute' | 'kick' }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    const isAdminSock = (socket as typeof socket & { isAdminSocket?: boolean }).isAdminSocket;
+    const adminUser = uname ? store.userByUsername(uname) : null;
+    if (!isAdminSock && !isStaffRank(adminUser?.rank)) return;
+
+    const action = payload?.action;
+    if (action !== 'mute' && action !== 'kick') return;
+    if (!isAdminSock && adminUser && !hasStaffPermission(adminUser, action)) {
+      socket.emit('market:error', { message: `You lack the "${action}" permission.` });
+      return;
+    }
+
+    const targetRaw = String(payload?.targetUsername || '').trim();
+    if (!targetRaw) return;
+    const targetUser = store.resolvePlayer(targetRaw);
+    if (targetUser && isSuperStaffRank(targetUser.rank) && !isAdminSock && !isSuperStaffRank(adminUser?.rank)) {
+      socket.emit('market:error', { message: 'Only Owner/Developer can moderate senior staff.' });
+      return;
+    }
+    const targetName = targetUser?.username || targetRaw;
+
+    if (action === 'mute') {
+      const res = store.toggleMute(targetName);
+      if ('user' in res && res.user) {
+        pushUpdatedUserToSockets(targetName, res.user);
+        socket.emit('market:error', {
+          message: `${targetName} is now ${res.muted ? 'MUTED' : 'UNMUTED'}.`,
+        });
+      }
+    } else if (action === 'kick') {
+      for (const sid of findSocketsByUsername(targetName)) {
+        io.to(sid).emit('market:error', { message: 'Removed from Marketplace by Staff.' });
+        io.to(sid).emit('room:locked_kick', { roomId: 'marketplace' });
+        removeTraderFromMarketplace(sid);
+      }
+    }
+  });
+
+  socket.on('market:leave', () => {
+    removeTraderFromMarketplace(socket.id);
+  });
+
+  socket.on('market:chat', (payload: { text?: string }) => {
+    const trader = marketTraders.get(socket.id);
+    if (!trader) return;
+    const u = store.userByUsername(trader.username);
+    if (!u) return;
+    const raw = String(payload?.text || '').trim().slice(0, 220);
+    if (!raw) return;
+
+    if (raw.startsWith('/')) {
+      const cmdRes = executeSlashCommand(
+        raw,
+        {
+          actor: { username: u.username, rank: u.rank, adminPermissions: u.adminPermissions },
+          source: 'market',
+        },
+        serverCommandActions,
+      );
+      if (cmdRes.handled) {
+        if (cmdRes.feedback) {
+          socket.emit('market:chat', {
+            id: crypto.randomBytes(6).toString('hex'),
+            username: 'SYSTEM',
+            text: cmdRes.feedback,
+            isSystem: true,
+            ts: Date.now(),
+          } satisfies MarketplaceChatMessage);
+        }
+        return;
+      }
+    }
+
+    const spamCheck = checkSpamAndMute(socket, trader.username);
+    if (spamCheck.blocked) {
+      socket.emit('market:chat', {
+        id: crypto.randomBytes(6).toString('hex'),
+        username: 'SYSTEM',
+        text: spamCheck.reason || 'Chat blocked.',
+        isSystem: true,
+        ts: Date.now(),
+      } satisfies MarketplaceChatMessage);
+      return;
+    }
+
+    const msg: MarketplaceChatMessage = {
+      id: crypto.randomBytes(6).toString('hex'),
+      username: trader.username,
+      playerId: u.playerId,
+      rank: u.rank,
+      text: raw.slice(0, 160),
+      isAdmin: isStaffRank(u.rank),
+      ts: Date.now(),
+    };
+    const arr = marketChatHistory.get(trader.sectorId) || [];
+    arr.push(msg);
+    if (arr.length > 60) arr.shift();
+    marketChatHistory.set(trader.sectorId, arr);
+    io.to(`market:${trader.sectorId}`).emit('market:chat', msg);
+    botsEngine.onMarketSectorChat(trader.sectorId, trader.username, msg.text);
+  });
+
+  socket.on(
+    'market:post_offer',
+    (payload: {
+      category?: OfferCategory;
+      note?: string;
+      item?: TradeItemRef;
+      items?: TradeItemRef[];
+      gold?: number;
+      blue?: number;
+    }) => {
+      const trader = marketTraders.get(socket.id);
+      if (!trader) return;
+      const u = store.userByUsername(trader.username);
+      if (!u) return;
+      const hasActive = [...marketOffers.values()].some(
+        o => o.makerSocketId === socket.id || o.makerUsername.toLowerCase() === trader.username.toLowerCase(),
+      );
+      if (hasActive) {
+        socket.emit('market:error', { message: 'You already have an active offer. Close it before posting another.' });
+        return;
+      }
+      const rawItems = Array.isArray(payload?.items) && payload.items.length > 0
+        ? payload.items
+        : payload?.item
+          ? [payload.item]
+          : [];
+      if (rawItems.length === 0 || !rawItems[0].id || !rawItems[0].kind) {
+        socket.emit('market:error', { message: 'Select an owned item to offer.' });
+        return;
+      }
+      const check = store.validateUserItemForOffer(trader.username, rawItems, payload.gold || 0, payload.blue || 0);
+      if ('error' in check) {
+        socket.emit('market:error', { message: check.error });
+        return;
+      }
+
+      const category: OfferCategory = VALID_OFFER_CATEGORIES.includes(payload.category as OfferCategory)
+        ? (payload.category as OfferCategory)
+        : 'normal';
+
+      const offerId = `off_${crypto.randomBytes(5).toString('hex')}`;
+      const qtyLabel = rawItems.length > 1 ? ` ×${rawItems.length}` : '';
+      const offer: ServerMarketOffer = {
+        offerId,
+        sectorId: trader.sectorId,
+        category,
+        note: String(payload.note || '').trim().slice(0, 72),
+        makerSocketId: socket.id,
+        makerUsername: trader.username,
+        makerSkin: u.skin,
+        makerRank: u.rank,
+        makerItem: rawItems[0],
+        makerItems: rawItems,
+        makerGold: check.gold,
+        makerBlue: check.blue,
+        buyerSocketId: null,
+        buyerUsername: null,
+        buyerSkin: null,
+        buyerItems: [],
+        buyerGold: 0,
+        buyerBlue: 0,
+        buyerLocked: false,
+        chat: [
+          {
+            id: crypto.randomBytes(5).toString('hex'),
+            username: 'SYSTEM',
+            text: `${trader.username} posted "${rawItems[0].name}${qtyLabel}" for trade.`,
+            isSystem: true,
+            ts: Date.now(),
+          },
+        ],
+        createdAt: Date.now(),
+      };
+      marketOffers.set(offerId, offer);
+      broadcastMarketSector(trader.sectorId);
+      socket.emit('market:offer_created', toPublicOffer(offer));
+      botsEngine.onMarketOfferCreated(offerId);
+    },
+  );
+
+  socket.on('market:cancel_offer', (payload: { offerId?: string }) => {
+    const offerId = String(payload?.offerId || '');
+    const offer = marketOffers.get(offerId);
+    if (!offer || offer.makerSocketId !== socket.id) return;
+    if (offer.buyerSocketId) {
+      io.to(offer.buyerSocketId).emit('market:offer_kicked', {
+        offerId,
+        reason: `${offer.makerUsername} cancelled the offer.`,
+      });
+    }
+    io.to(`spectate:${offerId}`).emit('market:offer_kicked', {
+      offerId,
+      reason: 'Offer was cancelled by maker.',
+    });
+    marketOffers.delete(offerId);
+    broadcastMarketSector(offer.sectorId);
+  });
+
+  socket.on('market:enter_offer', (payload: { offerId?: string }) => {
+    const trader = marketTraders.get(socket.id);
+    if (!trader) return;
+    const u = store.userByUsername(trader.username);
+    if (!u) return;
+    const offerId = String(payload?.offerId || '');
+    const offer = marketOffers.get(offerId);
+    if (!offer) {
+      socket.emit('market:error', { message: 'This offer is no longer available.' });
+      return;
+    }
+    if (offer.makerSocketId === socket.id) {
+      socket.emit('market:offer_sync', toPublicOffer(offer));
+      return;
+    }
+    if (offer.buyerSocketId && offer.buyerSocketId !== socket.id) {
+      socket.emit('market:error', { message: `${offer.buyerUsername} is currently negotiating this offer.` });
+      return;
+    }
+
+    offer.buyerSocketId = socket.id;
+    offer.buyerUsername = trader.username;
+    offer.buyerSkin = u.skin;
+    offer.buyerItems = [];
+    offer.buyerGold = 0;
+    offer.buyerBlue = 0;
+    offer.buyerLocked = false;
+    offer.chat.push({
+      id: crypto.randomBytes(5).toString('hex'),
+      username: 'SYSTEM',
+      text: `🤝 ${trader.username} entered the offer.`,
+      isSystem: true,
+      ts: Date.now(),
+    });
+    if (offer.chat.length > 50) offer.chat.shift();
+
+    emitOfferSync(offer);
+    broadcastMarketSector(offer.sectorId);
+    botsEngine.onMarketOfferUpdated(offerId);
+  });
+
+  socket.on('market:leave_offer', (payload: { offerId?: string }) => {
+    const offerId = String(payload?.offerId || '');
+    const offer = marketOffers.get(offerId);
+    if (!offer || offer.buyerSocketId !== socket.id) return;
+    const leftName = offer.buyerUsername || 'Buyer';
+
+    offer.buyerSocketId = null;
+    offer.buyerUsername = null;
+    offer.buyerSkin = null;
+    offer.buyerItems = [];
+    offer.buyerGold = 0;
+    offer.buyerBlue = 0;
+    offer.buyerLocked = false;
+    offer.chat.push({
+      id: crypto.randomBytes(5).toString('hex'),
+      username: 'SYSTEM',
+      text: `🚪 ${leftName} left the offer.`,
+      isSystem: true,
+      ts: Date.now(),
+    });
+    if (offer.chat.length > 50) offer.chat.shift();
+
+    socket.emit('market:offer_kicked', { offerId, reason: 'You left the offer.' });
+    emitOfferSync(offer);
+    broadcastMarketSector(offer.sectorId);
+  });
+
+  socket.on('market:kick_buyer', (payload: { offerId?: string }) => {
+    const offerId = String(payload?.offerId || '');
+    const offer = marketOffers.get(offerId);
+    if (!offer || offer.makerSocketId !== socket.id || !offer.buyerSocketId) return;
+    const kickedSid = offer.buyerSocketId;
+    const kickedName = offer.buyerUsername || 'Buyer';
+
+    offer.buyerSocketId = null;
+    offer.buyerUsername = null;
+    offer.buyerSkin = null;
+    offer.buyerItems = [];
+    offer.buyerGold = 0;
+    offer.buyerBlue = 0;
+    offer.buyerLocked = false;
+    offer.chat.push({
+      id: crypto.randomBytes(5).toString('hex'),
+      username: 'SYSTEM',
+      text: `⛔ ${kickedName} was kicked from the offer by ${offer.makerUsername}.`,
+      isSystem: true,
+      ts: Date.now(),
+    });
+    if (offer.chat.length > 50) offer.chat.shift();
+
+    io.to(kickedSid).emit('market:offer_kicked', {
+      offerId,
+      reason: `You were kicked from ${offer.makerUsername}'s offer.`,
+    });
+    emitOfferSync(offer);
+    broadcastMarketSector(offer.sectorId);
+  });
+
+  socket.on(
+    'market:propose',
+    (payload: { offerId?: string; items?: TradeItemRef[]; gold?: number; blue?: number }) => {
+      const offerId = String(payload?.offerId || '');
+      const offer = marketOffers.get(offerId);
+      if (!offer || offer.buyerSocketId !== socket.id || !offer.buyerUsername) return;
+      if (offer.buyerLocked) {
+        socket.emit('market:error', { message: 'Wait for the offer maker to UNLOCK before editing.' });
+        return;
+      }
+      const check = store.validateEscrowStake(
+        offer.buyerUsername,
+        payload.items || [],
+        payload.gold || 0,
+        payload.blue || 0,
+      );
+      if ('error' in check) {
+        socket.emit('market:error', { message: check.error });
+        return;
+      }
+      offer.buyerItems = check.items;
+      offer.buyerGold = check.gold;
+      offer.buyerBlue = check.blue;
+      emitOfferSync(offer);
+      botsEngine.onMarketOfferUpdated(offerId);
+    },
+  );
+
+  socket.on('market:lock', (payload: { offerId?: string }) => {
+    const offerId = String(payload?.offerId || '');
+    const offer = marketOffers.get(offerId);
+    if (!offer || offer.buyerSocketId !== socket.id || !offer.buyerUsername) return;
+    if (offer.buyerItems.length === 0 && offer.buyerGold === 0 && offer.buyerBlue === 0) {
+      socket.emit('market:error', { message: 'Add at least 1 item or coin before locking!' });
+      return;
+    }
+    offer.buyerLocked = true;
+    offer.chat.push({
+      id: crypto.randomBytes(5).toString('hex'),
+      username: 'SYSTEM',
+      text: `🔒 ${offer.buyerUsername} LOCKED their proposal! Maker can now ACCEPT, UNLOCK, or KICK.`,
+      isSystem: true,
+      ts: Date.now(),
+    });
+    if (offer.chat.length > 50) offer.chat.shift();
+    emitOfferSync(offer);
+    broadcastMarketSector(offer.sectorId);
+    botsEngine.onMarketOfferUpdated(offerId);
+  });
+
+  socket.on('market:unlock', (payload: { offerId?: string }) => {
+    const offerId = String(payload?.offerId || '');
+    const offer = marketOffers.get(offerId);
+    if (!offer || offer.makerSocketId !== socket.id || !offer.buyerUsername) return;
+    offer.buyerLocked = false;
+    offer.chat.push({
+      id: crypto.randomBytes(5).toString('hex'),
+      username: 'SYSTEM',
+      text: `🔓 ${offer.makerUsername} unlocked ${offer.buyerUsername}'s proposal for changes.`,
+      isSystem: true,
+      ts: Date.now(),
+    });
+    if (offer.chat.length > 50) offer.chat.shift();
+    emitOfferSync(offer);
+    broadcastMarketSector(offer.sectorId);
+  });
+
+  socket.on('market:accept', (payload: { offerId?: string }) => {
+    const offerId = String(payload?.offerId || '');
+    const offer = marketOffers.get(offerId);
+    if (!offer || offer.makerSocketId !== socket.id) return;
+    if (!offer.buyerSocketId || !offer.buyerUsername || !offer.buyerLocked) {
+      socket.emit('market:error', { message: 'The buyer must LOCK their proposal first!' });
+      return;
+    }
+
+    const makerList = offer.makerItems && offer.makerItems.length > 0 ? offer.makerItems : [offer.makerItem];
+    const result = store.executeAtomicTrade(
+      {
+        username: offer.makerUsername,
+        items: makerList,
+        gold: offer.makerGold,
+        blue: offer.makerBlue,
+        locked: true,
+        accepted: true,
+      },
+      {
+        username: offer.buyerUsername,
+        items: offer.buyerItems,
+        gold: offer.buyerGold,
+        blue: offer.buyerBlue,
+        locked: true,
+        accepted: true,
+      },
+      'marketplace',
+      offer.sectorId,
+    );
+
+    if ('error' in result) {
+      socket.emit('market:error', { message: result.error });
+      return;
+    }
+
+    marketOffers.delete(offerId);
+    pushUpdatedUserToSockets(result.userA.username, result.userA);
+    pushUpdatedUserToSockets(result.userB.username, result.userB);
+    syncUserIntoLiveWorld(result.userA.username);
+    syncUserIntoLiveWorld(result.userB.username);
+
+    io.to(offer.makerSocketId).emit('market:offer_completed', {
+      offerId,
+      withUsername: result.userB.username,
+      itemName: offer.makerItem.name,
+    });
+    io.to(offer.buyerSocketId).emit('market:offer_completed', {
+      offerId,
+      withUsername: result.userA.username,
+      itemName: offer.makerItem.name,
+    });
+    io.to(`spectate:${offerId}`).emit('market:offer_completed', {
+      offerId,
+      withUsername: `${result.userA.username} ↔ ${result.userB.username}`,
+      itemName: offer.makerItem.name,
+    });
+    broadcastMarketSector(offer.sectorId);
+    botsEngine.onMarketOfferCompleted(offerId, result.userB.username);
+  });
+
+  socket.on('market:offer_chat', (payload: { offerId?: string; text?: string }) => {
+    const offerId = String(payload?.offerId || '');
+    const offer = marketOffers.get(offerId);
+    if (!offer) return;
+    const uname = (socket as typeof socket & { username?: string }).username;
+    const isAdminSock = (socket as typeof socket & { isAdminSocket?: boolean }).isAdminSocket;
+    const u = uname ? store.userByUsername(uname) : null;
+
+    const isMaker = offer.makerSocketId === socket.id;
+    const isBuyer = offer.buyerSocketId === socket.id;
+    const isAdm = isAdminSock || isStaffRank(u?.rank);
+    if (!isMaker && !isBuyer && !isAdm) return;
+
+    const senderName = isAdminSock && !uname ? 'ADMIN' : uname || 'Trader';
+    if (!isAdm) {
+      const spam = checkSpamAndMute(socket, senderName);
+      if (spam.blocked) {
+        socket.emit('market:error', { message: spam.reason || 'Chat blocked.' });
+        return;
+      }
+    }
+
+    const clean = String(payload?.text || '').trim().slice(0, 180);
+    if (!clean) return;
+
+    const msg: OfferChatMessage = {
+      id: crypto.randomBytes(5).toString('hex'),
+      username: senderName,
+      playerId: u?.playerId,
+      text: clean,
+      isAdmin: isAdm,
+      ts: Date.now(),
+    };
+    offer.chat.push(msg);
+    if (offer.chat.length > 50) offer.chat.shift();
+    emitOfferSync(offer);
+    botsEngine.onMarketOfferChat(offerId, senderName, clean);
+  });
+
+  // ===== OPEN WORLD TRADING ROOMS =====
+  socket.on('world:join', (payload?: { roomId?: OpenWorldRoomId }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const u = store.userByUsername(uname);
+    if (!u) return;
+
+    const prev = worldPlayers.get(socket.id);
+    if (prev) {
+      socket.leave(`world:${prev.roomId}`);
+      removeSocketFromCoinFlip(socket.id, prev.roomId);
+      releaseAtmLockForSocket(socket.id);
+      refundBallRacePlayerIfLobby(prev.roomId, prev.username);
+      worldPlayers.delete(socket.id);
+      broadcastWorldState(prev.roomId);
+    }
+
+    const roomId = normalizeWorldRoom(payload?.roomId);
+    if (!isStaffRank(u.rank)) {
+      if (store.isRoomLocked(roomId)) {
+        socket.emit('world:error', { message: `${WORLD_ROOM_DISPLAY[roomId]} is currently locked by an administrator.` });
+        socket.emit('room:locked_kick', { roomId });
+        return;
+      }
+      if (store.isUserBannedFromRoom(roomId, u.username)) {
+        socket.emit('world:error', { message: `You are banned from entering ${WORLD_ROOM_DISPLAY[roomId]}.` });
+        socket.emit('room:locked_kick', { roomId });
+        return;
+      }
+    }
+    const pub = toPublicUser(u);
+    socket.join(`world:${roomId}`);
+
+    const spawnX = roomId.startsWith('casino') ? CASINO_STATIONS.spawn.x : MARKET_STATIONS.spawn.x;
+    const spawnY = roomId.startsWith('casino') ? CASINO_STATIONS.spawn.y : MARKET_STATIONS.spawn.y;
+    const jitterX = Number((spawnX + (Math.random() - 0.5) * 2.0).toFixed(2));
+    const jitterY = Number((spawnY + (Math.random() - 0.5) * 1.8).toFixed(2));
+
+    worldPlayers.set(socket.id, {
+      id: socket.id,
+      username: pub.username,
+      playerId: pub.playerId,
+      rank: pub.rank,
+      trustPoints: pub.trustPoints,
+      scamPoints: pub.scamPoints,
+      avatarFrame: pub.avatarFrame || 'classic',
+      roomId,
+      x: jitterX,
+      y: jitterY,
+      targetX: jitterX,
+      targetY: jitterY,
+      skin: pub.skin,
+      equipped: pub.equipped,
+      dog: pub.dog.equipped,
+      dogName: pub.dog.name,
+      showingItem: null,
+      sittingAt: null,
+      emote: null,
+      chatBubble: null,
+      drunkLevel: pub.drunkLevel || 0,
+      drunkUpdatedAt: pub.drunkUpdatedAt || 0,
+      drinkKind: null,
+      drinkingUntil: null,
+    });
+    broadcastWorldState(roomId);
+    broadcastRoomCounts();
+    socket.emit('world:config', getWorldConfigPayload());
+    socket.emit('atm:status', getAtmStatusPayload(roomId));
+    socket.emit('world:minirace_sync', getOrIdleBallRace(roomId));
+    if (roomId === 'casino-a' || roomId === 'casino-b') {
+      const cf = casinoCoinFlipRooms.get(roomId);
+      if (cf) {
+        socket.emit('coinflip:sync', { tables: cf.tables, history: cf.history });
+      }
+    }
+  });
+
+  socket.on('atm:acquire', () => {
+    const wp = worldPlayers.get(socket.id);
+    if (!wp) return;
+    const u = store.userByUsername(wp.username);
+    if (!isStaffRank(u?.rank) && store.isWorldStationLocked('bank')) {
+      socket.emit('world:error', { message: 'The Bank ATM Vault is temporarily locked by an Administrator.' });
+      return;
+    }
+    if (wp.sittingAt) {
+      socket.emit('world:error', { message: 'Stand up from your seat or table before using the ATM!' });
+      return;
+    }
+    const cur = getAtmStatusPayload(wp.roomId);
+    const lock = roomAtmLocks.get(wp.roomId);
+    if (cur.busy && lock && lock.socketId !== socket.id) {
+      socket.emit('atm:acquired', { ok: false, occupiedBy: lock.username });
+      return;
+    }
+    const now = Date.now();
+    roomAtmLocks.set(wp.roomId, {
+      socketId: socket.id,
+      username: wp.username,
+      state: 'pin',
+      updatedAt: now,
+      pulseTs: now,
+    });
+    socket.emit('atm:acquired', { ok: true });
+    io.to(`world:${wp.roomId}`).emit('atm:status', getAtmStatusPayload(wp.roomId));
+  });
+
+  socket.on('atm:pulse', (payload?: { state?: 'pin' | 'active' }) => {
+    const wp = worldPlayers.get(socket.id);
+    if (!wp) return;
+    const lock = roomAtmLocks.get(wp.roomId);
+    if (!lock || lock.socketId !== socket.id) return;
+    const now = Date.now();
+    lock.updatedAt = now;
+    lock.pulseTs = now;
+    if (payload?.state === 'pin' || payload?.state === 'active') {
+      lock.state = payload.state;
+    }
+    roomAtmLocks.set(wp.roomId, lock);
+    io.to(`world:${wp.roomId}`).emit('atm:status', getAtmStatusPayload(wp.roomId));
+  });
+
+  socket.on('atm:release', () => {
+    releaseAtmLockForSocket(socket.id);
+  });
+
+  socket.on('world:leave', () => {
+    const wp = worldPlayers.get(socket.id);
+    if (!wp) return;
+    socket.leave(`world:${wp.roomId}`);
+    removeSocketFromCoinFlip(socket.id, wp.roomId);
+    releaseAtmLockForSocket(socket.id);
+    refundBallRacePlayerIfLobby(wp.roomId, wp.username);
+    worldPlayers.delete(socket.id);
+    cancelTradesForSocket(socket.id, 'Player left the room.');
+    broadcastWorldState(wp.roomId);
+    broadcastRoomCounts();
+  });
+
+  socket.on('world:move', (pos: { x: number; y: number; targetX?: number; targetY?: number }) => {
+    const wp = worldPlayers.get(socket.id);
+    if (!wp) return;
+    const dims = getRoomDimensionsForId(wp.roomId);
+    const maxCols = dims.cols - 0.4;
+    const maxRows = dims.rows - 0.4;
+    wp.x = Math.max(0.4, Math.min(maxCols, Number(pos?.x) || wp.x));
+    wp.y = Math.max(0.4, Math.min(maxRows, Number(pos?.y) || wp.y));
+    wp.targetX = Math.max(0.4, Math.min(maxCols, Number(pos?.targetX ?? wp.x)));
+    wp.targetY = Math.max(0.4, Math.min(maxRows, Number(pos?.targetY ?? wp.y)));
+    wp.sittingAt = null;
+    removeSocketFromCoinFlip(socket.id, wp.roomId);
+    socket.to(`world:${wp.roomId}`).emit('world:player_moved', {
+      id: wp.id,
+      x: wp.x,
+      y: wp.y,
+      targetX: wp.targetX,
+      targetY: wp.targetY,
+      sittingAt: null,
+    });
+  });
+
+  socket.on('world:sit', (seat: { seatId: string | null; x: number; y: number }) => {
+    const wp = worldPlayers.get(socket.id);
+    if (!wp) return;
+    const requestedSeatId = seat?.seatId ? String(seat.seatId).trim() : null;
+    if (requestedSeatId) {
+      if (requestedSeatId.startsWith('bar') || requestedSeatId.startsWith('cbar')) {
+        const u = store.userByUsername(wp.username);
+        if (!isStaffRank(u?.rank) && store.isWorldStationLocked('bar')) {
+          socket.emit('world:error', { message: 'The Happy Hour Bar is currently locked by an Administrator.' });
+          return;
+        }
+      }
+      for (const [otherSid, other] of worldPlayers.entries()) {
+        if (otherSid !== socket.id && other.roomId === wp.roomId && other.sittingAt === requestedSeatId) {
+          socket.emit('world:error', { message: `That seat is already occupied by ${other.username}!` });
+          return;
+        }
+      }
+      removeSocketFromCoinFlip(socket.id, wp.roomId);
+    }
+    const dims = getRoomDimensionsForId(wp.roomId);
+    const maxCols = dims.cols - 0.4;
+    const maxRows = dims.rows - 0.4;
+    wp.sittingAt = requestedSeatId;
+    if (requestedSeatId) {
+      wp.x = Math.max(0.4, Math.min(maxCols, Number(seat.x) || wp.x));
+      wp.y = Math.max(0.4, Math.min(maxRows, Number(seat.y) || wp.y));
+      wp.targetX = wp.x;
+      wp.targetY = wp.y;
+    }
+    broadcastWorldState(wp.roomId);
+  });
+
+  socket.on('world:show_item', (item: TradeItemRef | null) => {
+    const wp = worldPlayers.get(socket.id);
+    if (!wp) return;
+    wp.showingItem = item && item.id ? item : null;
+    broadcastWorldState(wp.roomId);
+  });
+
+  socket.on('world:emote', (emoji: string) => {
+    const wp = worldPlayers.get(socket.id);
+    if (!wp) return;
+    wp.emote = String(emoji || '').slice(0, 6);
+    io.to(`world:${wp.roomId}`).emit('world:player_emote', { id: wp.id, emote: wp.emote });
+  });
+
+  socket.on('world:chat', (msg: { text: string; channel?: 'public' | 'table'; tableId?: string }) => {
+    const wp = worldPlayers.get(socket.id);
+    if (!wp) return;
+    const u = store.userByUsername(wp.username);
+    if (!u) return;
+    const raw = String(msg?.text || '').trim().slice(0, 220);
+    if (!raw) return;
+
+    if (raw.startsWith('/')) {
+      const cmdRes = executeSlashCommand(
+        raw,
+        {
+          actor: { username: u.username, rank: u.rank, adminPermissions: u.adminPermissions },
+          source: 'world',
+          worldRoomId: wp.roomId,
+        },
+        serverCommandActions,
+      );
+      if (cmdRes.handled) {
+        if (cmdRes.feedback) {
+          socket.emit('world:chat', {
+            id: crypto.randomBytes(6).toString('hex'),
+            username: 'SYSTEM',
+            text: cmdRes.feedback,
+            channel: 'system',
+            ts: Date.now(),
+          } satisfies WorldChatMessage);
+        }
+        return;
+      }
+    }
+
+    const spamCheck = checkSpamAndMute(socket, wp.username);
+    if (spamCheck.blocked) {
+      socket.emit('world:chat', {
+        id: crypto.randomBytes(6).toString('hex'),
+        username: 'SYSTEM',
+        text: spamCheck.reason || 'You are muted.',
+        channel: 'system',
+        ts: Date.now(),
+      } satisfies WorldChatMessage);
+      return;
+    }
+
+    const chatPayload: WorldChatMessage = {
+      id: crypto.randomBytes(6).toString('hex'),
+      username: wp.username,
+      playerId: u.playerId,
+      rank: u.rank,
+      text: raw.slice(0, 140),
+      channel: msg?.channel === 'table' ? 'table' : 'public',
+      tableId: msg?.tableId,
+      ts: Date.now(),
+    };
+    io.to(`world:${wp.roomId}`).emit('world:chat', chatPayload);
+  });
+
+  // ===== CASINO 2-PLAYER COINFLIP TABLES =====
+  socket.on('coinflip:sit', (payload: { tableId: string; side: 'heads' | 'tails'; x: number; y: number }) => {
+    const wp = worldPlayers.get(socket.id);
+    if (!wp || (!wp.roomId.startsWith('casino'))) return;
+    const u = store.userByUsername(wp.username);
+    if (!isStaffRank(u?.rank) && store.isWorldStationLocked('coinflip')) {
+      socket.emit('coinflip:error', { message: 'Casino CoinFlip Tables are locked by an Administrator.' });
+      return;
+    }
+    const cf = casinoCoinFlipRooms.get(wp.roomId);
+    if (!cf) return;
+    const table = cf.tables.find(t => t.tableId === payload?.tableId);
+    if (!table || table.flipping) return;
+
+    const sideKey = payload.side === 'tails' ? 'tails' : 'heads';
+    if (table[sideKey].socketId && table[sideKey].socketId !== socket.id) {
+      socket.emit('coinflip:error', { message: 'That stool is already occupied!' });
+      return;
+    }
+
+    removeSocketFromCoinFlip(socket.id, wp.roomId);
+
+    table[sideKey] = {
+      socketId: socket.id,
+      username: wp.username,
+      items: [],
+      gold: 0,
+      blue: 0,
+      accepted: false,
+    };
+    wp.sittingAt = `${table.tableId}:${sideKey}`;
+    wp.x = Number(payload.x) || wp.x;
+    wp.y = Number(payload.y) || wp.y;
+    wp.targetX = wp.x;
+    wp.targetY = wp.y;
+    broadcastWorldState(wp.roomId);
+    broadcastCoinFlipRoom(wp.roomId);
+  });
+
+  socket.on('coinflip:spectate', (payload: { tableId?: string }) => {
+    const wp = worldPlayers.get(socket.id);
+    if (!wp || !wp.roomId.startsWith('casino')) return;
+    const u = store.userByUsername(wp.username);
+    if (!u || !isStaffRank(u.rank)) {
+      socket.emit('coinflip:error', { message: 'Only staff members can spectate CoinFlip tables.' });
+      return;
+    }
+    const cf = casinoCoinFlipRooms.get(wp.roomId);
+    const table = cf?.tables.find(t => t.tableId === payload?.tableId);
+    if (!table) {
+      socket.emit('coinflip:error', { message: 'Table not found.' });
+      return;
+    }
+    socket.emit('coinflip:spectating', { tableId: table.tableId });
+  });
+
+  socket.on('coinflip:leave', () => {
+    const wp = worldPlayers.get(socket.id);
+    if (!wp) return;
+    wp.sittingAt = null;
+    removeSocketFromCoinFlip(socket.id, wp.roomId);
+    broadcastWorldState(wp.roomId);
+  });
+
+  socket.on(
+    'coinflip:update',
+    (payload: { tableId: string; items: TradeItemRef[]; gold: number; blue: number }) => {
+      const wp = worldPlayers.get(socket.id);
+      if (!wp) return;
+      const cf = casinoCoinFlipRooms.get(wp.roomId);
+      if (!cf) return;
+      const table = cf.tables.find(t => t.tableId === payload?.tableId);
+      if (!table || table.flipping) return;
+
+      const side =
+        table.heads.socketId === socket.id
+          ? table.heads
+          : table.tails.socketId === socket.id
+            ? table.tails
+            : null;
+      if (!side || !side.username) return;
+
+      const check = store.validateEscrowStake(side.username, payload.items, payload.gold, payload.blue);
+      if ('error' in check) {
+        socket.emit('coinflip:error', { message: check.error });
+        return;
+      }
+
+      side.items = check.items;
+      side.gold = check.gold;
+      side.blue = check.blue;
+      table.heads.accepted = false;
+      table.tails.accepted = false;
+      broadcastCoinFlipRoom(wp.roomId);
+    },
+  );
+
+  socket.on('coinflip:accept', (payload: { tableId: string }) => {
+    const wp = worldPlayers.get(socket.id);
+    if (!wp) return;
+    const cf = casinoCoinFlipRooms.get(wp.roomId);
+    if (!cf) return;
+    const table = cf.tables.find(t => t.tableId === payload?.tableId);
+    if (!table || table.flipping) return;
+    if (!table.heads.username || !table.tails.username) {
+      socket.emit('coinflip:error', { message: 'Wait for another player to sit on the other stool!' });
+      return;
+    }
+
+    const totalPot =
+      table.heads.gold +
+      table.tails.gold +
+      table.heads.blue +
+      table.tails.blue +
+      table.heads.items.length +
+      table.tails.items.length;
+    if (totalPot <= 0) {
+      socket.emit('coinflip:error', { message: 'Add at least 1 Coin or Item to the table first!' });
+      return;
+    }
+
+    if (table.heads.socketId === socket.id) table.heads.accepted = true;
+    else if (table.tails.socketId === socket.id) table.tails.accepted = true;
+    else return;
+
+    if (table.heads.accepted && table.tails.accepted) {
+      table.flipping = true;
+      const roomId = wp.roomId;
+      broadcastCoinFlipRoom(roomId);
+
+      setTimeout(() => {
+        const currentCf = casinoCoinFlipRooms.get(roomId);
+        const curTable = currentCf?.tables.find(t => t.tableId === table.tableId);
+        if (!curTable) return;
+
+        curTable.flipping = false;
+        if (!curTable.heads.username || !curTable.tails.username) {
+          curTable.heads.accepted = false;
+          curTable.tails.accepted = false;
+          broadcastCoinFlipRoom(roomId);
+          return;
+        }
+
+        const flipSide: 'heads' | 'tails' = Math.random() < 0.5 ? 'heads' : 'tails';
+        const winnerUsername = flipSide === 'heads' ? curTable.heads.username : curTable.tails.username;
+        const result = store.resolveEscrowWinner(
+          winnerUsername,
+          [
+            {
+              username: curTable.heads.username,
+              items: curTable.heads.items,
+              gold: curTable.heads.gold,
+              blue: curTable.heads.blue,
+            },
+            {
+              username: curTable.tails.username,
+              items: curTable.tails.items,
+              gold: curTable.tails.gold,
+              blue: curTable.tails.blue,
+            },
+          ],
+          'coinflip',
+          WORLD_ROOM_DISPLAY[roomId] || roomId,
+        );
+
+        if ('error' in result) {
+          if (curTable.heads.socketId) io.to(curTable.heads.socketId).emit('coinflip:error', { message: result.error });
+          if (curTable.tails.socketId) io.to(curTable.tails.socketId).emit('coinflip:error', { message: result.error });
+        } else {
+          for (const [uname, pubUser] of Object.entries(result.updatedUsers)) {
+            pushUpdatedUserToSockets(uname, pubUser);
+            syncUserIntoLiveWorld(uname);
+          }
+          curTable.lastResult = flipSide;
+          curTable.lastWinner = winnerUsername;
+          currentCf!.history.unshift(flipSide === 'heads' ? 'H' : 'T');
+          if (currentCf!.history.length > 20) currentCf!.history.length = 20;
+
+          const eventPayload = {
+            tableId: curTable.tableId,
+            result: flipSide,
+            winnerUsername,
+            potGold: curTable.heads.gold + curTable.tails.gold,
+            potBlue: curTable.heads.blue + curTable.tails.blue,
+            potItemsCount: curTable.heads.items.length + curTable.tails.items.length,
+          };
+          io.to(`world:${roomId}`).emit('coinflip:result', eventPayload);
+        }
+
+        // Clear table stakes while keeping players seated for another round
+        curTable.heads = { ...createEmptySide(), socketId: curTable.heads.socketId, username: curTable.heads.username };
+        curTable.tails = { ...createEmptySide(), socketId: curTable.tails.socketId, username: curTable.tails.username };
+        broadcastCoinFlipRoom(roomId);
+      }, 2200);
+    } else {
+      broadcastCoinFlipRoom(wp.roomId);
+    }
+  });
+
+  // ===== REAL-TIME PLAYER-TO-PLAYER TRADING =====
+  socket.on('trade:request', (payload: { targetSocketId: string }) => {
+    const requester = worldPlayers.get(socket.id);
+    const target = worldPlayers.get(payload?.targetSocketId);
+    if (!requester || !target || requester.id === target.id || requester.roomId !== target.roomId) return;
+
+    if (getTradeForSocket(socket.id)) {
+      socket.emit('trade:error', { message: 'Finish your current trade first.' });
+      return;
+    }
+    if (getTradeForSocket(target.id)) {
+      socket.emit('trade:error', { message: `${target.username} is currently busy in another trade.` });
+      return;
+    }
+
+    const tradeId = crypto.randomBytes(8).toString('hex');
+    pendingTradeInvites.set(tradeId, {
+      tradeId,
+      fromSocketId: requester.id,
+      fromUsername: requester.username,
+      toSocketId: target.id,
+      toUsername: target.username,
+      createdAt: Date.now(),
+    });
+
+    io.to(target.id).emit('trade:incoming', {
+      tradeId,
+      fromUsername: requester.username,
+      fromSkin: requester.skin,
+    });
+    socket.emit('trade:sent', { tradeId, toUsername: target.username });
+  });
+
+  socket.on('trade:invite_friend', (payload: { targetUsername: string }) => {
+    const fromUname = (socket as typeof socket & { username?: string }).username;
+    if (!fromUname) return;
+    const fromUser = store.userByUsername(fromUname);
+    if (!fromUser) return;
+    const targetName = String(payload?.targetUsername || '').trim();
+    const targetSockets = findSocketsByUsername(targetName);
+    if (targetSockets.length === 0) {
+      socket.emit('trade:error', { message: `${targetName || 'Friend'} is currently offline.` });
+      return;
+    }
+    const targetSid = targetSockets[0];
+    if (targetSid === socket.id) return;
+    if (getTradeForSocket(socket.id)) {
+      socket.emit('trade:error', { message: 'Finish your current trade first.' });
+      return;
+    }
+    if (getTradeForSocket(targetSid)) {
+      socket.emit('trade:error', { message: `${targetName} is currently busy in another trade.` });
+      return;
+    }
+
+    const tradeId = crypto.randomBytes(8).toString('hex');
+    pendingTradeInvites.set(tradeId, {
+      tradeId,
+      fromSocketId: socket.id,
+      fromUsername: fromUser.username,
+      toSocketId: targetSid,
+      toUsername: onlineUsers.get(targetSid) || targetName,
+      createdAt: Date.now(),
+    });
+    io.to(targetSid).emit('trade:incoming', {
+      tradeId,
+      fromUsername: fromUser.username,
+      fromSkin: fromUser.skin,
+    });
+    socket.emit('trade:sent', { tradeId, toUsername: targetName });
+  });
+
+  socket.on('trade:respond', (payload: { tradeId: string; accept: boolean }) => {
+    const invite = pendingTradeInvites.get(payload?.tradeId);
+    if (!invite || invite.toSocketId !== socket.id) return;
+    pendingTradeInvites.delete(invite.tradeId);
+
+    if (!payload.accept) {
+      io.to(invite.fromSocketId).emit('trade:closed', { reason: `${invite.toUsername} declined the trade.` });
+      return;
+    }
+
+    if (getTradeForSocket(invite.fromSocketId) || getTradeForSocket(invite.toSocketId)) {
+      io.to(invite.fromSocketId).emit('trade:closed', { reason: 'One of the players is already in a trade.' });
+      io.to(invite.toSocketId).emit('trade:closed', { reason: 'One of the players is already in a trade.' });
+      return;
+    }
+
+    const tr: ServerTradeState = {
+      tradeId: invite.tradeId,
+      socketA: invite.fromSocketId,
+      socketB: invite.toSocketId,
+      a: {
+        username: invite.fromUsername,
+        items: [],
+        gold: 0,
+        blue: 0,
+        locked: false,
+        accepted: false,
+      },
+      b: {
+        username: invite.toUsername,
+        items: [],
+        gold: 0,
+        blue: 0,
+        locked: false,
+        accepted: false,
+      },
+    };
+    activeTrades.set(tr.tradeId, tr);
+    emitTradeSession(tr);
+  });
+
+  socket.on(
+    'trade:update',
+    (payload: { tradeId: string; items: TradeItemRef[]; gold: number; blue: number }) => {
+      const tr = activeTrades.get(payload?.tradeId);
+      if (!tr) return;
+      const side = tr.socketA === socket.id ? tr.a : tr.socketB === socket.id ? tr.b : null;
+      if (!side) return;
+
+      const u = store.userByUsername(side.username);
+      if (!u) return;
+
+      const safeItems = Array.isArray(payload.items) ? payload.items.slice(0, 6) : [];
+      side.items = safeItems;
+      side.gold = Math.max(0, Math.min(u.gold, Math.floor(Number(payload.gold) || 0)));
+      side.blue = Math.max(0, Math.min(u.blue, Math.floor(Number(payload.blue) || 0)));
+
+      tr.a.locked = false;
+      tr.a.accepted = false;
+      tr.b.locked = false;
+      tr.b.accepted = false;
+
+      emitTradeSession(tr);
+    },
+  );
+
+  socket.on('trade:lock', (payload: { tradeId: string; locked: boolean }) => {
+    const tr = activeTrades.get(payload?.tradeId);
+    if (!tr) return;
+    const side = tr.socketA === socket.id ? tr.a : tr.socketB === socket.id ? tr.b : null;
+    if (!side) return;
+    side.locked = Boolean(payload.locked);
+    if (!side.locked) {
+      tr.a.accepted = false;
+      tr.b.accepted = false;
+    }
+    emitTradeSession(tr);
+  });
+
+  socket.on('trade:accept', (payload: { tradeId: string }) => {
+    const tr = activeTrades.get(payload?.tradeId);
+    if (!tr) return;
+    if (!tr.a.locked || !tr.b.locked) {
+      socket.emit('trade:error', { message: 'Both players must lock the trade first!' });
+      return;
+    }
+    const side = tr.socketA === socket.id ? tr.a : tr.socketB === socket.id ? tr.b : null;
+    if (!side) return;
+    side.accepted = true;
+
+    if (tr.a.accepted && tr.b.accepted) {
+      const result = store.executeAtomicTrade(tr.a, tr.b);
+      activeTrades.delete(tr.tradeId);
+      if ('error' in result) {
+        io.to(tr.socketA).emit('trade:closed', { reason: `Trade failed: ${result.error}` });
+        io.to(tr.socketB).emit('trade:closed', { reason: `Trade failed: ${result.error}` });
+        return;
+      }
+      io.to(tr.socketA).emit('user:sync', result.userA);
+      io.to(tr.socketB).emit('user:sync', result.userB);
+      syncUserIntoLiveWorld(result.userA.username);
+      syncUserIntoLiveWorld(result.userB.username);
+      io.to(tr.socketA).emit('trade:completed', { withUsername: result.userB.username });
+      io.to(tr.socketB).emit('trade:completed', { withUsername: result.userA.username });
+    } else {
+      emitTradeSession(tr);
+    }
+  });
+
+  socket.on('trade:cancel', (payload: { tradeId?: string }) => {
+    if (payload?.tradeId && activeTrades.has(payload.tradeId)) {
+      const tr = activeTrades.get(payload.tradeId)!;
+      if (tr.socketA === socket.id || tr.socketB === socket.id) {
+        activeTrades.delete(tr.tradeId);
+        const uname = tr.socketA === socket.id ? tr.a.username : tr.b.username;
+        io.to(tr.socketA).emit('trade:closed', { reason: `${uname} cancelled the trade.` });
+        io.to(tr.socketB).emit('trade:closed', { reason: `${uname} cancelled the trade.` });
+      }
+    } else {
+      cancelTradesForSocket(socket.id, 'Trade cancelled.');
+    }
+  });
+
+  // ===== PRIVATE RACE LOBBY INVITES =====
+  socket.on('race:private_create', () => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const roomId = `private-${crypto.randomBytes(3).toString('hex')}` as RaceLobbyId;
+    raceLobbies.set(roomId, {
+      phase: 'lobby',
+      seed: Math.floor(Math.random() * 999999),
+      round: 1,
+      maxRounds: 3,
+      countdownTimer: null,
+      roundTimer: null,
+      players: new Map<string, RacePlayer>(),
+      chat: [
+        {
+          id: crypto.randomBytes(6).toString('hex'),
+          username: 'SYSTEM',
+          text: `🔒 Private Race Lobby created by ${uname}. Invite up to 3 friends!`,
+          isSystem: true,
+          ts: Date.now(),
+        },
+      ],
+      wager: null,
+      isPrivate: true,
+      hostUsername: uname,
+      invitedUsernames: new Set([uname.toLowerCase()]),
+    });
+    socket.emit('race:private_created', { roomId });
+  });
+
+  socket.on('race:private_invite', (payload: { targetUsername: string; roomId?: RaceLobbyId }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const u = store.userByUsername(uname);
+    if (!u) return;
+
+    const targetRaw = String(payload?.targetUsername || '').trim();
+    const targetUser = store.userByUsername(targetRaw);
+    if (!targetUser || targetUser.banned) {
+      socket.emit('race:error', { message: `Player "${targetRaw}" not found.` });
+      return;
+    }
+    if (targetUser.username.toLowerCase() === uname.toLowerCase()) {
+      socket.emit('race:error', { message: 'You cannot invite yourself.' });
+      return;
+    }
+
+    const targetSockets = findSocketsByUsername(targetUser.username);
+    if (targetSockets.length === 0) {
+      socket.emit('race:error', { message: `${targetUser.username} is currently offline.` });
+      return;
+    }
+
+    const currentLobbyId = socketRaceLobby.get(socket.id);
+    let roomId: RaceLobbyId | undefined =
+      payload?.roomId && String(payload.roomId).startsWith('private-') && raceLobbies.has(payload.roomId)
+        ? payload.roomId
+        : currentLobbyId && String(currentLobbyId).startsWith('private-') && raceLobbies.has(currentLobbyId)
+          ? currentLobbyId
+          : undefined;
+
+    let createdNew = false;
+    if (!roomId) {
+      roomId = `private-${crypto.randomBytes(3).toString('hex')}` as RaceLobbyId;
+      raceLobbies.set(roomId, {
+        phase: 'lobby',
+        seed: Math.floor(Math.random() * 999999),
+        round: 1,
+        maxRounds: 3,
+        countdownTimer: null,
+        roundTimer: null,
+        players: new Map<string, RacePlayer>(),
+        chat: [
+          {
+            id: crypto.randomBytes(6).toString('hex'),
+            username: 'SYSTEM',
+            text: `🔒 Private Race Lobby hosted by ${uname}.`,
+            isSystem: true,
+            ts: Date.now(),
+          },
+        ],
+        wager: null,
+        isPrivate: true,
+        hostUsername: uname,
+        invitedUsernames: new Set([uname.toLowerCase()]),
+      });
+      createdNew = true;
+    }
+
+    const lobby = raceLobbies.get(roomId);
+    if (!lobby) return;
+    if (lobby.players.size >= 4) {
+      socket.emit('race:error', { message: 'Private race lobby is already full (4/4).' });
+      return;
+    }
+
+    if (!lobby.invitedUsernames) lobby.invitedUsernames = new Set([uname.toLowerCase()]);
+    lobby.invitedUsernames.add(targetUser.username.toLowerCase());
+    pushRaceSystemChat(roomId, `📩 ${uname} invited ${targetUser.username} to the private race.`);
+
+    const inviteId = crypto.randomBytes(6).toString('hex');
+    for (const tSid of targetSockets) {
+      io.to(tSid).emit('race:invite_incoming', {
+        inviteId,
+        roomId,
+        hostUsername: uname,
+        hostSkin: u.skin,
+        hostLevel: u.level || 1,
+      });
+    }
+
+    if (createdNew || currentLobbyId !== roomId) {
+      socket.emit('race:private_created', { roomId });
+    } else {
+      socket.emit('race:invite_sent', { targetUsername: targetUser.username });
+    }
+  });
+
+  socket.on('race:invite_decline', (payload: { roomId?: string; hostUsername?: string }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const host = String(payload?.hostUsername || '');
+    if (payload?.roomId && raceLobbies.has(payload.roomId as RaceLobbyId)) {
+      pushRaceSystemChat(payload.roomId as RaceLobbyId, `${uname} declined the race invite.`);
+    }
+    if (host) {
+      for (const hSid of findSocketsByUsername(host)) {
+        io.to(hSid).emit('race:invite_declined', { byUsername: uname });
+      }
+    }
+  });
+
+  // ===== MULTIPLAYER RUNNING LOBBIES (MAX 4 PLAYERS + CHATROOM + WAGER HOSTING) =====
+  socket.on('race:join', (payload?: { roomId?: RaceLobbyId }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const u = store.userByUsername(uname);
+    const pub = u ? toPublicUser(u) : null;
+
+    const rawRoom = String(payload?.roomId || '');
+    if (rawRoom.startsWith('private-') && !raceLobbies.has(rawRoom as RaceLobbyId)) {
+      socket.emit('race:error', { message: 'This private race lobby has closed or expired.' });
+      return;
+    }
+
+    const roomId = normalizeRaceLobby(payload?.roomId);
+    if (store.isRoomLocked(roomId) && !isStaffRank(u?.rank)) {
+      socket.emit('race:error', { message: `${getRaceLobbyDisplay(roomId)} is locked by an Administrator.` });
+      socket.emit('room:locked_kick', { roomId });
+      return;
+    }
+    if (store.isUserBannedFromRoom(roomId, uname) && !isStaffRank(u?.rank)) {
+      socket.emit('race:error', { message: `You are banned from ${getRaceLobbyDisplay(roomId)}.` });
+      socket.emit('room:locked_kick', { roomId });
+      return;
+    }
+
+    const lobby = raceLobbies.get(roomId)!;
+    if (lobby.isPrivate) {
+      const allowed =
+        lobby.hostUsername?.toLowerCase() === uname.toLowerCase() ||
+        lobby.invitedUsernames?.has(uname.toLowerCase()) ||
+        isStaffRank(u?.rank);
+      if (!allowed) {
+        socket.emit('race:error', { message: 'This is a Private Race Lobby. Ask the host for an invite!' });
+        return;
+      }
+    }
+
+    const prevLobbyId = socketRaceLobby.get(socket.id);
+    if (prevLobbyId && prevLobbyId !== roomId) {
+      socket.leave(`race:${prevLobbyId}`);
+      removeFromRaceLobby(socket.id);
+    }
+
+    if (lobby.players.size >= 4 && !lobby.players.has(socket.id)) {
+      socket.emit('race:error', { message: `${getRaceLobbyDisplay(roomId, lobby)} is full (4/4 runners max).` });
+      return;
+    }
+
+    socket.join(`race:${roomId}`);
+    socketRaceLobby.set(socket.id, roomId);
+    lobby.players.set(socket.id, {
+      id: socket.id,
+      username: uname,
+      playerId: pub?.playerId,
+      skin: pub?.skin || 'ember',
+      equipped: pub?.equipped || {
+        head: 'none',
+        eyes: 'none',
+        mouth: 'none',
+        neck: 'none',
+        hands: 'none',
+        shoes: 'none',
+        wings: 'none',
+      },
+      dog: pub?.dog.equipped || 'none',
+      ready: false,
+      alive: true,
+      score: 0,
+      roundScores: [],
+      totalScore: 0,
+      roundPlacements: [],
+      roundPoints: [],
+      totalPoints: 0,
+      y: 0,
+      vy: 0,
+      frame: 0,
+      flipAngle: 0,
+      pxOffset: 0,
+      sliding: false,
+    });
+    socket.emit('race:chat_history', lobby.chat);
+    broadcastRaceState(roomId);
+    broadcastRoomCounts();
+  });
+
+  socket.on('race:leave', () => {
+    const lobbyId = socketRaceLobby.get(socket.id);
+    if (lobbyId) socket.leave(`race:${lobbyId}`);
+    removeFromRaceLobby(socket.id);
+  });
+
+  socket.on('race:chat', (payload: { text: string }) => {
+    const lobbyId = socketRaceLobby.get(socket.id);
+    if (!lobbyId) return;
+    const lobby = raceLobbies.get(lobbyId);
+    if (!lobby) return;
+    const p = lobby.players.get(socket.id);
+    if (!p) return;
+    const u = store.userByUsername(p.username);
+    if (!u) return;
+
+    const clean = String(payload?.text || '').trim().slice(0, 220);
+    if (!clean) return;
+
+    if (clean.startsWith('/')) {
+      const cmdRes = executeSlashCommand(
+        clean,
+        {
+          actor: { username: u.username, rank: u.rank, adminPermissions: u.adminPermissions },
+          source: 'race',
+          raceLobbyId: lobbyId,
+        },
+        serverCommandActions,
+      );
+      if (cmdRes.handled) {
+        if (cmdRes.feedback) {
+          socket.emit('race:chat', {
+            id: crypto.randomBytes(6).toString('hex'),
+            username: 'SYSTEM',
+            text: cmdRes.feedback,
+            ts: Date.now(),
+          } satisfies RaceChatMessage);
+        }
+        return;
+      }
+    }
+
+    const spam = checkSpamAndMute(socket, p.username);
+    if (spam.blocked) {
+      socket.emit('race:error', { message: spam.reason || 'You are muted.' });
+      return;
+    }
+
+    const msg: RaceChatMessage = {
+      id: crypto.randomBytes(6).toString('hex'),
+      username: p.username,
+      playerId: u.playerId,
+      rank: u.rank,
+      isAdmin: isStaffRank(u.rank),
+      text: clean.slice(0, 140),
+      ts: Date.now(),
+    };
+    lobby.chat.push(msg);
+    if (lobby.chat.length > 40) lobby.chat.shift();
+    io.to(`race:${lobbyId}`).emit('race:chat', msg);
+  });
+
+  socket.on('race:wager_host', (payload: { gold: number; blue: number; items: TradeItemRef[] }) => {
+    const lobbyId = socketRaceLobby.get(socket.id);
+    if (!lobbyId) return;
+    const lobby = raceLobbies.get(lobbyId);
+    const p = lobby?.players.get(socket.id);
+    if (!lobby || !p || lobby.phase !== 'lobby') return;
+    if (lobby.wager) {
+      socket.emit('race:error', { message: 'A Wager Match is already hosted in this lobby.' });
+      return;
+    }
+
+    const check = store.validateEscrowStake(p.username, payload?.items || [], payload?.gold || 0, payload?.blue || 0);
+    if ('error' in check) {
+      socket.emit('race:error', { message: check.error });
+      return;
+    }
+    if (check.gold + check.blue + check.items.length <= 0) {
+      socket.emit('race:error', { message: 'Stake at least 1 Coin or Item to host a Wager Match.' });
+      return;
+    }
+
+    lobby.wager = {
+      wagerId: crypto.randomBytes(6).toString('hex'),
+      hostUsername: p.username,
+      hostSocketId: socket.id,
+      started: false,
+      participants: [
+        {
+          socketId: socket.id,
+          username: p.username,
+          items: check.items,
+          gold: check.gold,
+          blue: check.blue,
+          locked: true,
+        },
+      ],
+    };
+    pushRaceSystemChat(
+      lobbyId,
+      `🎲 ${p.username} hosted a Wager Match (${check.gold}🪙 ${check.blue}💎 ${check.items.length} items)!`,
+    );
+    broadcastRaceState(lobbyId);
+  });
+
+  socket.on('race:wager_join', (payload: { gold: number; blue: number; items: TradeItemRef[] }) => {
+    const lobbyId = socketRaceLobby.get(socket.id);
+    if (!lobbyId) return;
+    const lobby = raceLobbies.get(lobbyId);
+    const p = lobby?.players.get(socket.id);
+    if (!lobby || !p || lobby.phase !== 'lobby' || !lobby.wager) return;
+
+    const check = store.validateEscrowStake(p.username, payload?.items || [], payload?.gold || 0, payload?.blue || 0);
+    if ('error' in check) {
+      socket.emit('race:error', { message: check.error });
+      return;
+    }
+    if (check.gold + check.blue + check.items.length <= 0) {
+      socket.emit('race:error', { message: 'Stake at least 1 Coin or Item to join the Wager Match.' });
+      return;
+    }
+
+    const existing = lobby.wager.participants.find(x => x.socketId === socket.id);
+    if (existing) {
+      existing.items = check.items;
+      existing.gold = check.gold;
+      existing.blue = check.blue;
+      existing.locked = true;
+    } else {
+      lobby.wager.participants.push({
+        socketId: socket.id,
+        username: p.username,
+        items: check.items,
+        gold: check.gold,
+        blue: check.blue,
+        locked: true,
+      });
+    }
+    pushRaceSystemChat(
+      lobbyId,
+      `🤝 ${p.username} joined the Wager Match (${check.gold}🪙 ${check.blue}💎 ${check.items.length} items)!`,
+    );
+    broadcastRaceState(lobbyId);
+  });
+
+  socket.on('race:wager_cancel', () => {
+    const lobbyId = socketRaceLobby.get(socket.id);
+    if (!lobbyId) return;
+    const lobby = raceLobbies.get(lobbyId);
+    const p = lobby?.players.get(socket.id);
+    if (!lobby || !lobby.wager || lobby.phase !== 'lobby') return;
+
+    if (lobby.wager.hostSocketId === socket.id) {
+      lobby.wager = null;
+      pushRaceSystemChat(lobbyId, `${p?.username || 'Host'} cancelled the Wager Match.`);
+    } else {
+      lobby.wager.participants = lobby.wager.participants.filter(x => x.socketId !== socket.id);
+      pushRaceSystemChat(lobbyId, `${p?.username || 'Runner'} left the Wager Match.`);
+    }
+    broadcastRaceState(lobbyId);
+  });
+
+  socket.on('race:ready', (ready: boolean) => {
+    const lobbyId = socketRaceLobby.get(socket.id);
+    if (!lobbyId) return;
+    const lobby = raceLobbies.get(lobbyId);
+    if (!lobby) return;
+    const p = lobby.players.get(socket.id);
+    if (!p) return;
+    p.ready = Boolean(ready);
+    broadcastRaceState(lobbyId);
+    const allReady = lobby.players.size >= 2 && [...lobby.players.values()].every(x => x.ready);
+    if (allReady && lobby.phase === 'lobby') {
+      if (lobby.wager && lobby.wager.participants.length < 2) return;
+      startRaceCountdown(lobbyId);
+    }
+  });
+
+  socket.on('race:start_now', () => {
+    const lobbyId = socketRaceLobby.get(socket.id);
+    if (!lobbyId) return;
+    const lobby = raceLobbies.get(lobbyId);
+    if (lobby && lobby.phase === 'lobby' && lobby.players.has(socket.id)) {
+      startRaceCountdown(lobbyId);
+    }
+  });
+
+  socket.on(
+    'race:pos',
+    (d: {
+      y: number;
+      vy: number;
+      score: number;
+      alive: boolean;
+      frame: number;
+      flipAngle?: number;
+      pxOffset?: number;
+      sliding?: boolean;
+    }) => {
+      const lobbyId = socketRaceLobby.get(socket.id);
+      if (!lobbyId) return;
+      const lobby = raceLobbies.get(lobbyId);
+      if (!lobby) return;
+      const p = lobby.players.get(socket.id);
+      if (!p) return;
+      p.y = Number(d.y) || 0;
+      p.vy = Number(d.vy) || 0;
+      p.score = Math.max(0, Number(d.score) || 0);
+      p.alive = Boolean(d.alive);
+      p.frame = Number(d.frame) || 0;
+      p.flipAngle = Number(d.flipAngle) || 0;
+      p.pxOffset = Math.max(-400, Math.min(900, Number(d.pxOffset) || 0));
+      p.sliding = Boolean(d.sliding);
+      if (p.alive) {
+        socket.to(`race:${lobbyId}`).volatile.emit('race:runner', p);
+      } else {
+        socket.to(`race:${lobbyId}`).emit('race:runner', p);
+        if (lobby.phase === 'running') {
+          checkAndFinalizeRaceRound(lobbyId);
+        }
+      }
+    },
+  );
+
+  // ===== 4-ROOM MINI-GAMES ARENA + INTERACTIVE PLAZA =====
+  socket.on('minigame:join_room', (payload?: { gameKind?: MiniGameKind }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const u = store.userByUsername(uname);
+    if (!u) return;
+
+    const gameKind = normalizeMiniGameKind(payload?.gameKind);
+    const lockRoomId = `minigame:${gameKind}`;
+    if (store.isRoomLocked(lockRoomId) && !isStaffRank(u.rank)) {
+      socket.emit('minigame:error', { message: `${MINIGAME_DISPLAY[gameKind]} is locked by an Administrator.` });
+      socket.emit('room:locked_kick', { roomId: lockRoomId });
+      return;
+    }
+    if (store.isUserBannedFromRoom(lockRoomId, u.username) && !isStaffRank(u.rank)) {
+      socket.emit('minigame:error', { message: `You are banned from ${MINIGAME_DISPLAY[gameKind]}.` });
+      socket.emit('room:locked_kick', { roomId: lockRoomId });
+      return;
+    }
+
+    const prevPlaza = miniGamePlazaPlayers.get(socket.id);
+    if (prevPlaza && prevPlaza.gameKind !== gameKind) {
+      leaveMiniGamePlaza(socket.id);
+      removeFromMiniGameTable(socket.id);
+    }
+
+    const pub = toPublicUser(u);
+    socket.join(`minigame:room:${gameKind}`);
+    miniGamePlazaPlayers.set(socket.id, {
+      socketId: socket.id,
+      username: pub.username,
+      playerId: pub.playerId,
+      rank: pub.rank,
+      skin: pub.skin,
+      equipped: pub.equipped,
+      dog: pub.dog.equipped,
+      x: 160 + Math.round(Math.random() * 440),
+      y: 0,
+      vy: 0,
+      dir: 1,
+      jumping: false,
+      flying: false,
+      gameKind,
+    });
+
+    socket.emit(
+      'minigame:tables',
+      [...miniGameTables.values()].filter(t => t.gameKind === gameKind).map(toMiniGameSummary),
+    );
+    socket.emit('minigame:room_chat_history', (miniGameRoomChats.get(gameKind) || []).slice(-50));
+    broadcastMiniGamePlaza(gameKind);
+    broadcastRoomCounts();
+  });
+
+  socket.on('minigame:leave_room', () => {
+    leaveMiniGamePlaza(socket.id);
+    removeFromMiniGameTable(socket.id);
+  });
+
+  socket.on(
+    'minigame:plaza_move',
+    (payload: { x?: number; y?: number; vy?: number; dir?: 1 | -1; jumping?: boolean; flying?: boolean; flipAngle?: number }) => {
+      const mp = miniGamePlazaPlayers.get(socket.id);
+      if (!mp) return;
+      const u = store.userByUsername(mp.username);
+      if (!u) return;
+
+      const isFlyingAdmin = isStaffRank(u.rank) && Boolean(payload?.flying);
+      mp.flying = isFlyingAdmin;
+      mp.x = isFlyingAdmin
+        ? Math.max(-700, Math.min(2600, Number(payload?.x) ?? mp.x))
+        : Math.max(24, Math.min(896, Number(payload?.x) || mp.x));
+      mp.y = isFlyingAdmin
+        ? Math.max(-600, Math.min(900, Number(payload?.y) ?? mp.y))
+        : Math.max(0, Math.min(240, Number(payload?.y) || 0));
+      mp.vy = Number(payload?.vy) || 0;
+      mp.dir = payload?.dir === -1 ? -1 : 1;
+      mp.jumping = Boolean(payload?.jumping);
+      mp.flipAngle = Number(payload?.flipAngle) || 0;
+      miniGamePlazaPlayers.set(socket.id, mp);
+      broadcastMiniGamePlaza(mp.gameKind);
+    },
+  );
+
+  socket.on('minigame:invite', (payload: { targetUsername?: string; gameKind?: MiniGameKind; tableId?: string }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const u = store.userByUsername(uname);
+    if (!u) return;
+    const targetName = String(payload?.targetUsername || '').trim();
+    if (!targetName || targetName.toLowerCase() === uname.toLowerCase()) return;
+    const gameKind = normalizeMiniGameKind(payload?.gameKind);
+
+    const botInvite = botsEngine.tryHandleMiniGameInvite(u.username, targetName, gameKind, payload?.tableId);
+    if (botInvite.handled) {
+      if (botInvite.error) {
+        socket.emit('minigame:error', { message: botInvite.error });
+      } else if (botInvite.message) {
+        socket.emit('minigame:public_chat', {
+          id: crypto.randomBytes(5).toString('hex'),
+          username: 'SYSTEM',
+          text: botInvite.message,
+          isSystem: true,
+          ts: Date.now(),
+        });
+      }
+      return;
+    }
+
+    const sids = findSocketsByUsername(targetName);
+    if (sids.length === 0) {
+      socket.emit('minigame:error', { message: `${targetName} is currently offline.` });
+      return;
+    }
+    const invitePayload: MiniGameInvitePayload = {
+      inviteId: crypto.randomBytes(5).toString('hex'),
+      fromUsername: u.username,
+      fromSkin: u.skin,
+      gameKind,
+      tableId: payload?.tableId,
+    };
+    for (const sid of sids) {
+      io.to(sid).emit('minigame:invite_incoming', invitePayload);
+    }
+  });
+
+  socket.on('minigame:create_table', (payload?: { title?: string; password?: string; gameKind?: MiniGameKind }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const u = store.userByUsername(uname);
+    if (!u) return;
+    const plazaP = miniGamePlazaPlayers.get(socket.id);
+    const gameKind = normalizeMiniGameKind(payload?.gameKind || plazaP?.gameKind);
+    const lockRoomId = `minigame:${gameKind}`;
+    if ((store.isRoomLocked(lockRoomId) || store.isUserBannedFromRoom(lockRoomId, u.username)) && !isStaffRank(u.rank)) {
+      socket.emit('minigame:error', { message: `Cannot create tables inside ${MINIGAME_DISPLAY[gameKind]}.` });
+      return;
+    }
+
+    removeFromMiniGameTable(socket.id);
+
+    const pub = toPublicUser(u);
+    const tableId = `mg_${crypto.randomBytes(4).toString('hex')}`;
+    const rawPass = String(payload?.password || '').trim().slice(0, 24);
+    const title = String(payload?.title || '').trim().slice(0, 28) || `${pub.username}'s Table`;
+    const table: ServerMiniGameTable = {
+      tableId,
+      gameKind,
+      title,
+      hostUsername: pub.username,
+      hasPassword: rawPass.length > 0,
+      password: rawPass || undefined,
+      status: 'open',
+      heads: {
+        socketId: socket.id,
+        username: pub.username,
+        playerId: pub.playerId,
+        skin: pub.skin,
+        equipped: pub.equipped,
+        dog: pub.dog.equipped,
+        items: [],
+        gold: 0,
+        blue: 0,
+        accepted: false,
+      },
+      tails: createEmptyMiniGameSide(),
+      flipping: false,
+      animStyle: 1,
+      lastResult: null,
+      lastWinner: null,
+      lastPotGold: 0,
+      lastPotBlue: 0,
+      lastPotItemsCount: 0,
+      playAgainPrompt: false,
+      playAgainReady: { heads: false, tails: false },
+      starterRole: 'heads',
+      matchNumber: 1,
+      spectatorCount: 0,
+      flipTimer: null,
+      tttBoard: null,
+      dabBoard: null,
+      millsBoard: null,
+      rpsBoard: null,
+      postMatchSummary: null,
+      chat: [
+        {
+          id: crypto.randomBytes(5).toString('hex'),
+          username: 'SYSTEM',
+          text: `${pub.username} opened a ${MINIGAME_DISPLAY[gameKind]} table${rawPass ? ' (Password Protected)' : ''}.`,
+          isSystem: true,
+          ts: Date.now(),
+        },
+      ],
+    };
+    miniGameTables.set(tableId, table);
+    socket.join(`minigame:table:${tableId}`);
+    socketMiniGameTable.set(socket.id, { tableId, role: 'heads' });
+    socket.emit('minigame:table_sync', toPublicMiniGameTable(table));
+    broadcastMiniGameTables(gameKind);
+  });
+
+  socket.on('minigame:join_table', (payload: { tableId?: string; password?: string }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const u = store.userByUsername(uname);
+    if (!u) return;
+    const table = miniGameTables.get(String(payload?.tableId || ''));
+    if (!table) {
+      socket.emit('minigame:error', { message: 'Table not found or already closed.' });
+      return;
+    }
+    const lockRoomId = `minigame:${table.gameKind}`;
+    if ((store.isRoomLocked(lockRoomId) || store.isUserBannedFromRoom(lockRoomId, u.username)) && !isStaffRank(u.rank)) {
+      socket.emit('minigame:error', { message: `Access denied for ${MINIGAME_DISPLAY[table.gameKind]}.` });
+      return;
+    }
+    if (table.status === 'playing' || table.flipping) {
+      socket.emit('minigame:error', { message: 'This table already has a game in progress.' });
+      return;
+    }
+    if (table.tails.socketId && table.tails.socketId !== socket.id) {
+      socket.emit('minigame:error', { message: 'This table is already full (2/2 players).' });
+      return;
+    }
+    if (table.hasPassword && table.password && String(payload?.password || '').trim() !== table.password && !isStaffRank(u.rank)) {
+      socket.emit('minigame:error', { message: 'Incorrect table password.' });
+      return;
+    }
+
+    removeFromMiniGameTable(socket.id);
+    const pub = toPublicUser(u);
+    table.tails = {
+      socketId: socket.id,
+      username: pub.username,
+      playerId: pub.playerId,
+      skin: pub.skin,
+      equipped: pub.equipped,
+      dog: pub.dog.equipped,
+      items: [],
+      gold: 0,
+      blue: 0,
+      accepted: false,
+    };
+    table.heads.accepted = false;
+    table.playAgainPrompt = false;
+    table.playAgainReady = { heads: false, tails: false };
+    table.chat.push({
+      id: crypto.randomBytes(5).toString('hex'),
+      username: 'SYSTEM',
+      text: `${pub.username} joined the table on Player 2!`,
+      isSystem: true,
+      ts: Date.now(),
+    });
+    if (table.chat.length > 50) table.chat.shift();
+    socket.join(`minigame:table:${table.tableId}`);
+    socketMiniGameTable.set(socket.id, { tableId: table.tableId, role: 'tails' });
+    syncMiniGameTable(table.tableId);
+    botsEngine.onMiniGameTableUpdated(table.tableId);
+  });
+
+  socket.on('minigame:spectate_table', (payload: { tableId?: string }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    const u = uname ? store.userByUsername(uname) : null;
+    if (!u || !isStaffRank(u.rank)) {
+      socket.emit('minigame:error', { message: 'Only Staff can spectate active tables.' });
+      return;
+    }
+    const table = miniGameTables.get(String(payload?.tableId || ''));
+    if (!table) {
+      socket.emit('minigame:error', { message: 'Table not found.' });
+      return;
+    }
+    removeFromMiniGameTable(socket.id);
+    socket.join(`minigame:table:${table.tableId}`);
+    socketMiniGameTable.set(socket.id, { tableId: table.tableId, role: 'spectator' });
+    syncMiniGameTable(table.tableId);
+  });
+
+  socket.on('minigame:leave_table', () => {
+    removeFromMiniGameTable(socket.id);
+  });
+
+  socket.on('minigame:public_chat', (payload: { text?: string; gameKind?: MiniGameKind }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const u = store.userByUsername(uname);
+    if (!u) return;
+    const raw = String(payload?.text || '').trim().slice(0, 220);
+    if (!raw) return;
+
+    const plazaP = miniGamePlazaPlayers.get(socket.id);
+    const gameKind = normalizeMiniGameKind(payload?.gameKind || plazaP?.gameKind);
+
+    if (raw.startsWith('/')) {
+      const cmdRes = executeSlashCommand(
+        raw,
+        {
+          actor: { username: u.username, rank: u.rank, adminPermissions: u.adminPermissions },
+          source: 'minigame_public',
+          miniGameKind: gameKind,
+        },
+        serverCommandActions,
+      );
+      if (cmdRes.handled) {
+        if (cmdRes.feedback) {
+          socket.emit('minigame:public_chat', {
+            id: crypto.randomBytes(5).toString('hex'),
+            username: 'SYSTEM',
+            isSystem: true,
+            text: cmdRes.feedback,
+            ts: Date.now(),
+          } satisfies MiniGameChatMessage);
+        }
+        return;
+      }
+    }
+
+    const membership = socketMiniGameTable.get(socket.id);
+    if (membership) {
+      const tbl = miniGameTables.get(membership.tableId);
+      if (tbl && tbl.heads.username && tbl.tails.username && membership.role !== 'spectator') {
+        socket.emit('minigame:error', { message: 'You are in a 2-player match — use Table Chat!' });
+        return;
+      }
+    }
+
+    const spam = checkSpamAndMute(socket, u.username);
+    if (spam.blocked) {
+      socket.emit('minigame:error', { message: spam.reason || 'Chat blocked.' });
+      return;
+    }
+
+    const msg: MiniGameChatMessage = {
+      id: crypto.randomBytes(5).toString('hex'),
+      username: u.username,
+      playerId: u.playerId,
+      rank: u.rank,
+      isAdmin: isStaffRank(u.rank),
+      text: raw.slice(0, 160),
+      ts: Date.now(),
+    };
+    const arr = miniGameRoomChats.get(gameKind) || [];
+    arr.push(msg);
+    if (arr.length > 50) arr.shift();
+    miniGameRoomChats.set(gameKind, arr);
+    io.to(`minigame:room:${gameKind}`).emit('minigame:public_chat', msg);
+  });
+
+  socket.on('minigame:table_chat', (payload: { tableId?: string; text?: string }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const u = store.userByUsername(uname);
+    if (!u) return;
+    const table = miniGameTables.get(String(payload?.tableId || ''));
+    if (!table) return;
+    const membership = socketMiniGameTable.get(socket.id);
+    if (!membership || membership.tableId !== table.tableId) return;
+
+    const raw = String(payload?.text || '').trim().slice(0, 220);
+    if (!raw) return;
+
+    if (raw.startsWith('/')) {
+      const cmdRes = executeSlashCommand(
+        raw,
+        {
+          actor: { username: u.username, rank: u.rank, adminPermissions: u.adminPermissions },
+          source: 'minigame_table',
+          miniGameTableId: table.tableId,
+          miniGameKind: table.gameKind,
+        },
+        serverCommandActions,
+      );
+      if (cmdRes.handled) {
+        if (cmdRes.feedback) {
+          socket.emit('minigame:error', { message: cmdRes.feedback });
+        }
+        return;
+      }
+    }
+
+    const spam = checkSpamAndMute(socket, u.username);
+    if (spam.blocked) {
+      socket.emit('minigame:error', { message: spam.reason || 'Chat blocked.' });
+      return;
+    }
+
+    const msg: MiniGameChatMessage = {
+      id: crypto.randomBytes(5).toString('hex'),
+      username: u.username,
+      playerId: u.playerId,
+      rank: u.rank,
+      isAdmin: isStaffRank(u.rank),
+      text: raw.slice(0, 160),
+      ts: Date.now(),
+    };
+    table.chat.push(msg);
+    if (table.chat.length > 50) table.chat.shift();
+    syncMiniGameTable(table.tableId);
+  });
+
+  socket.on(
+    'minigame:update_stake',
+    (payload: { tableId?: string; items?: TradeItemRef[]; gold?: number; blue?: number }) => {
+      const table = miniGameTables.get(String(payload?.tableId || ''));
+      if (!table || table.flipping || table.status === 'playing' || table.playAgainPrompt) return;
+
+      const side =
+        table.heads.socketId === socket.id
+          ? table.heads
+          : table.tails.socketId === socket.id
+            ? table.tails
+            : null;
+      if (!side || !side.username) return;
+
+      const check = store.validateEscrowStake(side.username, payload.items || [], payload.gold || 0, payload.blue || 0);
+      if ('error' in check) {
+        socket.emit('minigame:error', { message: check.error });
+        return;
+      }
+
+      side.items = check.items;
+      side.gold = check.gold;
+      side.blue = check.blue;
+      table.heads.accepted = false;
+      table.tails.accepted = false;
+      syncMiniGameTable(table.tableId);
+      botsEngine.onMiniGameTableUpdated(table.tableId);
+    },
+  );
+
+  socket.on('minigame:ready', (payload: { tableId?: string; ready?: boolean }) => {
+    const table = miniGameTables.get(String(payload?.tableId || ''));
+    if (!table || table.flipping || table.playAgainPrompt) return;
+    if (!table.heads.username || !table.tails.username) {
+      socket.emit('minigame:error', { message: 'Wait for a second player to join the table!' });
+      return;
+    }
+
+    const totalPot =
+      table.heads.gold +
+      table.tails.gold +
+      table.heads.blue +
+      table.tails.blue +
+      table.heads.items.length +
+      table.tails.items.length;
+    if (table.gameKind === 'coinflip' && totalPot <= 0) {
+      socket.emit('minigame:error', { message: 'CoinFlip requires at least 1 Coin or Item staked before starting!' });
+      return;
+    }
+
+    if (table.heads.socketId === socket.id) table.heads.accepted = Boolean(payload.ready);
+    else if (table.tails.socketId === socket.id) table.tails.accepted = Boolean(payload.ready);
+    else return;
+
+    if (table.heads.accepted && table.tails.accepted) {
+      table.status = 'playing';
+      table.lastResult = null;
+      table.lastWinner = null;
+
+      if (table.gameKind !== 'coinflip') {
+        initMiniGameBoard(table);
+        table.flipping = false;
+        syncMiniGameTable(table.tableId);
+        botsEngine.onMiniGameTableUpdated(table.tableId);
+        return;
+      }
+
+      table.flipping = true;
+      table.animStyle = (Math.floor(Math.random() * 5) + 1) as 1 | 2 | 3 | 4 | 5;
+      syncMiniGameTable(table.tableId);
+
+      table.flipTimer = setTimeout(() => {
+        const cur = miniGameTables.get(table.tableId);
+        if (!cur) return;
+        cur.flipping = false;
+        cur.flipTimer = null;
+
+        if (!cur.heads.username || !cur.tails.username) {
+          cur.status = 'open';
+          cur.heads.accepted = false;
+          cur.tails.accepted = false;
+          syncMiniGameTable(cur.tableId);
+          return;
+        }
+
+        const flipSide: 'heads' | 'tails' = Math.random() < 0.5 ? 'heads' : 'tails';
+        const winnerUsername = flipSide === 'heads' ? cur.heads.username : cur.tails.username;
+        const potGold = cur.heads.gold + cur.tails.gold;
+        const potBlue = cur.heads.blue + cur.tails.blue;
+        const potItemsCount = cur.heads.items.length + cur.tails.items.length;
+        finishMiniGameTable(
+          cur,
+          flipSide,
+          `🪙 ${flipSide.toUpperCase()}! ${winnerUsername} won ${potGold}🪙 ${potBlue}💎 ${potItemsCount} item(s)!`,
+        );
+        botsEngine.onMiniGameTableUpdated(cur.tableId);
+      }, 2600);
+    } else {
+      syncMiniGameTable(table.tableId);
+      botsEngine.onMiniGameTableUpdated(table.tableId);
+    }
+  });
+
+  socket.on(
+    'minigame:move',
+    (payload: {
+      tableId?: string;
+      index?: number;
+      edgeType?: 'h' | 'v';
+      action?: 'place' | 'select' | 'move' | 'capture';
+      node?: number;
+      from?: number;
+      rpsChoice?: RpsChoice;
+      choice?: RpsChoice;
+    }) => {
+      const table = miniGameTables.get(String(payload?.tableId || ''));
+      if (!table || table.status !== 'playing' || table.playAgainPrompt) return;
+      const myRole: 'heads' | 'tails' | null =
+        table.heads.socketId === socket.id ? 'heads' : table.tails.socketId === socket.id ? 'tails' : null;
+      if (!myRole) return;
+      const oppRole: 'heads' | 'tails' = myRole === 'heads' ? 'tails' : 'heads';
+
+      // --- 1) TIC-TAC-TOE ---
+      if (table.gameKind === 'tictactoe' && table.tttBoard) {
+        const b = table.tttBoard;
+        if (b.turn !== myRole) return;
+        const idx = Math.floor(Number(payload?.index));
+        if (idx < 0 || idx > 8 || b.cells[idx] !== null) return;
+        b.cells[idx] = myRole;
+        const wonLine = TTT_LINES.find(line => line.every(i => b.cells[i] === myRole)) || null;
+        if (wonLine) {
+          b.winLine = wonLine;
+          const winnerName = table[myRole].username || 'Winner';
+          finishMiniGameTable(table, myRole, `⭕❌ ${winnerName} won Tic-Tac-Toe!`);
+          return;
+        }
+        if (b.cells.every(c => c !== null)) {
+          b.draw = true;
+          finishMiniGameTable(table, 'draw', '⭕❌ Tic-Tac-Toe ended in a Draw! Stakes returned.');
+          return;
+        }
+        b.turn = oppRole;
+        syncMiniGameTable(table.tableId);
+        botsEngine.onMiniGameTableUpdated(table.tableId);
+        return;
+      }
+
+      // --- 2) DOTS & BOXES (3x3 boxes) ---
+      if (table.gameKind === 'dotsandboxes' && table.dabBoard) {
+        const b = table.dabBoard;
+        if (b.turn !== myRole) return;
+        const idx = Math.floor(Number(payload?.index));
+        if (idx < 0 || idx > 11) return;
+        if (payload?.edgeType === 'h') {
+          if (b.hEdges[idx] !== null) return;
+          b.hEdges[idx] = myRole;
+        } else if (payload?.edgeType === 'v') {
+          if (b.vEdges[idx] !== null) return;
+          b.vEdges[idx] = myRole;
+        } else {
+          return;
+        }
+
+        let claimedAny = false;
+        for (let r = 0; r < 3; r++) {
+          for (let c = 0; c < 3; c++) {
+            const bi = r * 3 + c;
+            if (b.boxes[bi] === null) {
+              const top = b.hEdges[r * 3 + c] !== null;
+              const bot = b.hEdges[(r + 1) * 3 + c] !== null;
+              const left = b.vEdges[r * 4 + c] !== null;
+              const right = b.vEdges[r * 4 + c + 1] !== null;
+              if (top && bot && left && right) {
+                b.boxes[bi] = myRole;
+                b.scores[myRole] += 1;
+                claimedAny = true;
+              }
+            }
+          }
+        }
+
+        if (b.scores.heads + b.scores.tails >= 9) {
+          if (b.scores.heads > b.scores.tails) {
+            finishMiniGameTable(table, 'heads', `🔲 ${table.heads.username} won Dots & Boxes (${b.scores.heads}-${b.scores.tails})!`);
+          } else {
+            finishMiniGameTable(table, 'tails', `🔲 ${table.tails.username} won Dots & Boxes (${b.scores.tails}-${b.scores.heads})!`);
+          }
+          return;
+        }
+
+        if (!claimedAny) {
+          b.turn = oppRole;
+        }
+        syncMiniGameTable(table.tableId);
+        botsEngine.onMiniGameTableUpdated(table.tableId);
+        return;
+      }
+
+      // --- 3) NINE MEN'S MORRIS (MILLS) ---
+      if (table.gameKind === 'mills' && table.millsBoard) {
+        const b = table.millsBoard;
+        if (b.turn !== myRole) return;
+        const node = Math.floor(Number(payload?.node));
+        if (node < 0 || node > 23) return;
+
+        if (b.mustCapture) {
+          if (b.nodes[node] !== oppRole) return;
+          const oppInMill = isNodeInMill(b.nodes, node, oppRole);
+          const oppHasNonMill = b.nodes.some((n, i) => n === oppRole && !isNodeInMill(b.nodes, i, oppRole));
+          if (oppInMill && oppHasNonMill) {
+            socket.emit('minigame:error', { message: 'Remove an opponent piece that is NOT inside a Mill first!' });
+            return;
+          }
+          b.nodes[node] = null;
+          b.mustCapture = false;
+          b.selectedNode = null;
+          if (b.toPlace.heads === 0 && b.toPlace.tails === 0) {
+            b.phase = 'moving';
+          }
+          b.lastActionText = `${table[myRole].username} captured a piece!`;
+
+          const oppCount = countMillsPieces(b.nodes, oppRole);
+          if ((b.toPlace[oppRole] === 0 && oppCount < 3) || !playerHasMillsLegalMove(b, oppRole)) {
+            finishMiniGameTable(table, myRole, `♟️ ${table[myRole].username} won Mills!`);
+            return;
+          }
+          b.turn = oppRole;
+          syncMiniGameTable(table.tableId);
+          botsEngine.onMiniGameTableUpdated(table.tableId);
+          return;
+        }
+
+        if (b.toPlace[myRole] > 0) {
+          if (b.nodes[node] !== null) return;
+          b.nodes[node] = myRole;
+          b.toPlace[myRole] -= 1;
+          if (b.toPlace.heads === 0 && b.toPlace.tails === 0) {
+            b.phase = 'moving';
+          }
+          if (isNodeInMill(b.nodes, node, myRole)) {
+            b.mustCapture = true;
+            b.lastActionText = `MILL formed by ${table[myRole].username}! Pick an opponent piece to remove.`;
+            syncMiniGameTable(table.tableId);
+            botsEngine.onMiniGameTableUpdated(table.tableId);
+            return;
+          }
+          b.lastActionText = `${table[myRole].username} placed at #${node + 1}`;
+          if (!playerHasMillsLegalMove(b, oppRole)) {
+            finishMiniGameTable(table, myRole, `♟️ ${table[myRole].username} won Mills (no legal moves left)!`);
+            return;
+          }
+          b.turn = oppRole;
+          syncMiniGameTable(table.tableId);
+          botsEngine.onMiniGameTableUpdated(table.tableId);
+          return;
+        }
+
+        // Moving phase
+        if (payload?.action === 'select' || (b.nodes[node] === myRole && payload?.from === undefined)) {
+          if (b.nodes[node] !== myRole) return;
+          b.selectedNode = b.selectedNode === node ? null : node;
+          syncMiniGameTable(table.tableId);
+          return;
+        }
+
+        const fromNode = typeof payload?.from === 'number' ? Math.floor(payload.from) : b.selectedNode;
+        if (fromNode === null || fromNode < 0 || fromNode > 23) return;
+        if (b.nodes[fromNode] !== myRole || b.nodes[node] !== null) return;
+        const myPieces = countMillsPieces(b.nodes, myRole);
+        const canFly = myPieces <= 3;
+        if (!canFly && !MILLS_ADJ[fromNode].includes(node)) {
+          socket.emit('minigame:error', { message: 'Move to an adjacent connected dot!' });
+          return;
+        }
+        b.nodes[fromNode] = null;
+        b.nodes[node] = myRole;
+        b.selectedNode = null;
+        if (isNodeInMill(b.nodes, node, myRole)) {
+          b.mustCapture = true;
+          b.lastActionText = `MILL formed by ${table[myRole].username}! Remove an opponent piece.`;
+          syncMiniGameTable(table.tableId);
+          botsEngine.onMiniGameTableUpdated(table.tableId);
+          return;
+        }
+        b.lastActionText = `${table[myRole].username} moved #${fromNode + 1} → #${node + 1}`;
+        if (!playerHasMillsLegalMove(b, oppRole)) {
+          finishMiniGameTable(table, myRole, `♟️ ${table[myRole].username} won Mills (opponent blocked)!`);
+          return;
+        }
+        b.turn = oppRole;
+        syncMiniGameTable(table.tableId);
+        botsEngine.onMiniGameTableUpdated(table.tableId);
+        return;
+      }
+
+      // --- 4) ROCK-PAPER-SCISSORS (Best of 3 / First to 2 Wins) ---
+      if (table.gameKind === 'rps' && table.rpsBoard) {
+        const b = table.rpsBoard;
+        const choice = payload?.choice || payload?.rpsChoice;
+        if (choice !== 'rock' && choice !== 'paper' && choice !== 'scissors') return;
+        if (b.picks[myRole] !== null) return; // already locked for this round
+        b.picks[myRole] = choice;
+
+        const hPick = b.picks.heads as RpsChoice | null;
+        const tPick = b.picks.tails as RpsChoice | null;
+        if (hPick && tPick) {
+          let roundWinner: 'heads' | 'tails' | 'draw' = 'draw';
+          if (hPick !== tPick) {
+            const headsWins =
+              (hPick === 'rock' && tPick === 'scissors') ||
+              (hPick === 'paper' && tPick === 'rock') ||
+              (hPick === 'scissors' && tPick === 'paper');
+            roundWinner = headsWins ? 'heads' : 'tails';
+          }
+          b.history.push({
+            round: b.round,
+            headsChoice: hPick,
+            tailsChoice: tPick,
+            winner: roundWinner,
+          });
+          if (roundWinner === 'heads') b.scores.heads += 1;
+          else if (roundWinner === 'tails') b.scores.tails += 1;
+
+          b.picks = { heads: null, tails: null };
+
+          if (b.scores.heads >= 2) {
+            finishMiniGameTable(
+              table,
+              'heads',
+              `✊✋✌️ ${table.heads.username} won Rock-Paper-Scissors (${b.scores.heads}-${b.scores.tails})!`,
+            );
+            return;
+          }
+          if (b.scores.tails >= 2) {
+            finishMiniGameTable(
+              table,
+              'tails',
+              `✊✋✌️ ${table.tails.username} won Rock-Paper-Scissors (${b.scores.tails}-${b.scores.heads})!`,
+            );
+            return;
+          }
+          if (roundWinner !== 'draw') {
+            b.round += 1;
+          }
+        }
+        syncMiniGameTable(table.tableId);
+        botsEngine.onMiniGameTableUpdated(table.tableId);
+      }
+    },
+  );
+
+  socket.on('minigame:play_again', (payload: { tableId?: string; choice?: 'again' | 'leave' }) => {
+    const table = miniGameTables.get(String(payload?.tableId || ''));
+    if (!table) return;
+    if (payload?.choice === 'leave') {
+      removeFromMiniGameTable(socket.id);
+      return;
+    }
+    if (table.heads.socketId === socket.id) table.playAgainReady.heads = true;
+    else if (table.tails.socketId === socket.id) table.playAgainReady.tails = true;
+    else return;
+
+    if (table.playAgainReady.heads && table.playAgainReady.tails) {
+      table.status = 'open';
+      table.tttBoard = null;
+      table.dabBoard = null;
+      table.millsBoard = null;
+      table.rpsBoard = null;
+      table.postMatchSummary = null;
+      table.playAgainPrompt = false;
+      table.playAgainReady = { heads: false, tails: false };
+      table.starterRole = table.starterRole === 'tails' ? 'heads' : 'tails';
+      table.matchNumber = (table.matchNumber || 1) + 1;
+      table.heads.accepted = false;
+      table.tails.accepted = false;
+      const nextStarterName =
+        table.starterRole === 'heads' ? table.heads.username || 'Host' : table.tails.username || 'Player 2';
+      table.chat.push({
+        id: crypto.randomBytes(5).toString('hex'),
+        username: 'SYSTEM',
+        text: `Both players agreed to Play Again! Match #${table.matchNumber} (${nextStarterName} goes first) — ready up to start.`,
+        isSystem: true,
+        ts: Date.now(),
+      });
+      if (table.chat.length > 50) table.chat.shift();
+    }
+    syncMiniGameTable(table.tableId);
+    botsEngine.onMiniGameTableUpdated(table.tableId);
+  });
+
+  socket.on('disconnect', () => {
+    const leavingUsername = onlineUsers.get(socket.id);
+    onlineUsers.delete(socket.id);
+    socketSessionTokens.delete(socket.id);
+    socketIps.delete(socket.id);
+    if (leavingUsername) {
+      if (findSocketsByUsername(leavingUsername).length === 0) {
+        onlinePlaytimeSeconds.delete(leavingUsername.toLowerCase());
+      }
+      const lu = store.userByUsername(leavingUsername);
+      for (const fName of lu?.friends || []) {
+        for (const fSid of findSocketsByUsername(fName)) {
+          io.to(fSid).emit('friends:updated');
+        }
+      }
+    }
+    const wp = worldPlayers.get(socket.id);
+    releaseAtmLockForSocket(socket.id);
+    if (wp) {
+      refundBallRacePlayerIfLobby(wp.roomId, wp.username);
+      removeSocketFromCoinFlip(socket.id, wp.roomId);
+      worldPlayers.delete(socket.id);
+      broadcastWorldState(wp.roomId);
+    } else {
+      removeSocketFromCoinFlip(socket.id);
+    }
+    leaveMiniGamePlaza(socket.id);
+    removeFromMiniGameTable(socket.id);
+    removeTraderFromMarketplace(socket.id);
+    cancelTradesForSocket(socket.id, 'Player disconnected.');
+    removeFromRaceLobby(socket.id);
+    io.to('lobby').emit('online', {
+      count: onlineUsers.size,
+      players: [...onlineUsers.values()],
+    });
+    broadcastRoomCounts();
+  });
+});
+
+// ---------- STATIC / VITE MIDDLEWARE ----------
+async function boot() {
+  await store.init();
+  botsEngine.start();
+
+  if (process.env.NODE_ENV === 'production') {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.use((_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    if (process.env.DISABLE_HMR !== 'false') {
+      process.env.DISABLE_HMR = 'true';
+    }
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: hmrDisabled ? false : undefined,
+        ws: hmrDisabled ? false : undefined,
+      },
+      plugins: hmrDisabled
+        ? [
+            {
+              name: 'disable-vite-hmr-client-ws',
+              enforce: 'post',
+              transform(code, id) {
+                const normalizedId = id.replace(/\\/g, '/');
+                if (normalizedId.endsWith('/vite/dist/client/client.mjs')) {
+                  return {
+                    code: code.replace(
+                      'transport.connect(createHMRHandler(handleMessage));',
+                      '/* HMR disabled: skipped WebSocket connect */'
+                    ),
+                    map: null,
+                  };
+                }
+              },
+            },
+          ]
+        : [],
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Ball Run server listening on http://localhost:${PORT} (storage: ${store.getStorageMode()})`);
+  });
+}
+
+const shutdown = async () => {
+  await store.flushPendingSave();
+  process.exit(0);
+};
+process.on('SIGTERM', () => {
+  void shutdown();
+});
+process.on('SIGINT', () => {
+  void shutdown();
+});
+
+boot();

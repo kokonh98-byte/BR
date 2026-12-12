@@ -1,0 +1,176 @@
+@import "tailwindcss";
+
+@layer base {
+  html, body {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    user-select: none;
+    overflow: hidden;
+    background-color: #0b74de;
+    touch-action: manipulation;
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+    width: 100%;
+    height: 100%;
+  }
+
+  .font-display {
+    font-family: 'Fredoka', 'Plus Jakarta Sans', sans-serif;
+  }
+
+  .font-num {
+    font-family: 'Fredoka', 'JetBrains Mono', sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.text-outline {
+  text-shadow:
+    -2px -2px 0 #111827,
+     2px -2px 0 #111827,
+    -2px  2px 0 #111827,
+     2px  2px 0 #111827,
+     0px  3px 0 #111827;
+}
+
+.text-outline-sm {
+  text-shadow:
+    -1.5px -1.5px 0 #111827,
+     1.5px -1.5px 0 #111827,
+    -1.5px  1.5px 0 #111827,
+     1.5px  1.5px 0 #111827;
+}
+
+.text-outline-lg {
+  text-shadow:
+    -3px -3px 0 #0f172a,
+     3px -3px 0 #0f172a,
+    -3px  3px 0 #0f172a,
+     3px  3px 0 #0f172a,
+     0px  5px 0 #0f172a;
+}
+
+.arcade-btn {
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), filter 140ms ease;
+}
+.arcade-btn:hover {
+  transform: translateY(-2px) scale(1.015);
+  filter: brightness(1.06);
+}
+.arcade-btn:active {
+  transform: translateY(2px) scale(0.985);
+}
+
+/* Custom sleek scrollbars for shop & inventory lists */
+.game-scroll::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.game-scroll::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.2);
+  border-radius: 999px;
+}
+.game-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.45);
+  border-radius: 999px;
+}
+
+/* 5 randomized CoinFlip 3D spin styles */
+@keyframes coinflip-style-1 {
+  0% { transform: perspective(700px) translateY(0) rotateY(0deg) scale(1); }
+  45% { transform: perspective(700px) translateY(-92px) rotateY(1080deg) scale(1.22); }
+  100% { transform: perspective(700px) translateY(0) rotateY(2160deg) scale(1); }
+}
+@keyframes coinflip-style-2 {
+  0% { transform: perspective(700px) translateY(0) rotateX(0deg) rotateZ(0deg) scale(1); }
+  50% { transform: perspective(700px) translateY(-108px) rotateX(1260deg) rotateZ(180deg) scale(1.28); }
+  100% { transform: perspective(700px) translateY(0) rotateX(2520deg) rotateZ(360deg) scale(1); }
+}
+@keyframes coinflip-style-3 {
+  0% { transform: perspective(700px) translateX(0) rotateY(0deg) rotateX(0deg) scale(1); }
+  25% { transform: perspective(700px) translateX(-44px) translateY(-55px) rotateY(720deg) rotateX(360deg) scale(1.18); }
+  75% { transform: perspective(700px) translateX(44px) translateY(-65px) rotateY(1440deg) rotateX(720deg) scale(1.18); }
+  100% { transform: perspective(700px) translateX(0) translateY(0) rotateY(2160deg) rotateX(1080deg) scale(1); }
+}
+@keyframes coinflip-style-4 {
+  0% { transform: perspective(700px) scale(1) rotateY(0deg); }
+  30% { transform: perspective(700px) translateY(-85px) scale(1.38) rotateY(720deg); }
+  65% { transform: perspective(700px) translateY(-35px) scale(0.92) rotateY(1440deg); }
+  100% { transform: perspective(700px) translateY(0) scale(1) rotateY(1800deg); }
+}
+@keyframes coinflip-style-5 {
+  0% { transform: perspective(700px) translateY(0) rotate3d(1, 1, 0, 0deg) scale(1); }
+  50% { transform: perspective(700px) translateY(-115px) rotate3d(1, 1, 0, 1440deg) scale(1.32); }
+  100% { transform: perspective(700px) translateY(0) rotate3d(1, 1, 0, 2880deg) scale(1); }
+}
+
+.animate-coinflip-1 { animation: coinflip-style-1 2.45s cubic-bezier(0.22, 1, 0.36, 1) forwards; transform-style: preserve-3d; }
+.animate-coinflip-2 { animation: coinflip-style-2 2.45s cubic-bezier(0.22, 1, 0.36, 1) forwards; transform-style: preserve-3d; }
+.animate-coinflip-3 { animation: coinflip-style-3 2.45s cubic-bezier(0.22, 1, 0.36, 1) forwards; transform-style: preserve-3d; }
+.animate-coinflip-4 { animation: coinflip-style-4 2.45s cubic-bezier(0.22, 1, 0.36, 1) forwards; transform-style: preserve-3d; }
+.animate-coinflip-5 { animation: coinflip-style-5 2.45s cubic-bezier(0.22, 1, 0.36, 1) forwards; transform-style: preserve-3d; }
+
+/* Periodic diagonal glint / shine sweep for item rarity cards */
+@keyframes rarity-shine-sweep {
+  0%, 58% {
+    transform: translateX(-160%) rotate(24deg);
+    opacity: 0;
+  }
+  64% {
+    opacity: 0.72;
+  }
+  84% {
+    transform: translateX(260%) rotate(24deg);
+    opacity: 0.72;
+  }
+  92%, 100% {
+    transform: translateX(260%) rotate(24deg);
+    opacity: 0;
+  }
+}
+
+.rarity-shine {
+  position: relative;
+  overflow: hidden;
+}
+
+.rarity-shine::after {
+  content: '';
+  position: absolute;
+  top: -45%;
+  left: -40%;
+  width: 44%;
+  height: 190%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.16) 42%,
+    rgba(255, 255, 255, 0.42) 50%,
+    rgba(255, 255, 255, 0.14) 58%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  transform: translateX(-160%) rotate(24deg);
+  animation: rarity-shine-sweep 4.4s ease-in-out infinite;
+  z-index: 2;
+}
+
+.rarity-shine-premium::after {
+  background: linear-gradient(90deg, transparent 0%, rgba(254, 240, 138, 0.18) 40%, rgba(254, 249, 195, 0.52) 50%, rgba(254, 240, 138, 0.18) 60%, transparent 100%);
+  animation-duration: 3.9s;
+}
+.rarity-shine-rare::after {
+  background: linear-gradient(90deg, transparent 0%, rgba(110, 231, 183, 0.18) 40%, rgba(209, 250, 229, 0.5) 50%, rgba(110, 231, 183, 0.18) 60%, transparent 100%);
+  animation-duration: 3.7s;
+}
+.rarity-shine-event::after {
+  background: linear-gradient(90deg, transparent 0%, rgba(253, 186, 116, 0.2) 40%, rgba(255, 237, 213, 0.54) 50%, rgba(253, 186, 116, 0.2) 60%, transparent 100%);
+  animation-duration: 3.4s;
+}
+.rarity-shine-ultra::after {
+  background: linear-gradient(90deg, transparent 0%, rgba(252, 165, 165, 0.24) 40%, rgba(254, 226, 226, 0.62) 50%, rgba(252, 165, 165, 0.24) 60%, transparent 100%);
+  animation-duration: 3.1s;
+}
+.rarity-shine-cash::after {
+  background: linear-gradient(90deg, transparent 0%, rgba(125, 211, 252, 0.24) 40%, rgba(224, 242, 254, 0.64) 50%, rgba(125, 211, 252, 0.24) 60%, transparent 100%);
+  animation-duration: 3.0s;
+}

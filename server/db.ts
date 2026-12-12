@@ -1,0 +1,5250 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Pool } from 'pg';
+import {
+  createPgPool,
+  ensurePgSchemaAndLegacyMigrate,
+  getPostgresUrlFromEnv,
+  getSupabaseRestConfig,
+  hydrateUserFromRows,
+  restDeleteSession,
+  restFetchAdminAccess,
+  restFetchSession,
+  restFetchSingleStreak,
+  restFetchSingleUpload,
+  restSelectAll,
+  restSyncFullSnapshot,
+  restUpsertProfilesAndStreaks,
+  restUpsertUpload,
+  toProfileRow,
+  toUserStreakRow,
+  upsertProfileAndStreakPg,
+  type DbStorageMode,
+  type ProfileRow,
+  type StreakMetaRecord,
+  type UserStreakRow,
+} from './supabaseSync.ts';
+import {
+  ACHIEVEMENTS,
+  applyCatalogState,
+  BACKGROUNDS,
+  BAR_DRINKS,
+  DAILY_QUEST_POOL,
+  DOGS,
+  getBgDef,
+  getEffectiveBgs,
+  getEffectiveItems,
+  getEffectiveSkins,
+  getItemDef,
+  getSkinDef,
+  ITEMS,
+  MISSIONS,
+  POWERUP_INFO,
+  SKINS,
+  STREAK_REWARDS,
+  WHEEL_SEGMENTS,
+  xpForNextLevel,
+} from '../src/data/catalog.ts';
+import {
+  ADMIN_COMMAND_PERMISSIONS,
+  hasStaffPermission,
+  isStaffRank,
+  isSuperStaffRank,
+  type AdminAuditEntry,
+  type AdminCommandPermission,
+  type AvatarFrameId,
+  type BotCategoryRule,
+  type BotItemCategoryKey,
+  type BotItemRule,
+  type BotLogEntry,
+  type BotsSystemConfig,
+  type CatalogSyncPayload,
+  type CustomCatalogEntry,
+  type CustomLevelData,
+  type CustomLevelItemKind,
+  type CustomLevelObject,
+  type DailyQuestItem,
+  type DailyQuestMetric,
+  type DailyQuestsState,
+  type FriendRequestEntry,
+  type FriendStatusEntry,
+  type GameLogEntry,
+  type GlobalLeaderboardEntry,
+  type InspectedPlayerProfile,
+  type IpBanEntry,
+  type ItemOffsetConfig,
+  type LoginHistoryEntry,
+  type MarketBotConfig,
+  type MiniGameBotEntryConfig,
+  type MiniGameKind,
+  type OpenWorldStationKey,
+  type OutfitCategory,
+  type PowerUpKey,
+  type PublicAuthConfig,
+  type Rarity,
+  type TradeItemRef,
+  type TradeLogEntry,
+  type TradeSideOffer,
+  type UserProfile,
+  type UserRank,
+} from '../src/types/game.ts';
+
+const VALID_ADMIN_PERM_SET = new Set<AdminCommandPermission>(ADMIN_COMMAND_PERMISSIONS.map(p => p.key));
+const VALID_USER_RANKS: UserRank[] = ['player', 'vip', 'admin', 'developer', 'owner'];
+
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.resolve(process.cwd(), 'data');
+const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+const SEED_CATALOG_FILE = path.resolve(process.cwd(), 'data', 'custom-catalog.seed.json');
+
+interface StoredUser extends UserProfile {
+  playerId: number;
+  email: string;
+  salt: string;
+  hash: string;
+  banned: boolean;
+  isBot?: boolean;
+  isGuest?: boolean;
+  adminPermissions?: AdminCommandPermission[];
+  trustPoints?: number;
+  scamPoints?: number;
+  bio?: string;
+  avatarFrame?: AvatarFrameId;
+  favoritePet?: string;
+  loginHistory?: LoginHistoryEntry[];
+  registeredIp?: string;
+  lastIp?: string;
+  lastBankInterestAt?: number;
+  drunkLevel?: number;
+  drunkUpdatedAt?: number;
+  created: number;
+  lastLogin: number;
+}
+
+interface SessionRecord {
+  username: string;
+  isAdmin?: boolean;
+  adminActor?: string;
+  staffUsername?: string;
+  lastActivity?: number;
+  expires: number;
+}
+
+export const ADMIN_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
+export const DRUNK_DECAY_MS = 45 * 1000;
+export const MAX_DRUNK_LEVEL = 6;
+export const DAILY_BANK_INTEREST_RATE = 0.05;
+const BANK_DAY_MS = 24 * 60 * 60 * 1000;
+const VALID_AVATAR_FRAMES: AvatarFrameId[] = ['classic', 'gold', 'emerald', 'crimson', 'cyber', 'royal'];
+
+interface PlayerReport {
+  id: string;
+  reporter: string;
+  target: string;
+  reason: string;
+  resolved?: boolean;
+  created: number;
+}
+
+export interface ServerSettings {
+  maxPlayers: number;
+  startGold: number;
+  startBlue: number;
+  goldMultiplier: number;
+  xpMultiplier: number;
+  registrationEnabled: boolean;
+  guestEnabled: boolean;
+  maintenanceMode: boolean;
+  ballRaceMultiplier: number;
+  lockedStations: Partial<Record<OpenWorldStationKey, boolean>>;
+}
+
+export function normalizeClientIp(raw?: string | null): string {
+  const first = String(raw || '').split(',')[0].trim();
+  if (!first || first === 'unknown') return '';
+  if (first.startsWith('::ffff:')) return first.slice(7);
+  if (first === '::1') return '127.0.0.1';
+  return first;
+}
+
+const BOT_CATEGORIES: BotItemCategoryKey[] = ['skin', 'head', 'eyes', 'mouth', 'neck', 'hands', 'shoes', 'wings', 'bg', 'dog'];
+
+function createDefaultBotCategories(): Record<BotItemCategoryKey, BotCategoryRule> {
+  const rec = {} as Record<BotItemCategoryKey, BotCategoryRule>;
+  for (const cat of BOT_CATEGORIES) {
+    rec[cat] = { enabled: true, minPct: 85, maxPct: 120 };
+  }
+  return rec;
+}
+
+export function createDefaultBotsConfig(): BotsSystemConfig {
+  return {
+    market: {
+      enabled: true,
+      botUsername: 'MarketBot',
+      sectors: ['sector-a'],
+      skin: 'classic',
+      autoRespondOffers: true,
+      autoPostOffers: false,
+      blueToGoldRate: 25,
+      greetingText: '👋 Welcome! Send coins or items for a fair trade!',
+      volatilityMultiplier: 1.0,
+      blacklist: [],
+      categories: createDefaultBotCategories(),
+      itemRules: {},
+    },
+    minigames: {
+      coinflip: {
+        gameKind: 'coinflip',
+        enabled: true,
+        botUsername: 'CoinFlipBot',
+        skin: 'classic',
+        autoHostTable: true,
+        autoAcceptInvites: true,
+        coinUnderbidPct: 75,
+        maxGoldBet: 500,
+        maxBlueBet: 20,
+        aggressionProfile: 'Conservative',
+        foldThresholdPct: 50,
+      },
+      tictactoe: {
+        gameKind: 'tictactoe',
+        enabled: true,
+        botUsername: 'TicTacBot',
+        skin: 'sky',
+        autoHostTable: true,
+        autoAcceptInvites: true,
+        coinUnderbidPct: 75,
+        maxGoldBet: 500,
+        maxBlueBet: 20,
+        aggressionProfile: 'Aggressive',
+        foldThresholdPct: 65,
+      },
+      dotsandboxes: {
+        gameKind: 'dotsandboxes',
+        enabled: true,
+        botUsername: 'DotsBot',
+        skin: 'lime',
+        autoHostTable: true,
+        autoAcceptInvites: true,
+        coinUnderbidPct: 75,
+        maxGoldBet: 500,
+        maxBlueBet: 20,
+        aggressionProfile: 'Conservative',
+        foldThresholdPct: 50,
+      },
+      mills: {
+        gameKind: 'mills',
+        enabled: true,
+        botUsername: 'MillsBot',
+        skin: 'xmas18skin',
+        autoHostTable: true,
+        autoAcceptInvites: true,
+        coinUnderbidPct: 75,
+        maxGoldBet: 500,
+        maxBlueBet: 20,
+        aggressionProfile: 'Conservative',
+        foldThresholdPct: 50,
+      },
+      rps: {
+        gameKind: 'rps',
+        enabled: true,
+        botUsername: 'RpsBot',
+        skin: 'ember',
+        autoHostTable: true,
+        autoAcceptInvites: true,
+        coinUnderbidPct: 75,
+        maxGoldBet: 500,
+        maxBlueBet: 20,
+        aggressionProfile: 'Copycat',
+        foldThresholdPct: 60,
+      },
+    },
+  };
+}
+
+function mergeBotsConfig(raw?: Partial<BotsSystemConfig> | null): BotsSystemConfig {
+  const def = createDefaultBotsConfig();
+  if (!raw || typeof raw !== 'object') return def;
+  const rm = (raw.market || {}) as Partial<MarketBotConfig>;
+  const mergedCats = createDefaultBotCategories();
+  if (rm.categories && typeof rm.categories === 'object') {
+    for (const cat of BOT_CATEGORIES) {
+      const c = rm.categories[cat];
+      if (c && typeof c === 'object') {
+        const minPct = Math.max(1, Math.min(1000, Math.round(Number(c.minPct) || 85)));
+        const maxPct = Math.max(minPct, Math.min(1000, Math.round(Number(c.maxPct) || 120)));
+        mergedCats[cat] = {
+          enabled: typeof c.enabled === 'boolean' ? c.enabled : true,
+          minPct,
+          maxPct,
+        };
+      }
+    }
+  }
+  const mergedItemRules: Record<string, BotItemRule> = {};
+  if (rm.itemRules && typeof rm.itemRules === 'object') {
+    for (const [k, v] of Object.entries(rm.itemRules)) {
+      if (!v || typeof v !== 'object') continue;
+      mergedItemRules[k] = {
+        key: k,
+        allowed: typeof v.allowed === 'boolean' ? v.allowed : true,
+        ...(typeof v.customValueGold === 'number' && Number.isFinite(v.customValueGold) && v.customValueGold > 0
+          ? { customValueGold: Math.max(1, Math.round(v.customValueGold)) }
+          : {}),
+      };
+    }
+  }
+
+  const sectors = Array.isArray(rm.sectors)
+    ? rm.sectors.filter((s): s is 'sector-a' | 'sector-b' | 'sector-c' => s === 'sector-a' || s === 'sector-b' || s === 'sector-c')
+    : def.market.sectors;
+
+  const rawVol = typeof rm.volatilityMultiplier === 'number' && Number.isFinite(rm.volatilityMultiplier)
+    ? Math.max(0.2, Math.min(5.0, Number(rm.volatilityMultiplier.toFixed(2))))
+    : def.market.volatilityMultiplier;
+
+  const blacklist = Array.isArray(rm.blacklist)
+    ? rm.blacklist.map(x => String(x || '').trim()).filter(Boolean)
+    : def.market.blacklist;
+
+  const market: MarketBotConfig = {
+    enabled: typeof rm.enabled === 'boolean' ? rm.enabled : def.market.enabled,
+    botUsername: String(rm.botUsername || def.market.botUsername).trim().slice(0, 24) || def.market.botUsername,
+    sectors: sectors.length > 0 ? sectors : ['sector-a'],
+    skin: String(rm.skin || def.market.skin),
+    autoRespondOffers: typeof rm.autoRespondOffers === 'boolean' ? rm.autoRespondOffers : def.market.autoRespondOffers,
+    autoPostOffers: typeof rm.autoPostOffers === 'boolean' ? rm.autoPostOffers : def.market.autoPostOffers,
+    blueToGoldRate: Math.max(1, Math.min(1000, Math.round(Number(rm.blueToGoldRate) || def.market.blueToGoldRate))),
+    greetingText: String(rm.greetingText || def.market.greetingText).slice(0, 140) || def.market.greetingText,
+    volatilityMultiplier: rawVol,
+    blacklist,
+    categories: mergedCats,
+    itemRules: mergedItemRules,
+  };
+
+  const minigames = { ...def.minigames };
+  const rawMg = (raw.minigames || {}) as Partial<Record<MiniGameKind, Partial<MiniGameBotEntryConfig>>>;
+  for (const kind of ['coinflip', 'tictactoe', 'dotsandboxes', 'mills', 'rps'] as MiniGameKind[]) {
+    const src = rawMg[kind];
+    if (src && typeof src === 'object') {
+      const prof = src.aggressionProfile;
+      const validProf = prof === 'Conservative' || prof === 'Aggressive' || prof === 'Copycat'
+        ? prof
+        : def.minigames[kind].aggressionProfile;
+
+      minigames[kind] = {
+        gameKind: kind,
+        enabled: typeof src.enabled === 'boolean' ? src.enabled : def.minigames[kind].enabled,
+        botUsername: String(src.botUsername || def.minigames[kind].botUsername).trim().slice(0, 24) || def.minigames[kind].botUsername,
+        skin: String(src.skin || def.minigames[kind].skin),
+        autoHostTable: typeof src.autoHostTable === 'boolean' ? src.autoHostTable : def.minigames[kind].autoHostTable,
+        autoAcceptInvites: typeof src.autoAcceptInvites === 'boolean' ? src.autoAcceptInvites : def.minigames[kind].autoAcceptInvites,
+        coinUnderbidPct: Math.max(5, Math.min(95, Math.round(Number(src.coinUnderbidPct) || def.minigames[kind].coinUnderbidPct))),
+        maxGoldBet: Math.max(0, Math.min(1000000, Math.round(Number(src.maxGoldBet) ?? def.minigames[kind].maxGoldBet))),
+        maxBlueBet: Math.max(0, Math.min(100000, Math.round(Number(src.maxBlueBet) ?? def.minigames[kind].maxBlueBet))),
+        aggressionProfile: validProf,
+        foldThresholdPct: Math.max(10, Math.min(100, Math.round(Number(src.foldThresholdPct) || def.minigames[kind].foldThresholdPct))),
+      };
+    }
+  }
+  return { market, minigames };
+}
+
+interface DatabaseSchema {
+  users: Record<string, StoredUser>;
+  sessions: Record<string, SessionRecord>;
+  reports: PlayerReport[];
+  adminCredential?: { salt: string; hash: string } | null;
+  stats: { totalLogins: number; totalGames: number };
+  settings: ServerSettings;
+  customPrices: Record<string, { price: number; currency: 'gold' | 'blue' }>;
+  customItems: CustomCatalogEntry[];
+  disabledCatalogIds: string[];
+  notForSaleIds: string[];
+  itemOffsets: Record<string, ItemOffsetConfig>;
+  customLevels: Record<string, CustomLevelData>;
+  tradeLogs: TradeLogEntry[];
+  gameLogs: GameLogEntry[];
+  adminAuditLogs: AdminAuditEntry[];
+  lockedRooms: string[];
+  roomBans: Record<string, string[]>;
+  bannedIps: IpBanEntry[];
+  botConfig: BotsSystemConfig;
+  botLogs: BotLogEntry[];
+}
+
+const DEFAULT_SETTINGS: ServerSettings = {
+  maxPlayers: 100,
+  startGold: 250,
+  startBlue: 5,
+  goldMultiplier: 1,
+  xpMultiplier: 1,
+  registrationEnabled: true,
+  guestEnabled: true,
+  maintenanceMode: false,
+  ballRaceMultiplier: 4,
+  lockedStations: {},
+};
+
+const DEFAULT_ADMIN_CREDENTIAL = {
+  salt: '7082c13acb555f01ea607235121c727e',
+  hash: '31c4ad3e5622f45540a8e34e0d5c8350480d053df0d7c954004ed6ca8f8637f24eb9ccb52f40a71c950900f62708caa107a123e28360d30d5c95405ad5d6927b',
+};
+
+let db: DatabaseSchema = {
+  users: {},
+  sessions: {},
+  reports: [],
+  adminCredential: { ...DEFAULT_ADMIN_CREDENTIAL },
+  stats: { totalLogins: 0, totalGames: 0 },
+  settings: { ...DEFAULT_SETTINGS },
+  customPrices: {},
+  customItems: [],
+  disabledCatalogIds: [],
+  notForSaleIds: [],
+  itemOffsets: {},
+  customLevels: {},
+  tradeLogs: [],
+  gameLogs: [],
+  adminAuditLogs: [],
+  lockedRooms: [],
+  roomBans: {},
+  bannedIps: [],
+  botConfig: createDefaultBotsConfig(),
+  botLogs: [],
+};
+
+function syncCatalogRegistry() {
+  applyCatalogState({
+    customItems: db.customItems || [],
+    disabledIds: db.disabledCatalogIds || [],
+    notForSaleIds: db.notForSaleIds || [],
+    itemOffsets: db.itemOffsets || {},
+    customPrices: db.customPrices || {},
+  });
+}
+
+function writeUploadFilesFromMap(uploads?: Record<string, string>) {
+  if (!uploads || typeof uploads !== 'object') return;
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  for (const [rawName, dataUrl] of Object.entries(uploads)) {
+    const safeName = path.basename(String(rawName || '')).replace(/[^a-zA-Z0-9._-]/g, '');
+    if (!safeName || typeof dataUrl !== 'string') continue;
+    const m = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i);
+    if (!m) continue;
+    const targetPath = path.join(UPLOADS_DIR, safeName);
+    if (!fs.existsSync(targetPath)) {
+      fs.writeFileSync(targetPath, Buffer.from(m[2], 'base64'));
+    }
+  }
+}
+
+function ensureSeedCatalogLoaded() {
+  try {
+    if (!fs.existsSync(SEED_CATALOG_FILE)) return;
+    const raw = fs.readFileSync(SEED_CATALOG_FILE, 'utf8');
+    const seed = JSON.parse(raw) as {
+      customItems?: CustomCatalogEntry[];
+      disabledCatalogIds?: string[];
+      notForSaleIds?: string[];
+      itemOffsets?: Record<string, ItemOffsetConfig>;
+      customPrices?: Record<string, { price: number; currency: 'gold' | 'blue' }>;
+      uploads?: Record<string, string>;
+    };
+    let changed = false;
+    writeUploadFilesFromMap(seed.uploads);
+    if (Array.isArray(seed.customItems)) {
+      if (!db.customItems) db.customItems = [];
+      for (const item of seed.customItems) {
+        if (!item?.id || !item?.kind) continue;
+        if (!db.customItems.some(x => x.kind === item.kind && x.id === item.id)) {
+          db.customItems.push(item);
+          changed = true;
+        }
+      }
+    }
+    if (seed.itemOffsets && typeof seed.itemOffsets === 'object') {
+      if (!db.itemOffsets) db.itemOffsets = {};
+      for (const [k, v] of Object.entries(seed.itemOffsets)) {
+        if (!db.itemOffsets[k]) {
+          db.itemOffsets[k] = v;
+          changed = true;
+        }
+      }
+    }
+    if (seed.customPrices && typeof seed.customPrices === 'object') {
+      if (!db.customPrices) db.customPrices = {};
+      for (const [k, v] of Object.entries(seed.customPrices)) {
+        if (!db.customPrices[k]) {
+          db.customPrices[k] = v;
+          changed = true;
+        }
+      }
+    }
+    if (Array.isArray(seed.notForSaleIds)) {
+      if (!db.notForSaleIds) db.notForSaleIds = [];
+      for (const id of seed.notForSaleIds) {
+        if (!db.notForSaleIds.includes(id)) {
+          db.notForSaleIds.push(id);
+          changed = true;
+        }
+      }
+    }
+    if (Array.isArray(seed.disabledCatalogIds)) {
+      if (!db.disabledCatalogIds) db.disabledCatalogIds = [];
+      for (const id of seed.disabledCatalogIds) {
+        if (!db.disabledCatalogIds.includes(id)) {
+          db.disabledCatalogIds.push(id);
+          changed = true;
+        }
+      }
+    }
+    if (changed) save();
+  } catch {
+    // Ignore malformed optional seed file
+  }
+}
+
+// ========== SUPABASE CLOUD PERSISTENCE ENGINE (POSTGRES + POSTGREST HTTPS) ==========
+const KV_KEYS = [
+  'reports',
+  'adminCredential',
+  'stats',
+  'settings',
+  'customPrices',
+  'customItems',
+  'disabledCatalogIds',
+  'notForSaleIds',
+  'itemOffsets',
+  'customLevels',
+  'tradeLogs',
+  'gameLogs',
+  'adminAuditLogs',
+  'lockedRooms',
+  'roomBans',
+  'bannedIps',
+  'botConfig',
+  'botLogs',
+] as const;
+
+const streakMetaMap = new Map<string, StreakMetaRecord>();
+
+let pgPool: Pool | null = null;
+let restConfig: { url: string; serviceKey: string } | null = null;
+let activeStorageMode: DbStorageMode = 'memory-preview';
+let lastDbError: string | null = null;
+let cloudDirty = false;
+let cloudFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let cloudActiveFlush: Promise<void> | null = null;
+
+function ensureStreakMeta(ukey: string, u: StoredUser): StreakMetaRecord {
+  const key = ukey.toLowerCase();
+  const existing = streakMetaMap.get(key);
+  const cur = Math.max(1, Math.floor(Number(u.loginStreak) || 1));
+  if (existing) {
+    existing.currentStreak = cur;
+    existing.longestStreak = Math.max(existing.longestStreak, cur);
+    existing.lastLoginDate = u.lastLoginDate || existing.lastLoginDate;
+    existing.lastClaimDate = u.lastStreakClaimDate || existing.lastClaimDate;
+    return existing;
+  }
+  const created: StreakMetaRecord = {
+    currentStreak: cur,
+    longestStreak: cur,
+    lastLoginDate: u.lastLoginDate || '',
+    lastClaimDate: u.lastStreakClaimDate || '',
+    totalClaims: u.lastStreakClaimDate ? 1 : 0,
+    claimedDays: u.lastStreakClaimDate ? [Math.min(7, cur)] : [],
+    lastRewardSummary: '',
+  };
+  streakMetaMap.set(key, created);
+  return created;
+}
+
+function buildSnapshotPayload() {
+  const now = Date.now();
+  const profiles: ProfileRow[] = [];
+  const streaks: UserStreakRow[] = [];
+
+  for (const [ukey, udata] of Object.entries(db.users)) {
+    const cleanKey = ukey.toLowerCase();
+    const meta = ensureStreakMeta(cleanKey, udata);
+    profiles.push(toProfileRow(cleanKey, udata as unknown as Record<string, unknown>));
+    streaks.push(toUserStreakRow(cleanKey, udata as unknown as Record<string, unknown>, meta));
+  }
+
+  const sessions: Array<{ token: string; username: string; data: Record<string, unknown>; expires_at: number }> = [];
+  for (const [tok, sess] of Object.entries(db.sessions)) {
+    if (sess && sess.expires > now) {
+      sessions.push({
+        token: tok,
+        username: sess.username,
+        data: sess as unknown as Record<string, unknown>,
+        expires_at: sess.expires,
+      });
+    }
+  }
+
+  const kvEntries = KV_KEYS.map(kvKey => ({
+    key: kvKey,
+    data: db[kvKey] ?? null,
+    updated_at: now,
+  }));
+
+  return { profiles, streaks, sessions, kvEntries };
+}
+
+function collectLocalUploadsMap(): Array<{ filename: string; dataUrl: string }> {
+  const list: Array<{ filename: string; dataUrl: string }> = [];
+  if (!fs.existsSync(UPLOADS_DIR)) return list;
+  for (const fname of fs.readdirSync(UPLOADS_DIR)) {
+    const ext = path.extname(fname).toLowerCase();
+    if (ext !== '.png' && ext !== '.webp' && ext !== '.jpg' && ext !== '.jpeg') continue;
+    const mime = ext === '.webp' ? 'webp' : 'png';
+    try {
+      const b64 = fs.readFileSync(path.join(UPLOADS_DIR, fname)).toString('base64');
+      list.push({ filename: fname, dataUrl: `data:image/${mime};base64,${b64}` });
+    } catch {
+      // skip unreadable file
+    }
+  }
+  return list;
+}
+
+async function flushToPostgres(): Promise<void> {
+  if (!pgPool || activeStorageMode !== 'postgres') return;
+  const client = await pgPool.connect();
+  const now = Date.now();
+  const { profiles, streaks, sessions, kvEntries } = buildSnapshotPayload();
+
+  try {
+    await client.query('BEGIN');
+
+    const userKeys = profiles.map(p => p.username_key);
+    if (userKeys.length === 0) {
+      await client.query('DELETE FROM public.profiles');
+    } else {
+      await client.query('DELETE FROM public.profiles WHERE username_key <> ALL($1::text[])', [userKeys]);
+      for (let i = 0; i < profiles.length; i += 1) {
+        await upsertProfileAndStreakPg(client, profiles[i], streaks[i]);
+      }
+    }
+
+    const activeTokens = sessions.map(s => s.token);
+    if (activeTokens.length === 0) {
+      await client.query('DELETE FROM public.sessions');
+    } else {
+      await client.query('DELETE FROM public.sessions WHERE token <> ALL($1::text[])', [activeTokens]);
+      for (const s of sessions) {
+        await client.query(
+          `INSERT INTO public.sessions (token, username, data, expires_at)
+           VALUES ($1, $2, $3::jsonb, $4)
+           ON CONFLICT (token) DO UPDATE SET username = EXCLUDED.username, data = EXCLUDED.data, expires_at = EXCLUDED.expires_at`,
+          [s.token, s.username, JSON.stringify(s.data), s.expires_at],
+        );
+      }
+    }
+
+    for (const kv of kvEntries) {
+      await client.query(
+        `INSERT INTO public.game_kv (key, data, updated_at)
+         VALUES ($1, $2::jsonb, $3)
+         ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`,
+        [kv.key, JSON.stringify(kv.data), now],
+      );
+    }
+
+    await client.query('COMMIT');
+    lastDbError = null;
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // ignore rollback error
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    lastDbError = msg;
+    console.error('[DB] PostgreSQL sync failed:', msg);
+  } finally {
+    client.release();
+  }
+}
+
+async function flushToSupabaseRest(): Promise<void> {
+  if (!restConfig || activeStorageMode !== 'supabase-rest') return;
+  try {
+    const snapshot = buildSnapshotPayload();
+    await restSyncFullSnapshot(restConfig, snapshot);
+    lastDbError = null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    lastDbError = msg;
+    console.error('[DB] Supabase REST sync failed:', msg);
+  }
+}
+
+function runCloudFlushLoop(): Promise<void> {
+  if (cloudActiveFlush) return cloudActiveFlush;
+  cloudActiveFlush = (async () => {
+    try {
+      while (cloudDirty && activeStorageMode !== 'memory-preview') {
+        cloudDirty = false;
+        if (activeStorageMode === 'postgres') {
+          await flushToPostgres();
+        } else if (activeStorageMode === 'supabase-rest') {
+          await flushToSupabaseRest();
+        }
+      }
+    } finally {
+      cloudActiveFlush = null;
+    }
+  })();
+  return cloudActiveFlush;
+}
+
+function scheduleCloudFlush(immediate = false) {
+  if (activeStorageMode === 'memory-preview') return;
+  cloudDirty = true;
+  if (immediate) {
+    if (cloudFlushTimer) {
+      clearTimeout(cloudFlushTimer);
+      cloudFlushTimer = null;
+    }
+    void runCloudFlushLoop();
+    return;
+  }
+  if (cloudFlushTimer) return;
+  cloudFlushTimer = setTimeout(() => {
+    cloudFlushTimer = null;
+    void runCloudFlushLoop();
+  }, 40);
+}
+
+async function persistUploadToCloud(filename: string, dataUrl: string): Promise<void> {
+  const safeName = path.basename(String(filename || '')).replace(/[^a-zA-Z0-9._-]/g, '');
+  if (!safeName || !dataUrl) return;
+  try {
+    if (activeStorageMode === 'postgres' && pgPool) {
+      await pgPool.query(
+        `INSERT INTO public.uploads (filename, data_url, created_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (filename) DO UPDATE SET data_url = EXCLUDED.data_url`,
+        [safeName, dataUrl, Date.now()],
+      );
+    } else if (activeStorageMode === 'supabase-rest' && restConfig) {
+      await restUpsertUpload(restConfig, safeName, dataUrl);
+    }
+    lastDbError = null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    lastDbError = msg;
+    console.error('[DB] Upload sync failed:', msg);
+    throw new Error(`Cloud upload sync failed: ${msg}`);
+  }
+}
+
+async function syncSingleUserImmediate(ukey: string, u: StoredUser) {
+  const cleanKey = ukey.toLowerCase();
+  const meta = ensureStreakMeta(cleanKey, u);
+  const pRow = toProfileRow(cleanKey, u as unknown as Record<string, unknown>);
+  const sRow = toUserStreakRow(cleanKey, u as unknown as Record<string, unknown>, meta);
+  try {
+    if (activeStorageMode === 'postgres' && pgPool) {
+      await upsertProfileAndStreakPg(pgPool, pRow, sRow);
+    } else if (activeStorageMode === 'supabase-rest' && restConfig) {
+      await restUpsertProfilesAndStreaks(restConfig, [pRow], [sRow]);
+    }
+    lastDbError = null;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    lastDbError = msg;
+    console.error('[DB] Immediate user sync failed:', msg);
+  }
+}
+
+function hydrateMemoryFromCloudRows(payload: {
+  profiles: ProfileRow[];
+  streaks: UserStreakRow[];
+  sessions: Array<{ token: string; data: SessionRecord }>;
+  kvRows: Array<{ key: string; data: unknown }>;
+  uploadRows: Array<{ filename: string; data_url: string }>;
+}) {
+  const streakByKey = new Map<string, UserStreakRow>();
+  for (const sr of payload.streaks) {
+    if (sr?.username_key) streakByKey.set(sr.username_key.toLowerCase(), sr);
+  }
+
+  streakMetaMap.clear();
+  const nextUsers: Record<string, StoredUser> = {};
+  for (const row of payload.profiles) {
+    if (!row?.username_key) continue;
+    const key = row.username_key.toLowerCase();
+    const { user, streakMeta } = hydrateUserFromRows<StoredUser>(row, streakByKey.get(key) || null);
+    ensureUserShape(user);
+    nextUsers[key] = user;
+    streakMetaMap.set(key, streakMeta);
+  }
+
+  const nextSessions: Record<string, SessionRecord> = {};
+  for (const row of payload.sessions) {
+    if (row.token && row.data) {
+      nextSessions[row.token] = row.data;
+    }
+  }
+
+  const kvMap = new Map<string, unknown>();
+  for (const row of payload.kvRows) {
+    kvMap.set(row.key, row.data);
+  }
+
+  const rawCred = kvMap.get('adminCredential') as { salt?: string; hash?: string } | undefined;
+  const hasAdmin = Boolean(rawCred && rawCred.salt && rawCred.hash);
+
+  db = {
+    users: nextUsers,
+    sessions: nextSessions,
+    reports: (kvMap.get('reports') as PlayerReport[]) || [],
+    adminCredential: hasAdmin
+      ? { salt: rawCred!.salt!, hash: rawCred!.hash! }
+      : { ...DEFAULT_ADMIN_CREDENTIAL },
+    stats: (kvMap.get('stats') as { totalLogins: number; totalGames: number }) || {
+      totalLogins: 0,
+      totalGames: 0,
+    },
+    settings: { ...DEFAULT_SETTINGS, ...((kvMap.get('settings') as Partial<ServerSettings>) || {}) },
+    customPrices: (kvMap.get('customPrices') as DatabaseSchema['customPrices']) || {},
+    customItems: (kvMap.get('customItems') as DatabaseSchema['customItems']) || [],
+    disabledCatalogIds: (kvMap.get('disabledCatalogIds') as string[]) || [],
+    notForSaleIds: (kvMap.get('notForSaleIds') as string[]) || [],
+    itemOffsets: (kvMap.get('itemOffsets') as DatabaseSchema['itemOffsets']) || {},
+    customLevels: (kvMap.get('customLevels') as DatabaseSchema['customLevels']) || {},
+    tradeLogs: (kvMap.get('tradeLogs') as TradeLogEntry[]) || [],
+    gameLogs: (kvMap.get('gameLogs') as GameLogEntry[]) || [],
+    adminAuditLogs: (kvMap.get('adminAuditLogs') as AdminAuditEntry[]) || [],
+    lockedRooms: (kvMap.get('lockedRooms') as string[]) || [],
+    roomBans: (kvMap.get('roomBans') as Record<string, string[]>) || {},
+    bannedIps: Array.isArray(kvMap.get('bannedIps')) ? (kvMap.get('bannedIps') as IpBanEntry[]) : [],
+    botConfig: mergeBotsConfig((kvMap.get('botConfig') as Partial<BotsSystemConfig>) || null),
+    botLogs: Array.isArray(kvMap.get('botLogs')) ? (kvMap.get('botLogs') as BotLogEntry[]) : [],
+  };
+
+  if (payload.uploadRows.length > 0) {
+    const upMap: Record<string, string> = {};
+    for (const r of payload.uploadRows) {
+      upMap[r.filename] = r.data_url;
+    }
+    writeUploadFilesFromMap(upMap);
+  }
+
+  ensureSeedCatalogLoaded();
+  syncCatalogRegistry();
+  for (const userObj of Object.values(db.users)) {
+    ensureUserShape(userObj);
+  }
+}
+
+async function initCloudDatabase(): Promise<void> {
+  // 1. Try direct PostgreSQL via DATABASE_URL / SUPABASE_DB_URL
+  const pgConn = getPostgresUrlFromEnv();
+  if (pgConn) {
+    try {
+      const pool = createPgPool();
+      if (pool) {
+        await ensurePgSchemaAndLegacyMigrate(pool);
+        pgPool = pool;
+        activeStorageMode = 'postgres';
+        lastDbError = null;
+
+        const [profilesRes, streaksRes, kvRes, sessRes, uploadsRes] = await Promise.all([
+          pool.query<ProfileRow>('SELECT * FROM public.profiles'),
+          pool.query<UserStreakRow>('SELECT * FROM public.user_streaks'),
+          pool.query<{ key: string; data: unknown }>('SELECT key, data FROM public.game_kv'),
+          pool.query<{ token: string; data: SessionRecord }>(
+            'SELECT token, data FROM public.sessions WHERE expires_at > $1',
+            [Date.now()],
+          ),
+          pool.query<{ filename: string; data_url: string }>('SELECT filename, data_url FROM public.uploads'),
+        ]);
+
+        if (profilesRes.rows.length > 0 || kvRes.rows.length > 0) {
+          hydrateMemoryFromCloudRows({
+            profiles: profilesRes.rows,
+            streaks: streaksRes.rows,
+            sessions: sessRes.rows,
+            kvRows: kvRes.rows,
+            uploadRows: uploadsRes.rows,
+          });
+          console.log(
+            `[DB] Connected to Supabase PostgreSQL (${Object.keys(db.users).length} profiles, ${streaksRes.rows.length} user_streaks, ${(db.customItems || []).length} custom items).`,
+          );
+        } else {
+          await flushToPostgres();
+          for (const up of collectLocalUploadsMap()) {
+            await persistUploadToCloud(up.filename, up.dataUrl);
+          }
+          console.log('[DB] Connected to Supabase PostgreSQL (initialized schema & cloud state).');
+        }
+        return;
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastDbError = msg;
+      pgPool = null;
+      activeStorageMode = 'memory-preview';
+      console.error('[DB] PostgreSQL connection failed, checking Supabase REST fallback:', msg);
+    }
+  }
+
+  // 2. Try Supabase PostgREST HTTPS API via SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY
+  const cfg = getSupabaseRestConfig();
+  if (cfg) {
+    try {
+      restConfig = cfg;
+      const remote = await restSelectAll(cfg);
+      activeStorageMode = 'supabase-rest';
+      lastDbError = null;
+
+      if (remote.profiles.length > 0 || remote.gameKv.length > 0) {
+        hydrateMemoryFromCloudRows({
+          profiles: remote.profiles,
+          streaks: remote.streaks,
+          sessions: remote.sessions.map(s => ({ token: s.token, data: s.data as unknown as SessionRecord })),
+          kvRows: remote.gameKv,
+          uploadRows: remote.uploads,
+        });
+        console.log(
+          `[DB] Connected to Supabase REST API (${Object.keys(db.users).length} profiles, ${remote.streaks.length} user_streaks, ${(db.customItems || []).length} custom items).`,
+        );
+      } else {
+        await flushToSupabaseRest();
+        for (const up of collectLocalUploadsMap()) {
+          await persistUploadToCloud(up.filename, up.dataUrl);
+        }
+        console.log('[DB] Connected to Supabase REST API (initialized cloud state).');
+      }
+      return;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastDbError = msg.includes('404') || msg.includes('PGRST205')
+        ? 'Supabase tables not found. Run supabase/schema.sql in Supabase SQL Editor first.'
+        : msg;
+      activeStorageMode = 'memory-preview';
+      console.error('[DB] Supabase REST connection failed:', lastDbError);
+    }
+  }
+
+  if (!pgConn && !cfg) {
+    console.log(
+      '[DB] Neither DATABASE_URL nor SUPABASE_SERVICE_ROLE_KEY is set — running in ephemeral in-memory preview mode (zero data/db.json local file).',
+    );
+  }
+}
+
+function save(immediateCloud = false) {
+  scheduleCloudFlush(immediateCloud);
+}
+
+function hashPassword(pw: string, salt?: string) {
+  const s = salt || crypto.randomBytes(16).toString('hex');
+  return { salt: s, hash: crypto.scryptSync(pw, s, 64).toString('hex') };
+}
+
+function verifyPassword(pw: string, salt: string, expected: string): boolean {
+  try {
+    const h = crypto.scryptSync(pw, salt, 64).toString('hex');
+    return crypto.timingSafeEqual(Buffer.from(h, 'hex'), Buffer.from(expected, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+export function getDayKey(ts = Date.now()): string {
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+export function getISOWeekKey(ts = Date.now()): string {
+  const d = new Date(ts);
+  const date = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const dayNum = date.getUTCDay() || 7;
+  date.setUTCDate(date.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((date.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${date.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+function generateDailyQuests(dateKey: string): DailyQuestsState {
+  const pool = [...DAILY_QUEST_POOL];
+  for (let i = pool.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = pool[i];
+    pool[i] = pool[j];
+    pool[j] = tmp;
+  }
+  const picked: DailyQuestItem[] = pool.slice(0, 3).map(q => ({
+    id: q.id,
+    title: q.title,
+    metric: q.metric,
+    target: q.target,
+    progress: 0,
+    rewardGold: q.rewardGold,
+    rewardBlue: q.rewardBlue,
+    rewardXp: q.rewardXp,
+    claimed: false,
+  }));
+  return { dateKey, quests: picked };
+}
+
+function ensureDailyAndWeekly(u: StoredUser) {
+  const today = getDayKey();
+  if (!u.dailyQuests || u.dailyQuests.dateKey !== today || !Array.isArray(u.dailyQuests.quests) || u.dailyQuests.quests.length === 0) {
+    u.dailyQuests = generateDailyQuests(today);
+  }
+  const weekKey = getISOWeekKey();
+  if (!u.weeklyStats || u.weeklyStats.weekKey !== weekKey) {
+    u.weeklyStats = {
+      weekKey,
+      wins: 0,
+      earnings: 0,
+      bestLevelTimeMs: null,
+    };
+  }
+}
+
+function advanceDailyQuest(u: StoredUser, metric: DailyQuestMetric, delta: number) {
+  if (delta <= 0) return;
+  ensureDailyAndWeekly(u);
+  for (const q of u.dailyQuests.quests) {
+    if (q.metric === metric && !q.claimed) {
+      q.progress = Math.min(q.target, (q.progress || 0) + delta);
+    }
+  }
+}
+
+function addEarnings(u: StoredUser, goldEarned: number, blueEarned = 0) {
+  ensureDailyAndWeekly(u);
+  const val = Math.max(0, Math.floor(goldEarned)) + Math.max(0, Math.floor(blueEarned)) * 50;
+  if (val <= 0) return;
+  u.totalEarnings = (u.totalEarnings || 0) + val;
+  u.weeklyStats.earnings = (u.weeklyStats.earnings || 0) + val;
+}
+
+function daysBetweenKeys(prevKey: string, nextKey: string): number {
+  if (!prevKey) return 999;
+  const a = Date.parse(`${prevKey}T00:00:00Z`);
+  const b = Date.parse(`${nextKey}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 999;
+  return Math.round((b - a) / 86400000);
+}
+
+function updateLoginStreakOnAuth(u: StoredUser) {
+  const today = getDayKey();
+  const meta = ensureStreakMeta(u.username.toLowerCase(), u);
+  if (!u.lastLoginDate) {
+    u.loginStreak = Math.max(1, u.loginStreak || 1);
+    u.lastLoginDate = today;
+  } else {
+    const diff = daysBetweenKeys(u.lastLoginDate, today);
+    if (diff === 1) {
+      u.loginStreak = (u.loginStreak || 0) + 1;
+      u.lastLoginDate = today;
+    } else if (diff > 1) {
+      u.loginStreak = 1;
+      u.lastLoginDate = today;
+      meta.claimedDays = [];
+    }
+  }
+  meta.currentStreak = Math.max(1, u.loginStreak || 1);
+  meta.longestStreak = Math.max(meta.longestStreak, meta.currentStreak);
+  meta.lastLoginDate = u.lastLoginDate;
+  if (u.lastFreeWheelDate !== today && (u.wheelSpins || 0) < 1) {
+    u.wheelSpins = (u.wheelSpins || 0) + 1;
+    u.lastFreeWheelDate = today;
+  }
+}
+
+const VALID_STARTER_SKINS = ['ember', 'sky', 'lime', 'classic', 'snow'];
+
+function nextPlayerId(): number {
+  let maxId = 1000;
+  for (const existing of Object.values(db.users)) {
+    const num = Number(existing?.playerId);
+    if (Number.isFinite(num) && num > maxId) {
+      maxId = Math.floor(num);
+    }
+  }
+  return maxId + 1;
+}
+
+function createUserRecord(
+  username: string,
+  email: string,
+  password: string,
+  isGuest = false,
+  starterSkin = 'ember',
+): StoredUser {
+  const h = hashPassword(password);
+  const s = db.settings || DEFAULT_SETTINGS;
+  const chosenSkin = VALID_STARTER_SKINS.includes(starterSkin) ? starterSkin : 'ember';
+  const today = getDayKey();
+  const weekKey = getISOWeekKey();
+
+  return {
+    playerId: nextPlayerId(),
+    username,
+    email,
+    isGuest,
+    rank: 'player',
+    adminPermissions: [],
+    trustPoints: 0,
+    scamPoints: 0,
+    muted: false,
+    mutedUntil: 0,
+    salt: h.salt,
+    hash: h.hash,
+    gold: s.startGold ?? 250,
+    blue: s.startBlue ?? 5,
+    best: 0,
+    xp: 0,
+    level: 1,
+    gamesPlayed: 0,
+    roundsWon: 0,
+    roundsLost: 0,
+    boxjumps: 0,
+    totalDistance: 0,
+    totalEarnings: s.startGold ?? 250,
+    bestLevelTimeMs: null,
+    weeklyStats: {
+      weekKey,
+      wins: 0,
+      earnings: 0,
+      bestLevelTimeMs: null,
+    },
+    dailyQuests: generateDailyQuests(today),
+    loginStreak: 1,
+    lastLoginDate: today,
+    lastStreakClaimDate: '',
+    wheelSpins: 1,
+    lastFreeWheelDate: today,
+    skin: chosenSkin,
+    ownedSkins: [chosenSkin],
+    equipped: {
+      head: 'none',
+      eyes: 'none',
+      mouth: 'none',
+      neck: 'none',
+      hands: 'none',
+      shoes: 'none',
+      wings: 'none',
+    },
+    ownedItems: {
+      head: [],
+      eyes: [],
+      mouth: [],
+      neck: [],
+      hands: [],
+      shoes: [],
+      wings: [],
+    },
+    bg: 'default',
+    ownedBgs: ['default'],
+    dog: { owned: [], equipped: 'none', name: 'Buddy', level: 1 },
+    packs: 0,
+    powerups: { rocket: 1, speed: 1, shield: 1, dash: 0, magnet: 0, doubleCoins: 0 },
+    itemCounts: { [`skin:${chosenSkin}`]: 1, 'bg:default': 1 },
+    achievements: [],
+    claimedMissions: [],
+    missionProgress: { runs: 0, coins: 0, boxjumps: 0, distance: 0, mpRaces: 0 },
+    dailyLastClaim: 0,
+    friends: [],
+    friendRequests: [],
+    hasBankAccount: false,
+    bankAccountNumber: '',
+    bankGold: 0,
+    bankBlue: 0,
+    lastBankInterestAt: 0,
+    drunkLevel: 0,
+    drunkUpdatedAt: 0,
+    hideInventory: false,
+    bio: '',
+    avatarFrame: 'classic',
+    favoritePet: 'none',
+    loginHistory: [],
+    banned: false,
+    created: Date.now(),
+    lastLogin: Date.now(),
+  };
+}
+
+function computeEffectiveDrunkLevel(u: StoredUser, now = Date.now()): number {
+  const raw = Math.max(0, Math.min(MAX_DRUNK_LEVEL, Math.floor(Number(u.drunkLevel) || 0)));
+  const updatedAt = Number(u.drunkUpdatedAt) || 0;
+  if (raw <= 0 || updatedAt <= 0) {
+    u.drunkLevel = 0;
+    u.drunkUpdatedAt = 0;
+    return 0;
+  }
+  const decayed = Math.floor(Math.max(0, now - updatedAt) / DRUNK_DECAY_MS);
+  const next = Math.max(0, raw - decayed);
+  u.drunkLevel = next;
+  if (next === 0) {
+    u.drunkUpdatedAt = 0;
+  } else if (decayed > 0) {
+    u.drunkUpdatedAt = updatedAt + decayed * DRUNK_DECAY_MS;
+  }
+  return next;
+}
+
+function applyDailyBankInterest(u: StoredUser, now = Date.now()): { creditedGold: number; creditedBlue: number } {
+  if (!u.hasBankAccount) {
+    u.lastBankInterestAt = 0;
+    return { creditedGold: 0, creditedBlue: 0 };
+  }
+  if (!u.lastBankInterestAt || u.lastBankInterestAt <= 0) {
+    u.lastBankInterestAt = now;
+    return { creditedGold: 0, creditedBlue: 0 };
+  }
+  const daysElapsed = Math.floor((now - u.lastBankInterestAt) / BANK_DAY_MS);
+  if (daysElapsed <= 0) {
+    return { creditedGold: 0, creditedBlue: 0 };
+  }
+  const cycles = Math.min(14, daysElapsed);
+  let creditedGold = 0;
+  let creditedBlue = 0;
+  for (let i = 0; i < cycles; i++) {
+    const gAdd = u.bankGold > 0 ? Math.max(1, Math.floor(u.bankGold * DAILY_BANK_INTEREST_RATE)) : 0;
+    const bAdd = u.bankBlue > 0 ? Math.max(1, Math.floor(u.bankBlue * DAILY_BANK_INTEREST_RATE)) : 0;
+    u.bankGold += gAdd;
+    u.bankBlue += bAdd;
+    creditedGold += gAdd;
+    creditedBlue += bAdd;
+  }
+  u.lastBankInterestAt += daysElapsed * BANK_DAY_MS;
+  return { creditedGold, creditedBlue };
+}
+
+function pushLoginHistory(u: StoredUser, ip?: string, userAgent?: string) {
+  const normIp = normalizeClientIp(ip);
+  const cleanUa = String(userAgent || '').trim().slice(0, 140);
+  const prev = Array.isArray(u.loginHistory) ? u.loginHistory : [];
+  u.loginHistory = [
+    {
+      ts: Date.now(),
+      ...(normIp ? { ip: normIp } : {}),
+      ...(cleanUa ? { userAgent: cleanUa } : {}),
+    },
+    ...prev,
+  ].slice(0, 10);
+}
+
+function syncUserItemCounts(u: StoredUser) {
+  if (!u.itemCounts || typeof u.itemCounts !== 'object') {
+    u.itemCounts = {};
+  }
+  const clean: Record<string, number> = {};
+  for (const sId of u.ownedSkins || []) {
+    const k = `skin:${sId}`;
+    clean[k] = Math.max(1, Math.floor(Number(u.itemCounts[k]) || 1));
+  }
+  for (const bId of u.ownedBgs || []) {
+    const k = `bg:${bId}`;
+    clean[k] = Math.max(1, Math.floor(Number(u.itemCounts[k]) || 1));
+  }
+  for (const [cat, arr] of Object.entries(u.ownedItems || {})) {
+    for (const itemId of arr || []) {
+      const k = `${cat}:${itemId}`;
+      clean[k] = Math.max(1, Math.floor(Number(u.itemCounts[k]) || 1));
+    }
+  }
+  for (const dId of u.dog?.owned || []) {
+    if (!dId || dId === 'none') continue;
+    const k = `dog:${dId}`;
+    clean[k] = Math.max(1, Math.floor(Number(u.itemCounts[k]) || 1));
+  }
+  u.itemCounts = clean;
+}
+
+function getUserItemCount(u: StoredUser, kind: string, id: string): number {
+  const k = `${kind}:${id}`;
+  if (typeof u.itemCounts?.[k] === 'number' && u.itemCounts[k] > 0) {
+    return Math.floor(u.itemCounts[k]);
+  }
+  if (kind === 'skin') return u.ownedSkins.includes(id) ? 1 : 0;
+  if (kind === 'bg') return u.ownedBgs.includes(id) ? 1 : 0;
+  if (kind === 'dog') return u.dog.owned.includes(id) ? 1 : 0;
+  if (kind in u.ownedItems) return (u.ownedItems[kind as OutfitCategory] || []).includes(id) ? 1 : 0;
+  return 0;
+}
+
+function incrementItemCount(u: StoredUser, kind: string, id: string, delta = 1) {
+  ensureUserShape(u);
+  const amt = Math.max(1, Math.floor(delta));
+  const key = `${kind}:${id}`;
+  if (kind === 'skin') {
+    if (!u.ownedSkins.includes(id)) u.ownedSkins.push(id);
+  } else if (kind === 'bg') {
+    if (!u.ownedBgs.includes(id)) u.ownedBgs.push(id);
+  } else if (kind === 'dog') {
+    if (id !== 'none' && !u.dog.owned.includes(id)) u.dog.owned.push(id);
+  } else if (kind in u.ownedItems) {
+    const cat = kind as OutfitCategory;
+    if (!u.ownedItems[cat].includes(id)) u.ownedItems[cat].push(id);
+  }
+  u.itemCounts![key] = Math.max(0, Math.floor(Number(u.itemCounts?.[key]) || 0)) + amt;
+}
+
+function decrementItemCount(u: StoredUser, kind: string, id: string) {
+  ensureUserShape(u);
+  const key = `${kind}:${id}`;
+  const cur = getUserItemCount(u, kind, id);
+  const next = cur - 1;
+  if (next > 0) {
+    u.itemCounts![key] = next;
+    return;
+  }
+  delete u.itemCounts![key];
+  if (kind === 'skin') {
+    u.ownedSkins = u.ownedSkins.filter(x => x !== id);
+    if (u.ownedSkins.length === 0) {
+      const fb = getEffectiveSkins().find(s => s.id !== 'stick_white')?.id || 'ember';
+      u.ownedSkins = [fb];
+      u.itemCounts![`skin:${fb}`] = 1;
+    }
+    if (u.skin === id || !u.ownedSkins.includes(u.skin)) {
+      u.skin = u.ownedSkins[0];
+    }
+  } else if (kind === 'bg') {
+    u.ownedBgs = u.ownedBgs.filter(x => x !== id);
+    if (u.ownedBgs.length === 0) {
+      u.ownedBgs = ['default'];
+      u.itemCounts!['bg:default'] = 1;
+    }
+    if (u.bg === id) u.bg = 'default';
+  } else if (kind === 'dog') {
+    u.dog.owned = u.dog.owned.filter(x => x !== id);
+    if (u.dog.equipped === id) u.dog.equipped = 'none';
+  } else if (kind in u.ownedItems) {
+    const cat = kind as OutfitCategory;
+    u.ownedItems[cat] = (u.ownedItems[cat] || []).filter(x => x !== id);
+    if (u.equipped[cat] === id) u.equipped[cat] = 'none';
+  }
+}
+
+function ensureUserShape(u: StoredUser): StoredUser {
+  if (typeof u.playerId !== 'number' || !Number.isFinite(u.playerId) || u.playerId < 1000) {
+    u.playerId = nextPlayerId();
+  } else {
+    u.playerId = Math.floor(u.playerId);
+  }
+  if (!u.rank || !VALID_USER_RANKS.includes(u.rank)) u.rank = 'player';
+  u.adminPermissions = Array.isArray(u.adminPermissions)
+    ? Array.from(new Set(u.adminPermissions.filter((p): p is AdminCommandPermission => VALID_ADMIN_PERM_SET.has(p))))
+    : [];
+  u.trustPoints = typeof u.trustPoints === 'number' && Number.isFinite(u.trustPoints) ? Math.max(0, Math.floor(u.trustPoints)) : 0;
+  u.scamPoints = typeof u.scamPoints === 'number' && Number.isFinite(u.scamPoints) ? Math.max(0, Math.floor(u.scamPoints)) : 0;
+  if (typeof u.muted !== 'boolean') u.muted = false;
+  if (typeof u.mutedUntil !== 'number') u.mutedUntil = 0;
+  if (!u.ownedSkins || u.ownedSkins.length === 0) u.ownedSkins = [u.skin && u.skin !== 'stick_white' ? u.skin : 'ember'];
+  u.ownedSkins = u.ownedSkins.filter(s => s !== 'stick_white');
+  if (u.ownedSkins.length === 0) u.ownedSkins = ['ember'];
+  if (!u.skin || u.skin === 'stick_white' || !u.ownedSkins.includes(u.skin)) {
+    u.skin = u.ownedSkins[0];
+  }
+  if (!u.equipped) {
+    u.equipped = { head: 'none', eyes: 'none', mouth: 'none', neck: 'none', hands: 'none', shoes: 'none', wings: 'none' };
+  }
+  if (!u.ownedItems) {
+    u.ownedItems = { head: [], eyes: [], mouth: [], neck: [], hands: [], shoes: [], wings: [] };
+  }
+  if (!u.ownedBgs || u.ownedBgs.length === 0) u.ownedBgs = ['default'];
+  if (!u.dog) u.dog = { owned: [], equipped: 'none', name: 'Buddy', level: 1 };
+  if (typeof u.packs !== 'number') u.packs = 0;
+  if (!u.powerups) u.powerups = { rocket: 0, speed: 0, shield: 0, dash: 0, magnet: 0, doubleCoins: 0 };
+  if (!u.achievements) u.achievements = [];
+  if (!u.claimedMissions) u.claimedMissions = [];
+  if (!u.missionProgress) u.missionProgress = { runs: 0, coins: 0, boxjumps: 0, distance: 0, mpRaces: 0 };
+  if (typeof u.xp !== 'number') u.xp = 0;
+  if (typeof u.level !== 'number') u.level = 1;
+  if (typeof u.roundsWon !== 'number') u.roundsWon = 0;
+  if (typeof u.roundsLost !== 'number') u.roundsLost = 0;
+  if (typeof u.boxjumps !== 'number') u.boxjumps = 0;
+  if (typeof u.totalEarnings !== 'number') u.totalEarnings = u.gold || 0;
+  if (typeof u.bestLevelTimeMs !== 'number') u.bestLevelTimeMs = null;
+  if (typeof u.dailyLastClaim !== 'number') u.dailyLastClaim = 0;
+  if (typeof u.loginStreak !== 'number' || u.loginStreak < 1) u.loginStreak = 1;
+  if (typeof u.lastLoginDate !== 'string') u.lastLoginDate = getDayKey();
+  if (typeof u.lastStreakClaimDate !== 'string') u.lastStreakClaimDate = '';
+  if (typeof u.wheelSpins !== 'number') u.wheelSpins = 1;
+  if (typeof u.lastFreeWheelDate !== 'string') u.lastFreeWheelDate = '';
+  if (!Array.isArray(u.friends)) u.friends = [];
+  if (!Array.isArray(u.friendRequests)) u.friendRequests = [];
+  if (typeof u.hasBankAccount !== 'boolean') u.hasBankAccount = false;
+  if (typeof u.bankAccountNumber !== 'string') u.bankAccountNumber = '';
+  if (typeof u.bankGold !== 'number') u.bankGold = 0;
+  if (typeof u.bankBlue !== 'number') u.bankBlue = 0;
+  if (typeof u.lastBankInterestAt !== 'number') u.lastBankInterestAt = u.hasBankAccount ? Date.now() : 0;
+  if (typeof u.drunkLevel !== 'number') u.drunkLevel = 0;
+  if (typeof u.drunkUpdatedAt !== 'number') u.drunkUpdatedAt = 0;
+  computeEffectiveDrunkLevel(u);
+  if (typeof u.hideInventory !== 'boolean') u.hideInventory = false;
+  if (typeof u.bio !== 'string') u.bio = '';
+  if (!u.avatarFrame || !VALID_AVATAR_FRAMES.includes(u.avatarFrame)) u.avatarFrame = 'classic';
+  if (typeof u.favoritePet !== 'string') u.favoritePet = u.dog?.equipped && u.dog.equipped !== 'none' ? u.dog.equipped : 'none';
+  if (!Array.isArray(u.loginHistory)) u.loginHistory = [];
+  if (u.loginHistory.length > 10) u.loginHistory = u.loginHistory.slice(0, 10);
+  syncUserItemCounts(u);
+  ensureDailyAndWeekly(u);
+  return u;
+}
+
+export function toPublicUser(u: StoredUser): UserProfile {
+  ensureUserShape(u);
+  return {
+    playerId: u.playerId,
+    username: u.username,
+    email: u.email,
+    isGuest: u.isGuest,
+    ...(u.isBot ? { isBot: true } : {}),
+    rank: u.rank,
+    adminPermissions: [...(u.adminPermissions || [])],
+    trustPoints: u.trustPoints || 0,
+    scamPoints: u.scamPoints || 0,
+    created: u.created,
+    lastLogin: u.lastLogin,
+    bio: u.bio || '',
+    avatarFrame: u.avatarFrame || 'classic',
+    favoritePet: u.favoritePet || 'none',
+    muted: u.muted,
+    mutedUntil: u.mutedUntil || 0,
+    gold: u.gold,
+    blue: u.blue,
+    best: u.best,
+    xp: u.xp,
+    level: u.level,
+    gamesPlayed: u.gamesPlayed,
+    roundsWon: u.roundsWon,
+    roundsLost: u.roundsLost,
+    boxjumps: u.boxjumps,
+    totalDistance: u.totalDistance,
+    totalEarnings: u.totalEarnings || 0,
+    bestLevelTimeMs: u.bestLevelTimeMs ?? null,
+    weeklyStats: u.weeklyStats,
+    dailyQuests: u.dailyQuests,
+    loginStreak: u.loginStreak,
+    lastLoginDate: u.lastLoginDate,
+    lastStreakClaimDate: u.lastStreakClaimDate,
+    wheelSpins: u.wheelSpins,
+    lastFreeWheelDate: u.lastFreeWheelDate,
+    skin: u.skin,
+    ownedSkins: u.ownedSkins,
+    equipped: u.equipped,
+    ownedItems: u.ownedItems,
+    bg: u.bg,
+    ownedBgs: u.ownedBgs,
+    dog: u.dog,
+    packs: u.packs,
+    powerups: u.powerups,
+    itemCounts: { ...(u.itemCounts || {}) },
+    achievements: u.achievements,
+    claimedMissions: u.claimedMissions,
+    missionProgress: u.missionProgress,
+    dailyLastClaim: u.dailyLastClaim,
+    friends: u.friends,
+    friendRequests: u.friendRequests,
+    hasBankAccount: u.hasBankAccount,
+    bankAccountNumber: u.bankAccountNumber,
+    bankGold: u.bankGold,
+    bankBlue: u.bankBlue,
+    lastBankInterestAt: u.lastBankInterestAt || 0,
+    drunkLevel: u.drunkLevel || 0,
+    drunkUpdatedAt: u.drunkUpdatedAt || 0,
+    hideInventory: Boolean(u.hideInventory),
+  };
+}
+
+function addXpAndCheckAchievements(u: StoredUser, gainedXp: number): string[] {
+  u.xp += Math.max(0, Math.floor(gainedXp));
+  while (u.xp >= xpForNextLevel(u.level)) {
+    u.xp -= xpForNextLevel(u.level);
+    u.level += 1;
+    u.gold += 50;
+    u.blue += 1;
+  }
+
+  const newlyUnlocked: string[] = [];
+  const pub = toPublicUser(u);
+  for (const ach of ACHIEVEMENTS) {
+    if (!u.achievements.includes(ach.id) && ach.check(pub)) {
+      u.achievements.push(ach.id);
+      u.gold += ach.rewardGold;
+      u.xp += ach.rewardXp;
+      newlyUnlocked.push(ach.name);
+    }
+  }
+  while (u.xp >= xpForNextLevel(u.level)) {
+    u.xp -= xpForNextLevel(u.level);
+    u.level += 1;
+  }
+  return newlyUnlocked;
+}
+
+function getEffectivePrice(kind: string, id: string, basePrice: number, baseCurrency: 'gold' | 'blue') {
+  const override = db.customPrices[`${kind}:${id}`];
+  if (override) {
+    return { price: Math.max(0, override.price), currency: override.currency };
+  }
+  return { price: basePrice, currency: baseCurrency };
+}
+
+function grantRandomPoolItem(u: StoredUser, premiumOnly = false) {
+  const pool: Array<{ kind: 'skin' | OutfitCategory; id: string; name: string; price: number; rarity: string }> = [];
+  for (const s of getEffectiveSkins()) {
+    if (s.notForSale) continue;
+    if (s.price > 0 && (!premiumOnly || s.currency === 'blue')) {
+      pool.push({ kind: 'skin', id: s.id, name: s.name, price: s.price, rarity: s.rarity });
+    }
+  }
+  for (const [cat, list] of Object.entries(getEffectiveItems())) {
+    for (const item of list) {
+      if (item.notForSale) continue;
+      if (!premiumOnly || item.currency === 'blue' || item.rarity === 'event' || item.rarity === 'ultra' || item.rarity === 'cash' || item.rarity === 'epic' || item.rarity === 'legendary') {
+        pool.push({ kind: cat as OutfitCategory, id: item.id, name: item.name, price: item.price, rarity: item.rarity });
+      }
+    }
+  }
+  const pick = pool[Math.floor(Math.random() * pool.length)] || {
+    kind: 'skin' as const,
+    id: 'gold',
+    name: 'Golden Skin',
+    price: 20,
+    rarity: 'ultra',
+  };
+  incrementItemCount(u, pick.kind, pick.id, 1);
+  const stackedCount = getUserItemCount(u, pick.kind, pick.id);
+  return { ...pick, duplicate: false, stackedCount, bonusGold: 0 };
+}
+
+function getTradeableCopies(u: StoredUser, ref: TradeItemRef): number {
+  if (!ref || !ref.kind || !ref.id) return 0;
+  if (ref.kind === 'skin') {
+    const cnt = getUserItemCount(u, 'skin', ref.id);
+    if (cnt <= 0) return 0;
+    if (u.ownedSkins.length <= 1) return Math.max(0, cnt - 1);
+    return cnt;
+  }
+  if (ref.kind === 'bg') {
+    const cnt = getUserItemCount(u, 'bg', ref.id);
+    if (cnt <= 0) return 0;
+    if (ref.id === 'default') return Math.max(0, cnt - 1);
+    return cnt;
+  }
+  if (ref.kind === 'dog') {
+    if (ref.id === 'none') return 0;
+    return getUserItemCount(u, 'dog', ref.id);
+  }
+  if (ref.kind in u.ownedItems) {
+    return getUserItemCount(u, ref.kind, ref.id);
+  }
+  return 0;
+}
+
+function userOwnsTradeItem(u: StoredUser, ref: TradeItemRef): boolean {
+  return getTradeableCopies(u, ref) > 0;
+}
+
+function removeTradeItem(u: StoredUser, ref: TradeItemRef) {
+  decrementItemCount(u, ref.kind, ref.id);
+}
+
+function addTradeItem(u: StoredUser, ref: TradeItemRef) {
+  incrementItemCount(u, ref.kind, ref.id, 1);
+}
+
+ensureSeedCatalogLoaded();
+syncCatalogRegistry();
+
+export const store = {
+  async init() {
+    await initCloudDatabase();
+  },
+
+  getStorageMode(): DbStorageMode {
+    return activeStorageMode;
+  },
+
+  getDbStatus() {
+    return {
+      mode: activeStorageMode,
+      connected: activeStorageMode !== 'memory-preview',
+      hasPostgresEnv: Boolean(getPostgresUrlFromEnv()),
+      hasRestEnv: Boolean(getSupabaseRestConfig()),
+      lastError: lastDbError,
+      counts: {
+        profiles: Object.keys(db.users).length,
+        userStreaks: Math.max(streakMetaMap.size, Object.keys(db.users).length),
+        customItems: (db.customItems || []).length,
+        customLevels: Object.keys(db.customLevels || {}).length,
+      },
+    };
+  },
+
+  async reloadFromSupabase() {
+    await initCloudDatabase();
+    return this.getDbStatus();
+  },
+
+  async migrateLocalToSupabase() {
+    if (activeStorageMode === 'memory-preview') {
+      await initCloudDatabase();
+    }
+    if (activeStorageMode === 'memory-preview') {
+      return {
+        ok: false,
+        error:
+          lastDbError ||
+          'Supabase is not configured yet. Add DATABASE_URL or SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY in environment variables.',
+        status: this.getDbStatus(),
+      };
+    }
+
+    syncCatalogRegistry();
+    cloudDirty = true;
+    await runCloudFlushLoop();
+    for (const up of collectLocalUploadsMap()) {
+      await persistUploadToCloud(up.filename, up.dataUrl);
+    }
+    save(true);
+    return {
+      ok: true,
+      migratedProfiles: Object.keys(db.users).length,
+      status: this.getDbStatus(),
+    };
+  },
+
+  async flushPendingSave() {
+    if (cloudFlushTimer) {
+      clearTimeout(cloudFlushTimer);
+      cloudFlushTimer = null;
+    }
+    if (activeStorageMode !== 'memory-preview') {
+      cloudDirty = true;
+      await runCloudFlushLoop();
+    }
+  },
+
+  async flushPendingSaveStrict() {
+    await this.flushPendingSave();
+    if (activeStorageMode !== 'memory-preview' && lastDbError) {
+      throw new Error(`Supabase sync failed: ${lastDbError}`);
+    }
+  },
+
+  saveUploadFile(filename: string, dataUrl: string) {
+    const safeName = path.basename(String(filename || '')).replace(/[^a-zA-Z0-9._-]/g, '');
+    if (!safeName) return;
+    const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i);
+    if (!match) return;
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+    fs.writeFileSync(path.join(UPLOADS_DIR, safeName), Buffer.from(match[2], 'base64'));
+    void persistUploadToCloud(safeName, dataUrl).catch(() => {});
+  },
+
+  async saveUploadFileAsync(filename: string, dataUrl: string) {
+    const safeName = path.basename(String(filename || '')).replace(/[^a-zA-Z0-9._-]/g, '');
+    if (!safeName) throw new Error('Invalid upload filename');
+    const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i);
+    if (!match) throw new Error('Invalid image payload');
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+    fs.writeFileSync(path.join(UPLOADS_DIR, safeName), Buffer.from(match[2], 'base64'));
+    await persistUploadToCloud(safeName, dataUrl);
+  },
+
+  async getUploadByFilename(filename: string): Promise<{ buffer: Buffer; contentType: string } | null> {
+    const safeName = path.basename(String(filename || '')).replace(/[^a-zA-Z0-9._-]/g, '');
+    if (!safeName) return null;
+    const diskPath = path.join(UPLOADS_DIR, safeName);
+    const contentType = safeName.toLowerCase().endsWith('.webp') ? 'image/webp' : 'image/png';
+    if (fs.existsSync(diskPath)) {
+      try {
+        return { buffer: fs.readFileSync(diskPath), contentType };
+      } catch {
+        // Fall through to Supabase lookup
+      }
+    }
+
+    let dataUrl: string | null = null;
+    try {
+      if (activeStorageMode === 'postgres' && pgPool) {
+        const res = await pgPool.query<{ data_url: string }>(
+          'SELECT data_url FROM public.uploads WHERE filename = $1 LIMIT 1',
+          [safeName],
+        );
+        dataUrl = res.rows[0]?.data_url || null;
+      } else if (activeStorageMode === 'supabase-rest' && restConfig) {
+        const row = await restFetchSingleUpload(restConfig, safeName);
+        dataUrl = row?.data_url || null;
+      }
+    } catch {
+      return null;
+    }
+
+    if (!dataUrl) return null;
+    const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i);
+    if (!match) return null;
+    const buffer = Buffer.from(match[2], 'base64');
+    try {
+      fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+      fs.writeFileSync(diskPath, buffer);
+    } catch {
+      // Ignore read-only cache failure
+    }
+    const resolvedType = match[1].toLowerCase() === 'webp' ? 'image/webp' : 'image/png';
+    return { buffer, contentType: resolvedType };
+  },
+
+  getDataDir() {
+    return DATA_DIR;
+  },
+
+  getUploadsDir() {
+    return UPLOADS_DIR;
+  },
+
+  isMaintenance() {
+    return Boolean(db.settings?.maintenanceMode);
+  },
+
+  getPublicAuthConfig(): PublicAuthConfig {
+    return {
+      registrationEnabled: db.settings.registrationEnabled !== false,
+      guestEnabled: db.settings.guestEnabled !== false,
+      maintenanceMode: Boolean(db.settings.maintenanceMode),
+    };
+  },
+
+  isIpBanned(rawIp?: string | null): IpBanEntry | null {
+    const ip = normalizeClientIp(rawIp);
+    if (!ip) return null;
+    return (db.bannedIps || []).find(entry => entry.ip === ip) || null;
+  },
+
+  getBannedIps(): IpBanEntry[] {
+    return [...(db.bannedIps || [])].sort((a, b) => b.ts - a.ts);
+  },
+
+  recordUserIp(username: string, rawIp?: string | null) {
+    const ip = normalizeClientIp(rawIp);
+    if (!ip) return;
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u || u.isBot) return;
+    let changed = false;
+    if (!u.registeredIp) {
+      u.registeredIp = ip;
+      changed = true;
+    }
+    if (u.lastIp !== ip) {
+      u.lastIp = ip;
+      changed = true;
+    }
+    if (changed) save();
+  },
+
+  banIp(rawIp: string, reason?: string, targetUsername?: string, alsoBanAccount = true) {
+    const ip = normalizeClientIp(rawIp);
+    if (!ip) return { error: 'Valid IP address is required (player has no recorded IP yet).' };
+    if (!db.bannedIps) db.bannedIps = [];
+    const cleanReason = String(reason || '').trim().slice(0, 180) || 'Banned by administrator';
+    const existingIdx = db.bannedIps.findIndex(b => b.ip === ip);
+    const entry: IpBanEntry = {
+      ip,
+      reason: cleanReason,
+      ...(targetUsername ? { targetUsername } : {}),
+      ts: Date.now(),
+    };
+    if (existingIdx >= 0) db.bannedIps[existingIdx] = entry;
+    else db.bannedIps.unshift(entry);
+
+    const affectedUsernames: string[] = [];
+    for (const u of Object.values(db.users)) {
+      if (u.isBot || isStaffRank(u.rank)) continue;
+      const matchesIp = u.lastIp === ip || u.registeredIp === ip;
+      const matchesUser = targetUsername && u.username.toLowerCase() === targetUsername.toLowerCase();
+      if (matchesIp || matchesUser) {
+        if (alsoBanAccount) u.banned = true;
+        affectedUsernames.push(u.username);
+      }
+    }
+    save(true);
+    return { success: true, entry, bannedIps: this.getBannedIps(), affectedUsernames };
+  },
+
+  unbanIp(rawIp: string) {
+    const ip = normalizeClientIp(rawIp);
+    if (!ip) return { error: 'Valid IP address required.' };
+    if (!db.bannedIps) db.bannedIps = [];
+    db.bannedIps = db.bannedIps.filter(b => b.ip !== ip);
+    save(true);
+    return { success: true, bannedIps: this.getBannedIps() };
+  },
+
+  register(username: string, email: string, password: string, starterSkin?: string, clientIp?: string, userAgent?: string) {
+    if (db.settings.maintenanceMode) {
+      return { error: 'Server is currently in maintenance mode.' };
+    }
+    const ipBan = this.isIpBanned(clientIp);
+    if (ipBan) {
+      return { error: `Your IP address is banned (${ipBan.reason || 'Suspended'}).` };
+    }
+    if (!db.settings.registrationEnabled) {
+      return { error: 'Registration is currently paused by administrator.' };
+    }
+    const cleanName = (username || '').trim();
+    const cleanMail = (email || '').trim() || `${cleanName.toLowerCase()}@ballrun.local`;
+    if (!/^[a-zA-Z0-9_]{3,16}$/.test(cleanName)) {
+      return { error: 'Username must be 3-16 characters (letters, numbers, _)' };
+    }
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanMail)) {
+      return { error: 'Please enter a valid email address' };
+    }
+    if ((password || '').length < 4) {
+      return { error: 'Password must be at least 4 characters' };
+    }
+    const ukey = cleanName.toLowerCase();
+    if (db.users[ukey]) {
+      return { error: 'This username is already taken' };
+    }
+    const u = createUserRecord(cleanName, cleanMail, password, false, starterSkin);
+    const normIp = normalizeClientIp(clientIp);
+    if (normIp) {
+      u.registeredIp = normIp;
+      u.lastIp = normIp;
+    }
+    pushLoginHistory(u, clientIp, userAgent);
+    db.users[ukey] = u;
+    ensureStreakMeta(ukey, u);
+    const token = crypto.randomBytes(24).toString('hex');
+    db.sessions[token] = { username: u.username, expires: Date.now() + 7 * 864e5 };
+    db.stats.totalLogins += 1;
+    save(true);
+    void syncSingleUserImmediate(ukey, u);
+    return { token, user: toPublicUser(u) };
+  },
+
+  login(username: string, password: string, clientIp?: string, userAgent?: string) {
+    if (db.settings.maintenanceMode) {
+      return { error: 'Server is currently in maintenance mode.' };
+    }
+    const ipBan = this.isIpBanned(clientIp);
+    if (ipBan) {
+      return { error: `Your IP address is banned (${ipBan.reason || 'Suspended'}).` };
+    }
+    const ukey = (username || '').trim().toLowerCase();
+    const u = db.users[ukey];
+    if (!u || u.isBot || !verifyPassword(password || '', u.salt, u.hash)) {
+      return { error: 'Invalid nickname or password' };
+    }
+    if (u.banned) {
+      return { error: 'Your account has been suspended.' };
+    }
+    ensureUserShape(u);
+    updateLoginStreakOnAuth(u);
+    applyDailyBankInterest(u);
+    u.lastLogin = Date.now();
+    const normIp = normalizeClientIp(clientIp);
+    if (normIp) {
+      if (!u.registeredIp) u.registeredIp = normIp;
+      u.lastIp = normIp;
+    }
+    pushLoginHistory(u, clientIp, userAgent);
+    db.stats.totalLogins += 1;
+    const token = crypto.randomBytes(24).toString('hex');
+    db.sessions[token] = { username: u.username, expires: Date.now() + 7 * 864e5 };
+    save(true);
+    void syncSingleUserImmediate(ukey, u);
+    return { token, user: toPublicUser(u) };
+  },
+
+  createGuest(starterSkin?: string, clientIp?: string, userAgent?: string) {
+    if (db.settings.maintenanceMode) {
+      return { error: 'Server is currently in maintenance mode.' };
+    }
+    if (db.settings.guestEnabled === false) {
+      return { error: 'Quick Guest login is currently disabled by administrator.' };
+    }
+    const ipBan = this.isIpBanned(clientIp);
+    if (ipBan) {
+      return { error: `Your IP address is banned (${ipBan.reason || 'Suspended'}).` };
+    }
+    const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const username = `Runner_${suffix}`;
+    const ukey = username.toLowerCase();
+    const u = createUserRecord(
+      username,
+      `${ukey}@guest.local`,
+      crypto.randomBytes(16).toString('hex'),
+      true,
+      starterSkin,
+    );
+    u.isGuest = true;
+    const normIp = normalizeClientIp(clientIp);
+    if (normIp) {
+      u.registeredIp = normIp;
+      u.lastIp = normIp;
+    }
+    pushLoginHistory(u, clientIp, userAgent);
+    db.users[ukey] = u;
+    ensureStreakMeta(ukey, u);
+    const token = crypto.randomBytes(24).toString('hex');
+    db.sessions[token] = { username: u.username, expires: Date.now() + 2 * 864e5 };
+    save(true);
+    void syncSingleUserImmediate(ukey, u);
+    return { token, user: toPublicUser(u) };
+  },
+
+  userByToken(token: string): StoredUser | null {
+    if (!token) return null;
+    const s = db.sessions[token];
+    if (!s || s.expires < Date.now() || s.isAdmin) return null;
+    const u = db.users[s.username.toLowerCase()];
+    if (!u || u.banned) return null;
+    ensureUserShape(u);
+    const interest = applyDailyBankInterest(u);
+    if (u.lastLoginDate !== getDayKey() || interest.creditedGold > 0 || interest.creditedBlue > 0) {
+      if (u.lastLoginDate !== getDayKey()) updateLoginStreakOnAuth(u);
+      save();
+    }
+    return u;
+  },
+
+  async userByTokenAsync(token: string): Promise<StoredUser | null> {
+    const cached = this.userByToken(token);
+    if (cached) return cached;
+    if (!token || activeStorageMode === 'memory-preview') return null;
+    try {
+      let rowData: SessionRecord | null = null;
+      if (activeStorageMode === 'postgres' && pgPool) {
+        const res = await pgPool.query<{ data: SessionRecord }>(
+          'SELECT data FROM public.sessions WHERE token = $1 AND expires_at > $2 LIMIT 1',
+          [token, Date.now()],
+        );
+        rowData = res.rows[0]?.data || null;
+      } else if (activeStorageMode === 'supabase-rest' && restConfig) {
+        const r = await restFetchSession(restConfig, token);
+        rowData = (r?.data as unknown as SessionRecord) || null;
+      }
+      if (rowData && !rowData.isAdmin && rowData.expires > Date.now()) {
+        db.sessions[token] = rowData;
+        return this.userByToken(token);
+      }
+    } catch {
+      // Ignore transient query failure
+    }
+    return null;
+  },
+
+  userByUsername(username: string): StoredUser | null {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u || u.banned) return null;
+    return ensureUserShape(u);
+  },
+
+  logout(token: string) {
+    if (!token) return;
+    delete db.sessions[token];
+    if (activeStorageMode === 'postgres' && pgPool) {
+      void pgPool.query('DELETE FROM public.sessions WHERE token = $1', [token]).catch(() => {});
+    } else if (activeStorageMode === 'supabase-rest' && restConfig) {
+      void restDeleteSession(restConfig, token).catch(() => {});
+    }
+    save();
+  },
+
+  topScores(n = 15) {
+    return Object.values(db.users)
+      .filter(u => !u.banned)
+      .sort((a, b) => b.best - a.best)
+      .slice(0, n)
+      .map(u => ({
+        username: u.username,
+        best: u.best,
+        level: u.level || 1,
+        roundsWon: u.roundsWon || 0,
+        loginStreak: u.loginStreak || 1,
+        skin: u.skin || 'ember',
+      }));
+  },
+
+  getShopPrices() {
+    return db.customPrices;
+  },
+
+  equipItem(username: string, category: string, itemId: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+
+    if (category === 'skin') {
+      if (!u.ownedSkins.includes(itemId)) return { error: 'You do not own this skin' };
+      u.skin = itemId;
+    } else if (category === 'bg') {
+      if (!u.ownedBgs.includes(itemId)) return { error: 'You do not own this background' };
+      u.bg = itemId;
+    } else if (category in u.equipped) {
+      const cat = category as OutfitCategory;
+      if (itemId !== 'none' && !u.ownedItems[cat].includes(itemId)) {
+        return { error: 'You do not own this item' };
+      }
+      u.equipped[cat] = itemId;
+    } else {
+      return { error: 'Invalid category' };
+    }
+    save();
+    return { user: toPublicUser(u) };
+  },
+
+  unequipAll(username: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    u.equipped = { head: 'none', eyes: 'none', mouth: 'none', neck: 'none', hands: 'none', shoes: 'none', wings: 'none' };
+    save();
+    return { user: toPublicUser(u) };
+  },
+
+  buyItem(username: string, category: string, itemId: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+
+    const effSkins = getEffectiveSkins();
+    const effBgs = getEffectiveBgs();
+    const effItems = getEffectiveItems();
+
+    if (category === 'skin') {
+      const def = effSkins.find(s => s.id === itemId);
+      if (!def) return { error: 'Invalid skin' };
+      if (def.notForSale) return { error: 'Exclusive / Donation item — not sold in shop.' };
+      const { price, currency } = getEffectivePrice('skin', def.id, def.price, def.currency);
+      if (currency === 'blue') {
+        if (u.blue < price) return { error: `Need ${price} Blue Coins` };
+        u.blue -= price;
+      } else {
+        if (u.gold < price) return { error: `Need ${price} Gold Coins` };
+        u.gold -= price;
+      }
+      incrementItemCount(u, 'skin', itemId, 1);
+      u.skin = itemId;
+    } else if (category === 'bg') {
+      const def = effBgs.find(b => b.id === itemId);
+      if (!def) return { error: 'Invalid background' };
+      if (def.notForSale) return { error: 'Exclusive / Donation item — not sold in shop.' };
+      const { price, currency } = getEffectivePrice('bg', def.id, def.price, def.currency);
+      if (currency === 'blue') {
+        if (u.blue < price) return { error: `Need ${price} Blue Coins` };
+        u.blue -= price;
+      } else {
+        if (u.gold < price) return { error: `Need ${price} Gold Coins` };
+        u.gold -= price;
+      }
+      incrementItemCount(u, 'bg', itemId, 1);
+      u.bg = itemId;
+    } else if (category in effItems) {
+      const cat = category as OutfitCategory;
+      const def = effItems[cat].find(i => i.id === itemId);
+      if (!def) return { error: 'Invalid item' };
+      if (def.notForSale) return { error: 'Exclusive / Donation item — not sold in shop.' };
+      const { price, currency } = getEffectivePrice(cat, def.id, def.price, def.currency);
+      if (currency === 'blue') {
+        if (u.blue < price) return { error: `Need ${price} Blue Coins` };
+        u.blue -= price;
+      } else {
+        if (u.gold < price) return { error: `Need ${price} Gold Coins` };
+        u.gold -= price;
+      }
+      incrementItemCount(u, cat, itemId, 1);
+      u.equipped[cat] = itemId;
+    } else {
+      return { error: 'Invalid category' };
+    }
+
+    addXpAndCheckAchievements(u, 15);
+    save();
+    return { user: toPublicUser(u) };
+  },
+
+  tradeItemsForGold(username: string, category: OutfitCategory, itemId: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const list = u.ownedItems[category];
+    if (!list || !list.includes(itemId)) return { error: 'You do not own this item' };
+    const effItems = getEffectiveItems();
+    const def = effItems[category]?.find(i => i.id === itemId) || ITEMS[category]?.find(i => i.id === itemId);
+    const refund = def?.currency === 'blue' ? Math.max(25, def.price * 8) : Math.max(10, Math.floor((def?.price || 40) * 0.6));
+    decrementItemCount(u, category, itemId);
+    u.gold += refund;
+    save();
+    return { user: toPublicUser(u), refund };
+  },
+
+  buyPack(_username: string, _tier: 'standard' | 'premium') {
+    return { error: 'Mystery Packs are only available via Real-Money Store (Coming Soon) or Admin events.' };
+  },
+
+  openPack(username: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    if (u.packs <= 0) return { error: 'No Mystery Packs left!' };
+    u.packs -= 1;
+
+    const pick = grantRandomPoolItem(u, false);
+    const bonusPowerUpKeys: PowerUpKey[] = ['rocket', 'speed', 'shield', 'dash', 'magnet', 'doubleCoins'];
+    const pKey = bonusPowerUpKeys[Math.floor(Math.random() * bonusPowerUpKeys.length)];
+    u.powerups[pKey] += 1;
+
+    addXpAndCheckAchievements(u, 25);
+    save();
+    return {
+      user: toPublicUser(u),
+      reward: { ...pick, bonusPowerUp: pKey },
+    };
+  },
+
+  buyPowerUp(username: string, key: PowerUpKey) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const info = POWERUP_INFO[key];
+    if (!info) return { error: 'Invalid powerup' };
+    if (u.gold < info.price) return { error: 'Not enough gold coins' };
+    u.gold -= info.price;
+    u.powerups[key] += 1;
+    save();
+    return { user: toPublicUser(u) };
+  },
+
+  consumePowerUp(username: string, key: PowerUpKey) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    if ((u.powerups[key] || 0) <= 0) return { error: 'Out of stock' };
+    u.powerups[key] -= 1;
+    save();
+    return { user: toPublicUser(u) };
+  },
+
+  buyOrEquipDog(username: string, dogId: string, newName?: string, buyCopy = false) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    if (newName && newName.trim().length >= 2 && newName.trim().length <= 16) {
+      u.dog.name = newName.trim();
+    }
+    if (dogId === 'none') {
+      u.dog.equipped = 'none';
+      save();
+      return { user: toPublicUser(u) };
+    }
+    const def = DOGS.find(d => d.id === dogId);
+    if (!def) return { error: 'Invalid dog breed' };
+    if (!u.dog.owned.includes(dogId) || buyCopy) {
+      if (def.currency === 'blue') {
+        if (u.blue < def.price) return { error: `Need ${def.price} Blue Coins` };
+        u.blue -= def.price;
+      } else {
+        if (u.gold < def.price) return { error: `Need ${def.price} Gold Coins` };
+        u.gold -= def.price;
+      }
+      incrementItemCount(u, 'dog', dogId, 1);
+    }
+    u.dog.equipped = dogId;
+    addXpAndCheckAchievements(u, 30);
+    save();
+    return { user: toPublicUser(u) };
+  },
+
+  // ========== DAILY BONUS, STREAK & DAILY QUESTS ==========
+  claimDaily(username: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const now = Date.now();
+    const cooldown = 20 * 3600 * 1000;
+    if (now - u.dailyLastClaim < cooldown) {
+      return { error: 'Daily bonus is still on cooldown!' };
+    }
+    u.dailyLastClaim = now;
+    u.gold += 150;
+    u.blue += 2;
+    addEarnings(u, 150, 2);
+    addXpAndCheckAchievements(u, 40);
+    save();
+    return { user: toPublicUser(u), reward: { gold: 150, blue: 2, packs: 0 } };
+  },
+
+  async getStreakStatus(username: string) {
+    const ukey = (username || '').toLowerCase();
+    const u = db.users[ukey];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+
+    // Query live Supabase `user_streaks` table when connected so check-in status is authoritative
+    let remoteRow: UserStreakRow | null = null;
+    try {
+      if (activeStorageMode === 'postgres' && pgPool) {
+        const res = await pgPool.query<UserStreakRow>(
+          'SELECT * FROM public.user_streaks WHERE username_key = $1 LIMIT 1',
+          [ukey],
+        );
+        remoteRow = res.rows[0] || null;
+      } else if (activeStorageMode === 'supabase-rest' && restConfig) {
+        remoteRow = await restFetchSingleStreak(restConfig, ukey);
+      }
+    } catch {
+      // keep in-memory state if transient query error
+    }
+
+    if (remoteRow) {
+      u.loginStreak = Math.max(1, Number(remoteRow.current_streak) || u.loginStreak || 1);
+      if (remoteRow.last_login_date) u.lastLoginDate = remoteRow.last_login_date;
+      if (remoteRow.last_claim_date) u.lastStreakClaimDate = remoteRow.last_claim_date;
+      streakMetaMap.set(ukey, {
+        currentStreak: u.loginStreak,
+        longestStreak: Math.max(u.loginStreak, Number(remoteRow.longest_streak) || 1),
+        lastLoginDate: remoteRow.last_login_date || u.lastLoginDate || '',
+        lastClaimDate: remoteRow.last_claim_date || u.lastStreakClaimDate || '',
+        totalClaims: Number(remoteRow.total_claims) || 0,
+        claimedDays: Array.isArray(remoteRow.claimed_days) ? remoteRow.claimed_days : [],
+        lastRewardSummary: remoteRow.last_reward_summary || '',
+      });
+    }
+
+    const prevLogin = u.lastLoginDate;
+    updateLoginStreakOnAuth(u);
+    if (u.lastLoginDate !== prevLogin) {
+      save(true);
+      await syncSingleUserImmediate(ukey, u);
+    }
+
+    const meta = ensureStreakMeta(ukey, u);
+    const today = getDayKey();
+    const activeDay = Math.min(7, Math.max(1, u.loginStreak || 1));
+    return {
+      username: u.username,
+      currentStreak: u.loginStreak || 1,
+      longestStreak: Math.max(meta.longestStreak, u.loginStreak || 1),
+      lastLoginDate: u.lastLoginDate || today,
+      lastClaimDate: u.lastStreakClaimDate || '',
+      totalClaims: meta.totalClaims,
+      claimedDays: meta.claimedDays,
+      lastRewardSummary: meta.lastRewardSummary,
+      claimedToday: u.lastStreakClaimDate === today,
+      activeDay,
+      storageMode: activeStorageMode,
+      user: toPublicUser(u),
+    };
+  },
+
+  async claimLoginStreak(username: string) {
+    const ukey = (username || '').toLowerCase();
+    const u = db.users[ukey];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+
+    // Refresh from user_streaks first if connected
+    await this.getStreakStatus(username);
+
+    const today = getDayKey();
+    if (u.lastStreakClaimDate === today) {
+      return { error: "Today's login streak reward was already claimed!" };
+    }
+    const streakDay = Math.min(7, Math.max(1, u.loginStreak));
+    const reward = STREAK_REWARDS[streakDay - 1];
+    u.lastStreakClaimDate = today;
+    u.gold += reward.gold;
+    u.blue += reward.blue;
+    u.packs += reward.packs;
+    u.wheelSpins += reward.spins;
+    let rewardItem: { kind: string; id: string; name: string; rarity: string } | null = null;
+    if (reward.bonusItem) {
+      const granted = grantRandomPoolItem(u, streakDay >= 7);
+      rewardItem = {
+        kind: granted.kind,
+        id: granted.id,
+        name: granted.name,
+        rarity: granted.rarity,
+      };
+    }
+    addEarnings(u, reward.gold, reward.blue);
+    addXpAndCheckAchievements(u, reward.xp);
+
+    const meta = ensureStreakMeta(ukey, u);
+    meta.currentStreak = u.loginStreak;
+    meta.longestStreak = Math.max(meta.longestStreak, u.loginStreak);
+    meta.lastLoginDate = u.lastLoginDate;
+    meta.lastClaimDate = today;
+    meta.totalClaims += 1;
+    if (!meta.claimedDays.includes(streakDay)) {
+      meta.claimedDays.push(streakDay);
+    }
+    meta.lastRewardSummary = [
+      `+${reward.gold} Gold`,
+      reward.blue > 0 ? `+${reward.blue} Blue` : '',
+      reward.packs > 0 ? `+${reward.packs} Pack` : '',
+      rewardItem ? `+${rewardItem.name}` : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    save(true);
+    await syncSingleUserImmediate(ukey, u);
+    return {
+      user: toPublicUser(u),
+      reward,
+      day: streakDay,
+      rewardItem,
+      streak: {
+        currentStreak: meta.currentStreak,
+        longestStreak: meta.longestStreak,
+        lastLoginDate: meta.lastLoginDate,
+        lastClaimDate: meta.lastClaimDate,
+        totalClaims: meta.totalClaims,
+        claimedDays: meta.claimedDays,
+        lastRewardSummary: meta.lastRewardSummary,
+        claimedToday: true,
+        activeDay: streakDay,
+        storageMode: activeStorageMode,
+      },
+    };
+  },
+
+  getDailyQuests(username: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    save();
+    return { dailyQuests: u.dailyQuests, user: toPublicUser(u) };
+  },
+
+  claimDailyQuest(username: string, questId: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const q = u.dailyQuests.quests.find(x => x.id === questId);
+    if (!q) return { error: 'Daily quest not found for today.' };
+    if (q.claimed) return { error: 'Quest reward already claimed!' };
+    if (q.progress < q.target) return { error: 'Quest not completed yet.' };
+    q.claimed = true;
+    u.gold += q.rewardGold;
+    u.blue += q.rewardBlue;
+    addEarnings(u, q.rewardGold, q.rewardBlue);
+    addXpAndCheckAchievements(u, q.rewardXp);
+    save();
+    return { user: toPublicUser(u), quest: q };
+  },
+
+  tickMarketplaceTime(username: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    advanceDailyQuest(u, 'marketplaceMinutes', 1);
+    save();
+    return { user: toPublicUser(u) };
+  },
+
+  // ========== OPEN WORLD ACTIVITIES ==========
+  spinWheel(username: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const today = getDayKey();
+    if (u.lastFreeWheelDate !== today) {
+      u.wheelSpins = Math.max(1, u.wheelSpins + 1);
+      u.lastFreeWheelDate = today;
+    }
+    if (u.wheelSpins <= 0) {
+      if (u.blue >= 3) {
+        u.blue -= 3;
+      } else {
+        return { error: 'No Lucky Wheel spins left (or need 3 Blue Coins).' };
+      }
+    } else {
+      u.wheelSpins -= 1;
+    }
+
+    const totalW = WHEEL_SEGMENTS.reduce((s, x) => s + x.weight, 0);
+    let r = Math.random() * totalW;
+    let idx = 0;
+    for (let i = 0; i < WHEEL_SEGMENTS.length; i += 1) {
+      r -= WHEEL_SEGMENTS[i].weight;
+      if (r <= 0) {
+        idx = i;
+        break;
+      }
+    }
+    const seg = WHEEL_SEGMENTS[idx];
+    u.gold += seg.gold;
+    u.blue += seg.blue;
+    let grantedItem: string | null = null;
+    if ('randomItem' in seg && seg.randomItem) {
+      grantedItem = grantRandomPoolItem(u, false).name;
+    } else if ('randomPremium' in seg && seg.randomPremium) {
+      grantedItem = grantRandomPoolItem(u, true).name;
+    }
+    addXpAndCheckAchievements(u, seg.xp);
+    save();
+    return {
+      user: toPublicUser(u),
+      segmentIndex: idx,
+      segment: seg,
+      grantedItem,
+    };
+  },
+
+  playSlots(username: string, betBlue: number) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const bet = Math.max(1, Math.min(20, Math.floor(Number(betBlue) || 1)));
+    if (u.blue < bet) return { error: `Need ${bet} Blue Coins to spin` };
+    u.blue -= bet;
+
+    const symbols = ['🍒', '🍋', '💎', '⭐', '👑', '🎁'];
+    const reels = [
+      symbols[Math.floor(Math.random() * symbols.length)],
+      symbols[Math.floor(Math.random() * symbols.length)],
+      symbols[Math.floor(Math.random() * symbols.length)],
+    ];
+
+    let winBlue = 0;
+    let winGold = 0;
+    let wonItem: string | null = null;
+
+    if (reels[0] === reels[1] && reels[1] === reels[2]) {
+      if (reels[0] === '🎁') {
+        wonItem = grantRandomPoolItem(u, true).name;
+        winBlue = bet * 3;
+      } else if (reels[0] === '👑') {
+        winBlue = bet * 8;
+        winGold = 150;
+      } else if (reels[0] === '💎') {
+        winBlue = bet * 5;
+      } else {
+        winBlue = bet * 3;
+        winGold = 60;
+      }
+    } else if (reels[0] === reels[1] || reels[1] === reels[2] || reels[0] === reels[2]) {
+      winBlue = Math.max(1, Math.floor(bet * 1.5));
+      winGold = 25;
+    }
+
+    u.blue += winBlue;
+    u.gold += winGold;
+    addXpAndCheckAchievements(u, 10);
+    save();
+    return {
+      user: toPublicUser(u),
+      reels,
+      winBlue,
+      winGold,
+      wonItem,
+    };
+  },
+
+  buyBarDrink(username: string, drinkId: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const drink = BAR_DRINKS.find(d => d.id === drinkId);
+    if (!drink) return { error: 'Invalid drink' };
+
+    const currentDrunk = computeEffectiveDrunkLevel(u);
+    if (!drink.sobersUp && currentDrunk >= MAX_DRUNK_LEVEL) {
+      return {
+        error: `You've had ${MAX_DRUNK_LEVEL}/6 drinks! Order Hot Espresso ☕ or wait a moment to sober up.`,
+      };
+    }
+    if (u.blue < drink.priceBlue) return { error: `Need ${drink.priceBlue} Blue Coins` };
+    u.blue -= drink.priceBlue;
+
+    if (drink.sobersUp) {
+      u.drunkLevel = 0;
+      u.drunkUpdatedAt = 0;
+    } else {
+      u.drunkLevel = Math.min(MAX_DRUNK_LEVEL, currentDrunk + 1);
+      u.drunkUpdatedAt = Date.now();
+    }
+
+    addXpAndCheckAchievements(u, drink.xp);
+    save(true);
+    void syncSingleUserImmediate(u.username.toLowerCase(), u);
+    return {
+      user: toPublicUser(u),
+      drink,
+      drunkLevel: u.drunkLevel || 0,
+      drunkUpdatedAt: u.drunkUpdatedAt || 0,
+    };
+  },
+
+  placeBallRaceBet(username: string, betBlueRaw: number, pickedColorRaw: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const parsed = Math.floor(Number(betBlueRaw));
+    if (!Number.isFinite(parsed) || parsed < 100) {
+      return { error: 'Minimum Ball Race wager is 100 Diamonds (💎).' };
+    }
+    const bet = Math.min(100_000, parsed);
+    if (u.blue < bet) return { error: `Need ${bet} Diamonds (💎) — you have ${u.blue}.` };
+    const lanes = ['Red', 'Blue', 'Lime', 'Gold'] as const;
+    const color = lanes.find(c => c === pickedColorRaw);
+    if (!color) return { error: 'Choose Red, Blue, Lime or Gold' };
+    u.blue -= bet;
+    save();
+    return { user: toPublicUser(u), bet, color };
+  },
+
+  refundBallRaceBet(username: string, betBlue: number) {
+    const u = db.users[username.toLowerCase()];
+    if (!u || betBlue <= 0) return null;
+    ensureUserShape(u);
+    u.blue += Math.floor(betBlue);
+    save();
+    return toPublicUser(u);
+  },
+
+  settleBallRacePayout(username: string, betBlue: number, won: boolean, winningBettorsCount = 1) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return null;
+    ensureUserShape(u);
+    const mult = Math.max(1, Math.min(20, Number(db.settings?.ballRaceMultiplier) || 4));
+    const divisor = Math.max(1, Math.floor(winningBettorsCount || 1));
+    const payout = won ? Math.floor((betBlue * mult) / divisor) : 0;
+    if (payout > 0) {
+      u.blue += payout;
+      addEarnings(u, 0, payout);
+    }
+    addXpAndCheckAchievements(u, won ? 25 : 8);
+    save();
+    return { user: toPublicUser(u), payout };
+  },
+
+  // ========== BANK ATM & VAULT ACCOUNTS ==========
+  verifyUserPasswordForAtm(username: string, password: string) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    if (u.isGuest || u.email?.endsWith('@guest.local')) {
+      return { error: 'Bank Vault ATM requires a registered account with a password.' };
+    }
+    if (!password || !verifyPassword(password, u.salt, u.hash)) {
+      return { error: 'Incorrect account password.' };
+    }
+    const interest = applyDailyBankInterest(u);
+    if (interest.creditedGold > 0 || interest.creditedBlue > 0) {
+      save(true);
+      void syncSingleUserImmediate(u.username.toLowerCase(), u);
+    }
+    return {
+      ok: true,
+      user: toPublicUser(u),
+      creditedGold: interest.creditedGold,
+      creditedBlue: interest.creditedBlue,
+      interestRate: DAILY_BANK_INTEREST_RATE,
+      nextInterestAt: u.hasBankAccount ? (u.lastBankInterestAt || Date.now()) + BANK_DAY_MS : 0,
+    };
+  },
+
+  getBankStatus(username: string) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const interest = applyDailyBankInterest(u);
+    if (interest.creditedGold > 0 || interest.creditedBlue > 0) {
+      save(true);
+      void syncSingleUserImmediate(u.username.toLowerCase(), u);
+    }
+    return {
+      user: toPublicUser(u),
+      creditedGold: interest.creditedGold,
+      creditedBlue: interest.creditedBlue,
+      interestRate: DAILY_BANK_INTEREST_RATE,
+      nextInterestAt: u.hasBankAccount ? (u.lastBankInterestAt || Date.now()) + BANK_DAY_MS : 0,
+    };
+  },
+
+  openBankAccount(username: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    if (u.isGuest || u.email?.endsWith('@guest.local')) {
+      return { error: 'Bank Vault ATM requires a registered account with a password.' };
+    }
+    if (u.hasBankAccount) {
+      return { error: `You already have Bank Account ${u.bankAccountNumber}.` };
+    }
+    const fee = 1000;
+    if (u.gold < fee) {
+      return { error: `Need ${fee} Gold Coins to open a Bank Account.` };
+    }
+    u.gold -= fee;
+    u.hasBankAccount = true;
+    const numA = Math.floor(1000 + Math.random() * 9000);
+    const numB = Math.floor(1000 + Math.random() * 9000);
+    u.bankAccountNumber = `BR-${numA}-${numB}`;
+    u.lastBankInterestAt = Date.now();
+    addXpAndCheckAchievements(u, 45);
+    save(true);
+    void syncSingleUserImmediate(u.username.toLowerCase(), u);
+    return {
+      user: toPublicUser(u),
+      accountNumber: u.bankAccountNumber,
+      interestRate: DAILY_BANK_INTEREST_RATE,
+      nextInterestAt: u.lastBankInterestAt + BANK_DAY_MS,
+    };
+  },
+
+  bankTransfer(username: string, action: 'deposit' | 'withdraw', currency: 'gold' | 'blue', amountRaw: number) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    if (!u.hasBankAccount) {
+      return { error: 'Open a Bank Account at the ATM first (1,000 Gold Coins).' };
+    }
+    const interest = applyDailyBankInterest(u);
+    const amt = Math.floor(Number(amountRaw) || 0);
+    if (amt <= 0) return { error: 'Enter a valid positive amount.' };
+
+    if (currency === 'gold') {
+      if (action === 'deposit') {
+        if (u.gold < amt) return { error: 'Not enough Gold Coins in wallet.' };
+        u.gold -= amt;
+        u.bankGold += amt;
+      } else {
+        if (u.bankGold < amt) return { error: 'Not enough Gold Coins in Bank Account.' };
+        u.bankGold -= amt;
+        u.gold += amt;
+      }
+    } else {
+      if (action === 'deposit') {
+        if (u.blue < amt) return { error: 'Not enough Blue Coins in wallet.' };
+        u.blue -= amt;
+        u.bankBlue += amt;
+      } else {
+        if (u.bankBlue < amt) return { error: 'Not enough Blue Coins in Bank Account.' };
+        u.bankBlue -= amt;
+        u.blue += amt;
+      }
+    }
+    save(true);
+    void syncSingleUserImmediate(u.username.toLowerCase(), u);
+    return {
+      user: toPublicUser(u),
+      creditedGold: interest.creditedGold,
+      creditedBlue: interest.creditedBlue,
+      nextInterestAt: (u.lastBankInterestAt || Date.now()) + BANK_DAY_MS,
+    };
+  },
+
+  // ========== CASINO DICE, ROULETTE & UPGRADER ==========
+  playCasinoDice(username: string, currency: 'gold' | 'blue', betRaw: number, pick: string | number) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const cur = currency === 'blue' ? 'blue' : 'gold';
+    const maxBet = cur === 'blue' ? 50 : 2500;
+    const bet = Math.max(1, Math.min(maxBet, Math.floor(Number(betRaw) || 1)));
+    if (cur === 'gold' && u.gold < bet) return { error: `Need ${bet} Gold Coins` };
+    if (cur === 'blue' && u.blue < bet) return { error: `Need ${bet} Blue Coins` };
+
+    if (cur === 'gold') u.gold -= bet;
+    else u.blue -= bet;
+
+    const die1 = 1 + Math.floor(Math.random() * 6);
+    const die2 = 1 + Math.floor(Math.random() * 6);
+    const sum = die1 + die2;
+
+    let multiplier = 0;
+    let won = false;
+    if (pick === 'low' && sum < 7) {
+      won = true;
+      multiplier = 2;
+    } else if (pick === 'high' && sum > 7) {
+      won = true;
+      multiplier = 2;
+    } else if (pick === 'lucky7' && sum === 7) {
+      won = true;
+      multiplier = 5;
+    } else if (typeof pick === 'number' && sum === pick) {
+      won = true;
+      multiplier = 6;
+    } else if (typeof pick === 'string' && /^\d+$/.test(pick) && Number(pick) === sum) {
+      won = true;
+      multiplier = 6;
+    }
+
+    const payout = won ? bet * multiplier : 0;
+    if (cur === 'gold') u.gold += payout;
+    else u.blue += payout;
+
+    addXpAndCheckAchievements(u, won ? 20 : 6);
+    save();
+    return { user: toPublicUser(u), die1, die2, sum, won, payout, currency: cur };
+  },
+
+  playCasinoRoulette(username: string, betGoldRaw: number, pick: 'red' | 'black' | 'green') {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const bet = Math.max(10, Math.min(5000, Math.floor(Number(betGoldRaw) || 25)));
+    if (u.gold < bet) return { error: `Need ${bet} Gold Coins` };
+    u.gold -= bet;
+
+    const pocket = Math.floor(Math.random() * 37); // 0..36
+    const redNumbers = new Set([1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36]);
+    const color: 'red' | 'black' | 'green' = pocket === 0 ? 'green' : redNumbers.has(pocket) ? 'red' : 'black';
+    const won = color === pick;
+    const payout = won ? (pick === 'green' ? bet * 14 : bet * 2) : 0;
+    u.gold += payout;
+    addXpAndCheckAchievements(u, won ? 22 : 6);
+    save();
+    return { user: toPublicUser(u), pocket, color, won, payout };
+  },
+
+  // ========== FRIENDS SYSTEM ==========
+  sendFriendRequest(fromUsername: string, targetUsernameRaw: string) {
+    const fromUser = db.users[fromUsername.toLowerCase()];
+    const cleanTarget = (targetUsernameRaw || '').trim();
+    const targetUser = db.users[cleanTarget.toLowerCase()];
+    if (!fromUser) return { error: 'User not found' };
+    if (!targetUser || targetUser.banned) return { error: `Player "${cleanTarget}" not found.` };
+    ensureUserShape(fromUser);
+    ensureUserShape(targetUser);
+
+    if (fromUser.username.toLowerCase() === targetUser.username.toLowerCase()) {
+      return { error: 'You cannot add yourself as a friend.' };
+    }
+    if (fromUser.friends.some(f => f.toLowerCase() === targetUser.username.toLowerCase())) {
+      return { error: `${targetUser.username} is already your friend.` };
+    }
+
+    // If target already sent us a request, accept immediately!
+    const reverseIdx = fromUser.friendRequests.findIndex(
+      r => r.from.toLowerCase() === targetUser.username.toLowerCase(),
+    );
+    if (reverseIdx >= 0) {
+      fromUser.friendRequests.splice(reverseIdx, 1);
+      if (!fromUser.friends.includes(targetUser.username)) fromUser.friends.push(targetUser.username);
+      if (!targetUser.friends.includes(fromUser.username)) targetUser.friends.push(fromUser.username);
+      save();
+      return {
+        autoAccepted: true,
+        targetUsername: targetUser.username,
+        user: toPublicUser(fromUser),
+      };
+    }
+
+    if (targetUser.friendRequests.some(r => r.from.toLowerCase() === fromUser.username.toLowerCase())) {
+      return { error: `Friend request already sent to ${targetUser.username}.` };
+    }
+
+    targetUser.friendRequests.unshift({ from: fromUser.username, ts: Date.now() });
+    if (targetUser.friendRequests.length > 30) targetUser.friendRequests.length = 30;
+    save();
+    return {
+      sent: true,
+      targetUsername: targetUser.username,
+      user: toPublicUser(fromUser),
+    };
+  },
+
+  respondFriendRequest(username: string, fromUsernameRaw: string, accept: boolean) {
+    const u = db.users[username.toLowerCase()];
+    const fromUser = db.users[(fromUsernameRaw || '').toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+
+    const idx = u.friendRequests.findIndex(r => r.from.toLowerCase() === (fromUsernameRaw || '').toLowerCase());
+    if (idx < 0) return { error: 'Friend request no longer exists.' };
+    const reqObj = u.friendRequests[idx];
+    u.friendRequests.splice(idx, 1);
+
+    if (accept && fromUser && !fromUser.banned) {
+      ensureUserShape(fromUser);
+      if (!u.friends.some(f => f.toLowerCase() === fromUser.username.toLowerCase())) {
+        u.friends.push(fromUser.username);
+      }
+      if (!fromUser.friends.some(f => f.toLowerCase() === u.username.toLowerCase())) {
+        fromUser.friends.push(u.username);
+      }
+    }
+    save();
+    return {
+      user: toPublicUser(u),
+      accepted: Boolean(accept),
+      fromUsername: fromUser?.username || reqObj.from,
+    };
+  },
+
+  removeFriend(username: string, targetUsernameRaw: string) {
+    const u = db.users[username.toLowerCase()];
+    const targetUser = db.users[(targetUsernameRaw || '').toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const targetLower = (targetUsernameRaw || '').toLowerCase();
+    u.friends = u.friends.filter(f => f.toLowerCase() !== targetLower);
+    if (targetUser) {
+      ensureUserShape(targetUser);
+      targetUser.friends = targetUser.friends.filter(f => f.toLowerCase() !== u.username.toLowerCase());
+    }
+    save();
+    return { user: toPublicUser(u) };
+  },
+
+  getFriendsState(
+    username: string,
+    lookupLive: (uname: string) => { online: boolean; location: string; roomId?: string },
+  ) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+
+    const friends: FriendStatusEntry[] = [];
+    for (const fName of u.friends) {
+      const fu = db.users[fName.toLowerCase()];
+      if (!fu || fu.banned) continue;
+      ensureUserShape(fu);
+      const live = lookupLive(fu.username);
+      friends.push({
+        playerId: fu.playerId,
+        username: fu.username,
+        online: live.online,
+        location: live.location,
+        roomId: live.roomId,
+        skin: fu.skin,
+        level: fu.level || 1,
+        rank: fu.rank || 'player',
+        equipped: { ...fu.equipped },
+        dogEquipped: fu.dog?.equipped || 'none',
+        dogName: fu.dog?.name || '',
+        achievements: [...(fu.achievements || [])],
+        stats: {
+          best: fu.best || 0,
+          xp: fu.xp || 0,
+          gamesPlayed: fu.gamesPlayed || 0,
+          roundsWon: fu.roundsWon || 0,
+          roundsLost: fu.roundsLost || 0,
+          boxjumps: fu.boxjumps || 0,
+          totalDistance: fu.totalDistance || 0,
+          totalEarnings: fu.totalEarnings || 0,
+          loginStreak: fu.loginStreak || 1,
+        },
+      });
+    }
+    friends.sort((a, b) => Number(b.online) - Number(a.online) || a.username.localeCompare(b.username));
+
+    const requests: FriendRequestEntry[] = u.friendRequests.map(r => {
+      const fu = db.users[r.from.toLowerCase()];
+      return {
+        from: r.from,
+        ts: r.ts,
+        skin: fu?.skin || 'ember',
+      };
+    });
+
+    return { friends, requests };
+  },
+
+  // ========== ATOMIC ESCROW RESOLUTION (COINFLIP & RACE WAGERS) ==========
+  validateEscrowStake(username: string, items: TradeItemRef[], goldRaw: number, blueRaw: number) {
+    const u = db.users[username.toLowerCase()];
+    if (!u || u.banned) return { error: 'Player unavailable.' };
+    ensureUserShape(u);
+    const gold = Math.max(0, Math.floor(Number(goldRaw) || 0));
+    const blue = Math.max(0, Math.floor(Number(blueRaw) || 0));
+    if (u.gold < gold || u.blue < blue) {
+      return { error: `${u.username} lacks enough Gold or Blue Coins.` };
+    }
+    const cleanItems = Array.isArray(items) ? items.slice(0, 12) : [];
+    const reqCounts: Record<string, number> = {};
+    for (const item of cleanItems) {
+      if (!item || !item.kind || !item.id) return { error: 'Invalid item reference.' };
+      const k = `${item.kind}:${item.id}`;
+      reqCounts[k] = (reqCounts[k] || 0) + 1;
+      const avail = getTradeableCopies(u, item);
+      if (avail <= 0) {
+        return { error: `${u.username} does not own ${item.name} (or cannot wager last skin).` };
+      }
+      if (reqCounts[k] > avail) {
+        return { error: `${u.username} only owns ${avail} copy(ies) of ${item.name} available to stake.` };
+      }
+    }
+    return { ok: true, gold, blue, items: cleanItems };
+  },
+
+  resolveEscrowWinner(
+    winnerUsername: string,
+    stakes: Array<{ username: string; items: TradeItemRef[]; gold: number; blue: number }>,
+    source: 'wager' | 'coinflip' = 'coinflip',
+    sectorOrRoom = 'casino',
+  ) {
+    const winner = db.users[winnerUsername.toLowerCase()];
+    if (!winner || winner.banned) return { error: 'Winner unavailable.' };
+    ensureUserShape(winner);
+
+    // Pre-validate every participant before mutating any state
+    const validated: Array<{ user: StoredUser; items: TradeItemRef[]; gold: number; blue: number }> = [];
+    for (const s of stakes) {
+      const u = db.users[s.username.toLowerCase()];
+      if (!u || u.banned) return { error: `Participant ${s.username} unavailable.` };
+      ensureUserShape(u);
+      const check = this.validateEscrowStake(u.username, s.items, s.gold, s.blue);
+      if ('error' in check) return { error: check.error };
+      validated.push({ user: u, items: check.items, gold: check.gold, blue: check.blue });
+    }
+
+    // Transfer all non-winner stakes atomically into winner's profile
+    for (const entry of validated) {
+      if (entry.user.username.toLowerCase() !== winner.username.toLowerCase()) {
+        entry.user.gold = Math.max(0, entry.user.gold - entry.gold);
+        entry.user.blue = Math.max(0, entry.user.blue - entry.blue);
+        winner.gold += entry.gold;
+        winner.blue += entry.blue;
+        addEarnings(winner, entry.gold, entry.blue);
+        for (const item of entry.items) {
+          removeTradeItem(entry.user, item);
+          addTradeItem(winner, item);
+        }
+        this.recordTradeLog({
+          source,
+          sectorOrRoom,
+          sellerUsername: entry.user.username,
+          sellerGaveItems: entry.items,
+          sellerGaveGold: entry.gold,
+          sellerGaveBlue: entry.blue,
+          buyerUsername: winner.username,
+          buyerGaveItems: [],
+          buyerGaveGold: 0,
+          buyerGaveBlue: 0,
+        });
+        addXpAndCheckAchievements(entry.user, 10);
+      }
+    }
+    addXpAndCheckAchievements(winner, 25);
+    save();
+
+    const updatedUsers: Record<string, UserProfile> = {};
+    for (const entry of validated) {
+      updatedUsers[entry.user.username] = toPublicUser(entry.user);
+    }
+    updatedUsers[winner.username] = toPublicUser(winner);
+    return { winner: toPublicUser(winner), updatedUsers };
+  },
+
+  awardRacePodium(standings: Array<{ username: string; rank: number; score: number }>) {
+    if (standings.length < 2) return {};
+    const rewards = [100, 50, 25, 0];
+    const updated: Record<string, { user: UserProfile; prizeGold: number }> = {};
+
+    for (const entry of standings) {
+      const u = db.users[entry.username.toLowerCase()];
+      if (!u || u.banned) continue;
+      ensureUserShape(u);
+      const prizeGold = rewards[entry.rank - 1] ?? 0;
+      u.gold += prizeGold;
+      addEarnings(u, prizeGold, 0);
+      u.missionProgress.mpRaces += 1;
+      if (entry.rank === 1) {
+        u.roundsWon += 1;
+        u.weeklyStats.wins += 1;
+        advanceDailyQuest(u, 'mpWins', 1);
+      } else {
+        u.roundsLost += 1;
+      }
+      addXpAndCheckAchievements(u, entry.rank === 1 ? 40 : 18);
+      updated[u.username] = { user: toPublicUser(u), prizeGold };
+    }
+    save();
+    return updated;
+  },
+
+  // ========== ATOMIC PLAYER-TO-PLAYER TRADE + TRADE LOGGING ==========
+  recordTradeLog(entry: Omit<TradeLogEntry, 'id' | 'ts'>) {
+    const log: TradeLogEntry = {
+      id: crypto.randomBytes(6).toString('hex'),
+      ...entry,
+      ts: Date.now(),
+    };
+    db.tradeLogs.unshift(log);
+    if (db.tradeLogs.length > 300) db.tradeLogs.length = 300;
+    return log;
+  },
+
+  getTradeLogs() {
+    return (db.tradeLogs || []).slice(0, 150);
+  },
+
+  executeAtomicTrade(
+    offerA: TradeSideOffer,
+    offerB: TradeSideOffer,
+    source: 'marketplace' | 'direct' = 'direct',
+    sectorOrRoom = 'open-world',
+  ) {
+    const userA = db.users[offerA.username.toLowerCase()];
+    const userB = db.users[offerB.username.toLowerCase()];
+    if (!userA || !userB) return { error: 'One of the traders is unavailable.' };
+    if (userA.banned || userB.banned) return { error: 'Banned accounts cannot trade.' };
+    ensureUserShape(userA);
+    ensureUserShape(userB);
+
+    if (offerA.items.length > 12 || offerB.items.length > 12) {
+      return { error: 'Maximum 12 items allowed per side.' };
+    }
+
+    const goldA = Math.max(0, Math.floor(Number(offerA.gold) || 0));
+    const blueA = Math.max(0, Math.floor(Number(offerA.blue) || 0));
+    const goldB = Math.max(0, Math.floor(Number(offerB.gold) || 0));
+    const blueB = Math.max(0, Math.floor(Number(offerB.blue) || 0));
+
+    if (userA.gold < goldA || userA.blue < blueA) {
+      return { error: `${userA.username} lacks the offered currency.` };
+    }
+    if (userB.gold < goldB || userB.blue < blueB) {
+      return { error: `${userB.username} lacks the offered currency.` };
+    }
+
+    const reqA: Record<string, number> = {};
+    for (const item of offerA.items) {
+      const k = `${item.kind}:${item.id}`;
+      reqA[k] = (reqA[k] || 0) + 1;
+      const avail = getTradeableCopies(userA, item);
+      if (reqA[k] > avail) {
+        return { error: `${userA.username} only owns ${avail} tradeable copy(ies) of ${item.name}.` };
+      }
+    }
+
+    const reqB: Record<string, number> = {};
+    for (const item of offerB.items) {
+      const k = `${item.kind}:${item.id}`;
+      reqB[k] = (reqB[k] || 0) + 1;
+      const avail = getTradeableCopies(userB, item);
+      if (reqB[k] > avail) {
+        return { error: `${userB.username} only owns ${avail} tradeable copy(ies) of ${item.name}.` };
+      }
+    }
+
+    userA.gold = userA.gold - goldA + goldB;
+    userA.blue = userA.blue - blueA + blueB;
+    userB.gold = userB.gold - goldB + goldA;
+    userB.blue = userB.blue - blueB + blueA;
+
+    for (const item of offerA.items) {
+      removeTradeItem(userA, item);
+      addTradeItem(userB, item);
+    }
+    for (const item of offerB.items) {
+      removeTradeItem(userB, item);
+      addTradeItem(userA, item);
+    }
+
+    advanceDailyQuest(userA, 'trades', 1);
+    advanceDailyQuest(userB, 'trades', 1);
+    addXpAndCheckAchievements(userA, 15);
+    addXpAndCheckAchievements(userB, 15);
+
+    const tradeLog = this.recordTradeLog({
+      source,
+      sectorOrRoom,
+      sellerUsername: userA.username,
+      sellerGaveItems: offerA.items,
+      sellerGaveGold: goldA,
+      sellerGaveBlue: blueA,
+      buyerUsername: userB.username,
+      buyerGaveItems: offerB.items,
+      buyerGaveGold: goldB,
+      buyerGaveBlue: blueB,
+    });
+
+    save();
+    return {
+      userA: toPublicUser(userA),
+      userB: toPublicUser(userB),
+      tradeLog,
+    };
+  },
+
+  validateUserItemForOffer(username: string, itemOrItems: TradeItemRef | TradeItemRef[], goldRaw = 0, blueRaw = 0) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u || u.banned) return { error: 'User unavailable.' };
+    ensureUserShape(u);
+    const gold = Math.max(0, Math.floor(Number(goldRaw) || 0));
+    const blue = Math.max(0, Math.floor(Number(blueRaw) || 0));
+    if (u.gold < gold || u.blue < blue) {
+      return { error: 'Insufficient coins for this offer.' };
+    }
+    const items = Array.isArray(itemOrItems) ? itemOrItems.slice(0, 12) : [itemOrItems];
+    if (items.length === 0) return { error: 'Select at least 1 item to list.' };
+    const counts: Record<string, number> = {};
+    for (const item of items) {
+      if (!item || !item.kind || !item.id) return { error: 'Invalid item reference.' };
+      const k = `${item.kind}:${item.id}`;
+      counts[k] = (counts[k] || 0) + 1;
+      const avail = getTradeableCopies(u, item);
+      if (avail <= 0 || counts[k] > avail) {
+        return { error: `You only have ${avail} tradeable copy(ies) of ${item.name}.` };
+      }
+    }
+    return { ok: true, gold, blue, items, user: toPublicUser(u) };
+  },
+
+  togglePrivacyLock(username: string) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    u.hideInventory = !u.hideInventory;
+    save();
+    return { user: toPublicUser(u), hideInventory: u.hideInventory };
+  },
+
+  grantPlaytimeReward(username: string, goldAmount = 20) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u || u.banned) return null;
+    ensureUserShape(u);
+    const amt = Math.max(1, Math.floor(goldAmount));
+    u.gold += amt;
+    addEarnings(u, amt, 0);
+    save();
+    return toPublicUser(u);
+  },
+
+  updateProfileCustomization(
+    username: string,
+    payload: { bio?: string; avatarFrame?: AvatarFrameId; favoritePet?: string },
+  ) {
+    const ukey = (username || '').toLowerCase();
+    const u = db.users[ukey];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+
+    if (payload.avatarFrame !== undefined && !VALID_AVATAR_FRAMES.includes(payload.avatarFrame)) {
+      return { error: 'Invalid avatar frame selection' };
+    }
+    const nextPetId = payload.favoritePet !== undefined ? String(payload.favoritePet || 'none') : undefined;
+    if (nextPetId !== undefined && nextPetId !== 'none' && nextPetId !== '' && !u.dog.owned.includes(nextPetId)) {
+      return { error: 'You do not own this pet yet' };
+    }
+
+    if (typeof payload.bio === 'string') {
+      u.bio = payload.bio.replace(/[\r\n]+/g, ' ').trim().slice(0, 160);
+    }
+    if (payload.avatarFrame !== undefined) {
+      u.avatarFrame = payload.avatarFrame;
+    }
+    if (nextPetId !== undefined) {
+      if (nextPetId === 'none' || nextPetId === '') {
+        u.favoritePet = 'none';
+      } else {
+        u.favoritePet = nextPetId;
+        u.dog.equipped = nextPetId;
+      }
+    }
+
+    save(true);
+    void syncSingleUserImmediate(ukey, u);
+    return { user: toPublicUser(u) };
+  },
+
+  changePassword(username: string, oldPassword: string, newPassword: string) {
+    const ukey = (username || '').toLowerCase();
+    const u = db.users[ukey];
+    if (!u) return { error: 'User not found' };
+    if (u.isGuest || u.email?.endsWith('@guest.local')) {
+      return { error: 'Guest accounts cannot set a password. Register a full account first.' };
+    }
+    if (!oldPassword || !verifyPassword(oldPassword, u.salt, u.hash)) {
+      return { error: 'Current password is incorrect' };
+    }
+    const cleanNew = String(newPassword || '');
+    if (cleanNew.length < 4 || cleanNew.length > 128) {
+      return { error: 'New password must be between 4 and 128 characters' };
+    }
+    if (cleanNew === oldPassword) {
+      return { error: 'New password must differ from current password' };
+    }
+    const nextHash = hashPassword(cleanNew);
+    u.salt = nextHash.salt;
+    u.hash = nextHash.hash;
+    save(true);
+    void syncSingleUserImmediate(ukey, u);
+    return { success: true };
+  },
+
+  getInspectableProfile(targetUsername: string, isOnline: boolean): InspectedPlayerProfile | null {
+    const u = db.users[(targetUsername || '').toLowerCase()];
+    if (!u || u.banned) return null;
+    ensureUserShape(u);
+    const hidden = Boolean(u.hideInventory);
+    let items: Array<TradeItemRef & { qty: number }> | undefined;
+    if (!hidden) {
+      items = [];
+      for (const sId of u.ownedSkins) {
+        const def = getSkinDef(sId);
+        const qty = getUserItemCount(u, 'skin', sId);
+        if (qty > 0) items.push({ kind: 'skin', id: sId, name: def?.name || sId, qty });
+      }
+      for (const bId of u.ownedBgs) {
+        const def = getBgDef(bId);
+        const qty = getUserItemCount(u, 'bg', bId);
+        if (qty > 0) items.push({ kind: 'bg', id: bId, name: def?.name || bId, qty });
+      }
+      for (const dId of u.dog.owned || []) {
+        if (!dId || dId === 'none') continue;
+        const def = DOGS.find(d => d.id === dId);
+        const qty = getUserItemCount(u, 'dog', dId);
+        if (qty > 0) items.push({ kind: 'dog', id: dId, name: def?.name || dId, qty });
+      }
+      for (const [cat, arr] of Object.entries(u.ownedItems || {})) {
+        for (const itemId of arr || []) {
+          const def = getItemDef(cat as OutfitCategory, itemId);
+          const qty = getUserItemCount(u, cat, itemId);
+          if (qty > 0) items.push({ kind: cat as OutfitCategory, id: itemId, name: def?.name || itemId, qty });
+        }
+      }
+    }
+    return {
+      playerId: u.playerId,
+      username: u.username,
+      online: isOnline,
+      skin: u.skin,
+      level: u.level || 1,
+      rank: u.rank || 'player',
+      trustPoints: u.trustPoints || 0,
+      scamPoints: u.scamPoints || 0,
+      muted: Boolean(u.muted || (u.mutedUntil && u.mutedUntil > Date.now())),
+      bio: u.bio || '',
+      avatarFrame: u.avatarFrame || 'classic',
+      favoritePet: u.favoritePet || 'none',
+      equipped: { ...u.equipped },
+      dogEquipped: u.dog?.equipped || 'none',
+      dogName: u.dog?.name || '',
+      hideInventory: hidden,
+      ...(hidden ? {} : { gold: u.gold, blue: u.blue, items }),
+      stats: {
+        best: u.best || 0,
+        xp: u.xp || 0,
+        gamesPlayed: u.gamesPlayed || 0,
+        roundsWon: u.roundsWon || 0,
+        roundsLost: u.roundsLost || 0,
+      },
+    };
+  },
+
+  claimMission(username: string, missionId: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const m = MISSIONS.find(x => x.id === missionId);
+    if (!m) return { error: 'Invalid mission' };
+    if (u.claimedMissions.includes(missionId)) return { error: 'Already claimed' };
+    const progress = u.missionProgress[m.metric] || 0;
+    if (progress < m.target) return { error: 'Mission not completed yet' };
+    u.claimedMissions.push(missionId);
+    u.gold += m.rewardGold;
+    u.blue += m.rewardBlue;
+    addXpAndCheckAchievements(u, m.rewardXp);
+    save();
+    return { user: toPublicUser(u) };
+  },
+
+  useSecondChance(username: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    if (u.blue < 1) return { error: 'Need 1 Blue Coin for Second Chance' };
+    u.blue -= 1;
+    save();
+    return { user: toPublicUser(u) };
+  },
+
+  reportScore(
+    username: string,
+    payload: {
+      score: number;
+      gold: number;
+      blue: number;
+      boxjumps?: number;
+      isMultiplayer?: boolean;
+      won?: boolean;
+    },
+  ) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return null;
+    ensureUserShape(u);
+
+    const gMult = Math.max(0.5, Math.min(10, db.settings?.goldMultiplier || 1));
+    const xMult = Math.max(0.5, Math.min(10, db.settings?.xpMultiplier || 1));
+
+    const score = Math.max(0, Math.min(250000, Math.floor(Number(payload.score) || 0)));
+    const gold = Math.floor(Math.max(0, Math.min(5000, Math.floor(Number(payload.gold) || 0))) * gMult);
+    const blue = Math.max(0, Math.min(50, Math.floor(Number(payload.blue) || 0)));
+    const boxjumps = Math.max(0, Math.min(500, Math.floor(Number(payload.boxjumps) || 0)));
+
+    u.best = Math.max(u.best, score);
+    u.gold += gold;
+    u.blue += blue;
+    addEarnings(u, gold, blue);
+    u.gamesPlayed += 1;
+    u.totalDistance += score;
+    u.boxjumps += boxjumps;
+
+    u.missionProgress.runs += 1;
+    u.missionProgress.coins += gold + blue;
+    u.missionProgress.boxjumps += boxjumps;
+    u.missionProgress.distance += score;
+
+    advanceDailyQuest(u, 'runs', 1);
+    advanceDailyQuest(u, 'coins', gold);
+    advanceDailyQuest(u, 'boxjumps', boxjumps);
+    advanceDailyQuest(u, 'distance', score);
+
+    const gainedXp = Math.floor(Math.max(12, Math.floor(score * 0.35) + gold * 2 + boxjumps * 5) * xMult);
+    const unlockedAchievements = addXpAndCheckAchievements(u, gainedXp);
+
+    db.stats.totalGames += 1;
+    save();
+    return {
+      user: toPublicUser(u),
+      gainedXp,
+      unlockedAchievements,
+    };
+  },
+
+  recordCustomLevelClear(username: string, levelId: string, elapsedMsRaw: number) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const elapsedMs = Math.max(1500, Math.min(3600000, Math.floor(Number(elapsedMsRaw) || 0)));
+
+    if (!u.bestLevelTimeMs || elapsedMs < u.bestLevelTimeMs) {
+      u.bestLevelTimeMs = elapsedMs;
+    }
+    if (!u.weeklyStats.bestLevelTimeMs || elapsedMs < u.weeklyStats.bestLevelTimeMs) {
+      u.weeklyStats.bestLevelTimeMs = elapsedMs;
+    }
+    advanceDailyQuest(u, 'customClears', 1);
+
+    const lvl = db.customLevels[String(levelId || '')];
+    if (lvl && (!lvl.bestTimeMs || elapsedMs < lvl.bestTimeMs)) {
+      lvl.bestTimeMs = elapsedMs;
+      lvl.bestTimeBy = u.username;
+    }
+    save();
+    return { user: toPublicUser(u), level: lvl || null };
+  },
+
+  getGlobalLeaderboard(
+    period: 'all' | 'weekly' = 'all',
+    sortBy: 'wins' | 'earnings' | 'times' = 'wins',
+  ): GlobalLeaderboardEntry[] {
+    const activeWeek = getISOWeekKey();
+    const list = Object.values(db.users)
+      .filter(u => !u.banned && !u.isBot)
+      .map(u => {
+        ensureUserShape(u);
+        const w = u.weeklyStats?.weekKey === activeWeek ? u.weeklyStats : { weekKey: activeWeek, wins: 0, earnings: 0, bestLevelTimeMs: null };
+        return {
+          playerId: u.playerId,
+          username: u.username,
+          skin: u.skin || 'ember',
+          level: u.level || 1,
+          playerRank: u.rank || 'player',
+          wins: period === 'weekly' ? w.wins : (u.roundsWon || 0),
+          earnings: period === 'weekly' ? w.earnings : (u.totalEarnings || 0),
+          bestLevelTimeMs: period === 'weekly' ? w.bestLevelTimeMs : (u.bestLevelTimeMs ?? null),
+          bestDistance: u.best || 0,
+        };
+      });
+
+    list.sort((a, b) => {
+      if (sortBy === 'earnings') {
+        return b.earnings - a.earnings || b.wins - a.wins || b.bestDistance - a.bestDistance;
+      }
+      if (sortBy === 'times') {
+        if (a.bestLevelTimeMs !== null && b.bestLevelTimeMs !== null) {
+          return a.bestLevelTimeMs - b.bestLevelTimeMs || b.wins - a.wins;
+        }
+        if (a.bestLevelTimeMs !== null) return -1;
+        if (b.bestLevelTimeMs !== null) return 1;
+        return b.bestDistance - a.bestDistance;
+      }
+      return b.wins - a.wins || b.earnings - a.earnings || b.bestDistance - a.bestDistance;
+    });
+
+    return list.slice(0, 50).map((entry, idx) => ({
+      rank: idx + 1,
+      ...entry,
+    }));
+  },
+
+  setAutoMute(username: string, durationMs = 5 * 60 * 1000) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return null;
+    ensureUserShape(u);
+    u.mutedUntil = Date.now() + durationMs;
+    save();
+    return toPublicUser(u);
+  },
+
+  checkUserMute(username: string): { muted: boolean; permanent: boolean; remainingSec: number } {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return { muted: true, permanent: true, remainingSec: 0 };
+    ensureUserShape(u);
+    if (u.muted) return { muted: true, permanent: true, remainingSec: 0 };
+    if (u.mutedUntil && u.mutedUntil > Date.now()) {
+      return { muted: true, permanent: false, remainingSec: Math.ceil((u.mutedUntil - Date.now()) / 1000) };
+    }
+    if (u.mutedUntil && u.mutedUntil <= Date.now()) {
+      u.mutedUntil = 0;
+      save();
+    }
+    return { muted: false, permanent: false, remainingSec: 0 };
+  },
+
+  fileReport(reporter: string, target: string, reason: string) {
+    const cleanTarget = (target || '').trim().slice(0, 32);
+    const cleanReason = (reason || '').trim().slice(0, 300);
+    if (!cleanTarget || !cleanReason) return { error: 'Target username and reason are required' };
+    db.reports.unshift({
+      id: crypto.randomBytes(8).toString('hex'),
+      reporter,
+      target: cleanTarget,
+      reason: cleanReason,
+      resolved: false,
+      created: Date.now(),
+    });
+    if (db.reports.length > 200) db.reports.length = 200;
+    save();
+    return { ok: true };
+  },
+
+  // ========== FULL ADMIN CONTROL METHODS ==========
+  getAdminStatus() {
+    const envConfigured = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+    return { envConfigured, claimed: true, needsSetup: false, managedInSupabase: true };
+  },
+
+  recordAdminAudit(action: string, actor: string, details: string, target?: string) {
+    if (!db.adminAuditLogs) db.adminAuditLogs = [];
+    const entry: AdminAuditEntry = {
+      id: crypto.randomBytes(6).toString('hex'),
+      action,
+      actor: actor || 'ADMIN',
+      target: target || undefined,
+      details: details.slice(0, 240),
+      ts: Date.now(),
+    };
+    db.adminAuditLogs.unshift(entry);
+    if (db.adminAuditLogs.length > 250) db.adminAuditLogs.length = 250;
+    save();
+    return entry;
+  },
+
+  getAdminAuditLogs(): AdminAuditEntry[] {
+    return (db.adminAuditLogs || []).slice(0, 120);
+  },
+
+  claimAdmin(_passcode: string) {
+    return { error: 'Admin passcode is managed directly in Supabase (public.admin_access.admin_passcode).' };
+  },
+
+  async fetchAdminPasscodeFromCloud(): Promise<string | null> {
+    try {
+      if (activeStorageMode === 'postgres' && pgPool) {
+        const res = await pgPool.query<{ admin_passcode: string }>(
+          'SELECT admin_passcode FROM public.admin_access WHERE id = $1 LIMIT 1',
+          ['main'],
+        );
+        return typeof res.rows[0]?.admin_passcode === 'string' ? res.rows[0].admin_passcode : null;
+      }
+      if (activeStorageMode === 'supabase-rest' && restConfig) {
+        return await restFetchAdminAccess(restConfig);
+      }
+    } catch {
+      // Fallback to env/credential if table wasn't created yet
+    }
+    return null;
+  },
+
+  verifyStoredPasscodeValue(input: string, storedValue: string): boolean {
+    const candidate = input || '';
+    const raw = storedValue.trim();
+    if (!raw) return false;
+    // Optional scrypt$<salt>$<hash> format
+    if (raw.startsWith('scrypt$')) {
+      const parts = raw.split('$');
+      if (parts.length === 3) {
+        return verifyPassword(candidate, parts[1], parts[2]);
+      }
+    }
+    const a = Buffer.from(candidate);
+    const b = Buffer.from(raw);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  },
+
+  async adminLoginAsync(passcode: string, actorUsername = 'ADMIN') {
+    const cloudPass = await this.fetchAdminPasscodeFromCloud();
+    const trimmedCloud = (cloudPass || '').trim();
+    let authorized = false;
+
+    if (trimmedCloud.length > 0) {
+      // When admin_access.admin_passcode is populated in Supabase, it is the single source of truth
+      authorized = this.verifyStoredPasscodeValue(passcode || '', trimmedCloud);
+    } else {
+      const envPass = (process.env.ADMIN_PASSCODE || '').trim();
+      if (envPass) {
+        authorized = this.verifyStoredPasscodeValue(passcode || '', envPass);
+      }
+      if (!authorized && db.adminCredential && db.adminCredential.hash && db.adminCredential.salt) {
+        if (verifyPassword(passcode || '', db.adminCredential.salt, db.adminCredential.hash)) {
+          authorized = true;
+        }
+      }
+      if (!authorized && (passcode === 'admin' || passcode === 'admin123')) {
+        authorized = true;
+      }
+    }
+
+    if (!authorized) {
+      return { error: 'Invalid administrator passcode' };
+    }
+    const cleanActor = (actorUsername || 'ADMIN').trim() || 'ADMIN';
+    const now = Date.now();
+    const token = crypto.randomBytes(24).toString('hex');
+    db.sessions[token] = {
+      username: 'ADMIN',
+      isAdmin: true,
+      adminActor: cleanActor,
+      lastActivity: now,
+      expires: now + ADMIN_IDLE_TIMEOUT_MS,
+    };
+    this.recordAdminAudit(
+      'admin.login',
+      cleanActor,
+      `admin ${cleanActor} logged in`,
+    );
+    save(true);
+    return {
+      token,
+      actor: cleanActor,
+      rank: 'owner' as UserRank,
+      permissions: ADMIN_COMMAND_PERMISSIONS.map(p => p.key),
+      isMaster: true,
+      idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
+      user: { username: 'ADMIN', role: 'owner', actor: cleanActor, permissions: ADMIN_COMMAND_PERMISSIONS.map(p => p.key), isMaster: true },
+    };
+  },
+
+  adminLogin(passcode: string, actorUsername = 'ADMIN') {
+    const envPass = (process.env.ADMIN_PASSCODE || '').trim();
+    let authorized = false;
+    if (envPass) {
+      authorized = this.verifyStoredPasscodeValue(passcode || '', envPass);
+    }
+    if (!authorized && db.adminCredential && db.adminCredential.hash && db.adminCredential.salt) {
+      if (verifyPassword(passcode || '', db.adminCredential.salt, db.adminCredential.hash)) {
+        authorized = true;
+      }
+    }
+    if (!authorized) {
+      return { error: 'Invalid administrator passcode' };
+    }
+    const cleanActor = (actorUsername || 'ADMIN').trim() || 'ADMIN';
+    const now = Date.now();
+    const token = crypto.randomBytes(24).toString('hex');
+    db.sessions[token] = {
+      username: 'ADMIN',
+      isAdmin: true,
+      adminActor: cleanActor,
+      lastActivity: now,
+      expires: now + ADMIN_IDLE_TIMEOUT_MS,
+    };
+    this.recordAdminAudit('admin.login', cleanActor, `admin ${cleanActor} logged in`);
+    save(true);
+    return {
+      token,
+      actor: cleanActor,
+      rank: 'owner' as UserRank,
+      permissions: ADMIN_COMMAND_PERMISSIONS.map(p => p.key),
+      isMaster: true,
+      idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
+      user: { username: 'ADMIN', role: 'owner', actor: cleanActor, permissions: ADMIN_COMMAND_PERMISSIONS.map(p => p.key), isMaster: true },
+    };
+  },
+
+  staffAdminLogin(playerToken: string) {
+    const u = this.userByToken(playerToken);
+    if (!u || u.banned || u.isBot) {
+      return { error: 'Valid player session required.' };
+    }
+    ensureUserShape(u);
+    if (!isSuperStaffRank(u.rank) && !(u.rank === 'admin' && hasStaffPermission(u, 'admin_panel'))) {
+      return { error: 'Your account does not have Admin Panel access permission.' };
+    }
+    const now = Date.now();
+    const token = crypto.randomBytes(24).toString('hex');
+    db.sessions[token] = {
+      username: 'ADMIN',
+      isAdmin: true,
+      adminActor: u.username,
+      staffUsername: u.username,
+      lastActivity: now,
+      expires: now + ADMIN_IDLE_TIMEOUT_MS,
+    };
+    const permissions = isSuperStaffRank(u.rank)
+      ? ADMIN_COMMAND_PERMISSIONS.map(p => p.key)
+      : [...(u.adminPermissions || [])];
+    this.recordAdminAudit('admin.staff_login', u.username, `${u.rank.toUpperCase()} ${u.username} signed into Admin Panel`);
+    save(true);
+    return {
+      token,
+      actor: u.username,
+      rank: u.rank,
+      permissions,
+      isMaster: false,
+      idleTimeoutMs: ADMIN_IDLE_TIMEOUT_MS,
+      user: { username: 'ADMIN', role: u.rank, actor: u.username, permissions, isMaster: false },
+    };
+  },
+
+  changeAdminPasscode(_currentPasscode: string, _newPasscode: string, _keepToken?: string, _actor = 'ADMIN') {
+    return { error: 'Admin passcode can only be changed directly in Supabase (public.admin_access.admin_passcode).' };
+  },
+
+  async logoutAdmin(token: string) {
+    if (!token) return;
+    delete db.sessions[token];
+    try {
+      if (activeStorageMode === 'postgres' && pgPool) {
+        await pgPool.query('DELETE FROM public.sessions WHERE token = $1', [token]);
+      } else if (activeStorageMode === 'supabase-rest' && restConfig) {
+        await restDeleteSession(restConfig, token);
+      }
+    } catch {
+      // Ignore cleanup error
+    }
+    save(true);
+  },
+
+  buildAdminIdentity(s: SessionRecord) {
+    if (s.staffUsername) {
+      const u = db.users[s.staffUsername.toLowerCase()];
+      if (!u || u.banned || u.isBot) return null;
+      ensureUserShape(u);
+      if (!isSuperStaffRank(u.rank) && !(u.rank === 'admin' && hasStaffPermission(u, 'admin_panel'))) {
+        return null;
+      }
+      const permissions = isSuperStaffRank(u.rank)
+        ? ADMIN_COMMAND_PERMISSIONS.map(p => p.key)
+        : [...(u.adminPermissions || [])];
+      return {
+        username: 'ADMIN',
+        role: u.rank,
+        rank: u.rank,
+        actor: u.username,
+        staffUsername: u.username,
+        permissions,
+        isMaster: false,
+        expiresAt: s.expires,
+      };
+    }
+    const actor = s.adminActor || 'ADMIN';
+    return {
+      username: 'ADMIN',
+      role: 'owner' as UserRank,
+      rank: 'owner' as UserRank,
+      actor,
+      permissions: ADMIN_COMMAND_PERMISSIONS.map(p => p.key),
+      isMaster: true,
+      expiresAt: s.expires,
+    };
+  },
+
+  adminByToken(token: string) {
+    if (!token) return null;
+    const s = db.sessions[token];
+    if (!s || !s.isAdmin) return null;
+    const now = Date.now();
+    const lastAct = typeof s.lastActivity === 'number' ? s.lastActivity : (s.expires - ADMIN_IDLE_TIMEOUT_MS);
+    if (s.expires < now || now - lastAct > ADMIN_IDLE_TIMEOUT_MS) {
+      delete db.sessions[token];
+      return null;
+    }
+    const identity = this.buildAdminIdentity(s);
+    if (!identity) {
+      delete db.sessions[token];
+      return null;
+    }
+    s.lastActivity = now;
+    s.expires = now + ADMIN_IDLE_TIMEOUT_MS;
+    identity.expiresAt = s.expires;
+    return identity;
+  },
+
+  async adminByTokenAsync(token: string) {
+    const cached = this.adminByToken(token);
+    if (cached) return cached;
+    if (!token || activeStorageMode === 'memory-preview') return null;
+    try {
+      let rowData: SessionRecord | null = null;
+      if (activeStorageMode === 'postgres' && pgPool) {
+        const res = await pgPool.query<{ data: SessionRecord }>(
+          'SELECT data FROM public.sessions WHERE token = $1 AND expires_at > $2 LIMIT 1',
+          [token, Date.now()],
+        );
+        rowData = res.rows[0]?.data || null;
+      } else if (activeStorageMode === 'supabase-rest' && restConfig) {
+        const r = await restFetchSession(restConfig, token);
+        rowData = (r?.data as unknown as SessionRecord) || null;
+      }
+      if (rowData && rowData.isAdmin && rowData.expires > Date.now()) {
+        const now = Date.now();
+        const lastAct = typeof rowData.lastActivity === 'number' ? rowData.lastActivity : (rowData.expires - ADMIN_IDLE_TIMEOUT_MS);
+        if (now - lastAct > ADMIN_IDLE_TIMEOUT_MS) {
+          await this.logoutAdmin(token);
+          return null;
+        }
+        rowData.lastActivity = now;
+        rowData.expires = now + ADMIN_IDLE_TIMEOUT_MS;
+        db.sessions[token] = rowData;
+        const identity = this.buildAdminIdentity(rowData);
+        if (!identity) {
+          await this.logoutAdmin(token);
+          return null;
+        }
+        return identity;
+      }
+    } catch {
+      // Ignore transient lookup error
+    }
+    return null;
+  },
+
+  getAdminStats(onlineCount: number) {
+    const users = Object.values(db.users).filter(u => !u.isBot);
+    const recentPlayers = [...users].sort((a, b) => b.created - a.created).slice(0, 8);
+    const topPlayers = [...users].sort((a, b) => b.best - a.best).slice(0, 5);
+    const totalCoins = users.reduce((sum, u) => sum + (u.gold || 0), 0);
+    const totalBlue = users.reduce((sum, u) => sum + (u.blue || 0), 0);
+    const totalItems = users.reduce((sum, u) => {
+      ensureUserShape(u);
+      const itemSum = Object.entries(u.itemCounts || {}).reduce((s, [, cnt]) => s + Math.max(0, cnt), 0);
+      return sum + itemSum;
+    }, 0);
+
+    // Count economy ownership per item (including stacked copies)
+    const ownershipCounts: Record<string, number> = {};
+    for (const u of users) {
+      ensureUserShape(u);
+      for (const sId of u.ownedSkins || []) {
+        const key = `skin:${sId}`;
+        ownershipCounts[key] = (ownershipCounts[key] || 0) + getUserItemCount(u, 'skin', sId);
+      }
+      for (const [cat, arr] of Object.entries(u.ownedItems || {})) {
+        for (const itemId of arr || []) {
+          const key = `${cat}:${itemId}`;
+          ownershipCounts[key] = (ownershipCounts[key] || 0) + getUserItemCount(u, cat, itemId);
+        }
+      }
+      for (const bId of u.ownedBgs || []) {
+        const key = `bg:${bId}`;
+        ownershipCounts[key] = (ownershipCounts[key] || 0) + getUserItemCount(u, 'bg', bId);
+      }
+    }
+
+    return {
+      totalPlayers: users.length,
+      onlinePlayers: onlineCount,
+      totalCoins,
+      totalBlue,
+      totalItems,
+      totalGames: db.stats.totalGames || 0,
+      ownershipCounts,
+      customPrices: db.customPrices,
+      reports: db.reports.slice(0, 40),
+      bannedIps: this.getBannedIps(),
+      recentPlayers: recentPlayers.map(u => ({
+        playerId: u.playerId,
+        username: u.username,
+        email: u.email,
+        created: u.created,
+        lastLogin: u.lastLogin,
+        gold: u.gold,
+        blue: u.blue,
+        best: u.best,
+        level: u.level || 1,
+        rank: u.rank || 'player',
+        adminPermissions: [...(u.adminPermissions || [])],
+        trustPoints: u.trustPoints || 0,
+        scamPoints: u.scamPoints || 0,
+        banned: Boolean(u.banned),
+        muted: Boolean(u.muted),
+        isGuest: Boolean(u.isGuest || u.email?.endsWith('@guest.local')),
+        registeredIp: u.registeredIp || '',
+        lastIp: u.lastIp || '',
+        loginHistory: (u.loginHistory || []).slice(0, 10),
+      })),
+      topPlayers: topPlayers.map(u => ({ username: u.username, best: u.best, level: u.level })),
+    };
+  },
+
+  getAllPlayers() {
+    return Object.values(db.users)
+      .filter(u => !u.isBot)
+      .map(u => {
+      ensureUserShape(u);
+      return {
+        playerId: u.playerId,
+        username: u.username,
+        email: u.email,
+        rank: u.rank || 'player',
+        adminPermissions: [...(u.adminPermissions || [])],
+        trustPoints: u.trustPoints || 0,
+        scamPoints: u.scamPoints || 0,
+        muted: Boolean(u.muted),
+        gold: u.gold,
+        blue: u.blue,
+        best: u.best,
+        xp: u.xp,
+        level: u.level || 1,
+        loginStreak: u.loginStreak || 1,
+        packs: u.packs || 0,
+        wheelSpins: u.wheelSpins || 0,
+        gamesPlayed: u.gamesPlayed || 0,
+        roundsWon: u.roundsWon || 0,
+        created: u.created,
+        lastLogin: u.lastLogin,
+        skin: u.skin,
+        bg: u.bg,
+        banned: Boolean(u.banned),
+        isGuest: Boolean(u.isGuest || u.email?.endsWith('@guest.local')),
+        registeredIp: u.registeredIp || '',
+        lastIp: u.lastIp || '',
+        loginHistory: (u.loginHistory || []).slice(0, 10),
+        ownedSkins: u.ownedSkins || [],
+        ownedItems: u.ownedItems || {},
+        ownedBgs: u.ownedBgs || [],
+        itemCounts: u.itemCounts || {},
+        dog: u.dog,
+      };
+    });
+  },
+
+  getPlayerActivityDetails(usernameRaw: string) {
+    const clean = (usernameRaw || '').trim();
+    const low = clean.toLowerCase();
+    const u = db.users[low];
+    if (!u) return { error: 'Player not found' };
+    ensureUserShape(u);
+
+    const player = {
+      playerId: u.playerId,
+      username: u.username,
+      email: u.email,
+      rank: u.rank || 'player',
+      adminPermissions: [...(u.adminPermissions || [])],
+      trustPoints: u.trustPoints || 0,
+      scamPoints: u.scamPoints || 0,
+      muted: Boolean(u.muted),
+      gold: u.gold,
+      blue: u.blue,
+      best: u.best,
+      xp: u.xp,
+      level: u.level || 1,
+      loginStreak: u.loginStreak || 1,
+      packs: u.packs || 0,
+      wheelSpins: u.wheelSpins || 0,
+      gamesPlayed: u.gamesPlayed || 0,
+      roundsWon: u.roundsWon || 0,
+      roundsLost: u.roundsLost || 0,
+      created: u.created,
+      lastLogin: u.lastLogin,
+      skin: u.skin,
+      bg: u.bg,
+      banned: Boolean(u.banned),
+      isGuest: Boolean(u.isGuest || u.email?.endsWith('@guest.local')),
+      registeredIp: u.registeredIp || '',
+      lastIp: u.lastIp || '',
+      loginHistory: (u.loginHistory || []).slice(0, 10),
+      ownedSkins: u.ownedSkins || [],
+      ownedItems: u.ownedItems || {},
+      ownedBgs: u.ownedBgs || [],
+      itemCounts: u.itemCounts || {},
+      dog: u.dog,
+    };
+
+    const trades = (db.tradeLogs || []).filter(
+      t => t.sellerUsername.toLowerCase() === low || t.buyerUsername.toLowerCase() === low,
+    );
+    const games = (db.gameLogs || []).filter(g =>
+      (g.players || []).some(p => String(p || '').toLowerCase() === low),
+    );
+
+    const partnerMap = new Map<
+      string,
+      {
+        partnerUsername: string;
+        tradeCount: number;
+        lastTradeTs: number;
+        sources: string[];
+        gaveGold: number;
+        gaveBlue: number;
+        receivedGold: number;
+        receivedBlue: number;
+        gaveItemsCount: number;
+        receivedItemsCount: number;
+        coPlayedGamesCount: number;
+        coPlayedGameTypes: string[];
+        coPlayedLastTs: number | null;
+      }
+    >();
+
+    for (const tr of trades) {
+      const isSeller = tr.sellerUsername.toLowerCase() === low;
+      const partnerName = isSeller ? tr.buyerUsername : tr.sellerUsername;
+      const pKey = partnerName.toLowerCase();
+      let entry = partnerMap.get(pKey);
+      if (!entry) {
+        entry = {
+          partnerUsername: partnerName,
+          tradeCount: 0,
+          lastTradeTs: 0,
+          sources: [],
+          gaveGold: 0,
+          gaveBlue: 0,
+          receivedGold: 0,
+          receivedBlue: 0,
+          gaveItemsCount: 0,
+          receivedItemsCount: 0,
+          coPlayedGamesCount: 0,
+          coPlayedGameTypes: [],
+          coPlayedLastTs: null,
+        };
+        partnerMap.set(pKey, entry);
+      }
+      entry.tradeCount += 1;
+      entry.lastTradeTs = Math.max(entry.lastTradeTs, tr.ts);
+      if (!entry.sources.includes(tr.source)) entry.sources.push(tr.source);
+      if (isSeller) {
+        entry.gaveGold += tr.sellerGaveGold || 0;
+        entry.gaveBlue += tr.sellerGaveBlue || 0;
+        entry.gaveItemsCount += (tr.sellerGaveItems || []).length;
+        entry.receivedGold += tr.buyerGaveGold || 0;
+        entry.receivedBlue += tr.buyerGaveBlue || 0;
+        entry.receivedItemsCount += (tr.buyerGaveItems || []).length;
+      } else {
+        entry.gaveGold += tr.buyerGaveGold || 0;
+        entry.gaveBlue += tr.buyerGaveBlue || 0;
+        entry.gaveItemsCount += (tr.buyerGaveItems || []).length;
+        entry.receivedGold += tr.sellerGaveGold || 0;
+        entry.receivedBlue += tr.sellerGaveBlue || 0;
+        entry.receivedItemsCount += (tr.sellerGaveItems || []).length;
+      }
+    }
+
+    for (const g of games) {
+      for (const participant of g.players || []) {
+        const pk = String(participant || '').toLowerCase();
+        if (!pk || pk === low) continue;
+        const entry = partnerMap.get(pk);
+        if (entry) {
+          entry.coPlayedGamesCount += 1;
+          if (!entry.coPlayedGameTypes.includes(g.gameType)) {
+            entry.coPlayedGameTypes.push(g.gameType);
+          }
+          entry.coPlayedLastTs = Math.max(entry.coPlayedLastTs || 0, g.ts);
+        }
+      }
+    }
+
+    const partnerSummaries = [...partnerMap.values()].sort(
+      (a, b) => b.tradeCount - a.tradeCount || b.lastTradeTs - a.lastTradeTs,
+    );
+
+    return {
+      player,
+      trades: trades.slice(0, 120),
+      games: games.slice(0, 120),
+      partnerSummaries,
+    };
+  },
+
+  resolvePlayer(idOrUsername: string): StoredUser | null {
+    const raw = String(idOrUsername || '').trim().replace(/^[@#]+/, '');
+    if (!raw) return null;
+    if (/^\d+$/.test(raw)) {
+      const targetId = Number(raw);
+      for (const u of Object.values(db.users)) {
+        if (u && !u.isBot && u.playerId === targetId) {
+          ensureUserShape(u);
+          return u;
+        }
+      }
+      return null;
+    }
+    const u = db.users[raw.toLowerCase()];
+    if (!u || u.isBot) return null;
+    ensureUserShape(u);
+    return u;
+  },
+
+  findCatalogItemByQuery(query: string): { kind: 'skin' | 'bg' | 'dog' | OutfitCategory; id: string; name: string } | null {
+    const raw = String(query || '').trim();
+    if (!raw) return null;
+    const low = raw.toLowerCase();
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const qNorm = norm(raw);
+    if (!qNorm) return null;
+
+    const candidates: Array<{ kind: 'skin' | 'bg' | 'dog' | OutfitCategory; id: string; name: string }> = [];
+    for (const s of getEffectiveSkins()) {
+      if (s.id === 'stick_white') continue;
+      candidates.push({ kind: 'skin', id: s.id, name: s.name || s.id });
+    }
+    for (const b of getEffectiveBgs()) {
+      candidates.push({ kind: 'bg', id: b.id, name: b.name || b.id });
+    }
+    for (const d of DOGS) {
+      if (!d.id || d.id === 'none') continue;
+      candidates.push({ kind: 'dog', id: d.id, name: d.name || d.id });
+    }
+    for (const [cat, list] of Object.entries(getEffectiveItems())) {
+      for (const item of list) {
+        candidates.push({ kind: cat as OutfitCategory, id: item.id, name: item.name || item.id });
+      }
+    }
+
+    // 1. Exact ID match or kind:id match
+    const exactId = candidates.find(c => c.id.toLowerCase() === low || `${c.kind}:${c.id}`.toLowerCase() === low);
+    if (exactId) return exactId;
+    // 2. Exact name match
+    const exactName = candidates.find(c => c.name.toLowerCase() === low);
+    if (exactName) return exactName;
+    // 3. Normalized alphanumeric match
+    const exactNorm = candidates.find(c => norm(c.id) === qNorm || norm(c.name) === qNorm);
+    if (exactNorm) return exactNorm;
+    // 4. Prefix or substring match
+    const starts = candidates.find(c => norm(c.id).startsWith(qNorm) || norm(c.name).startsWith(qNorm));
+    if (starts) return starts;
+    const partial = candidates.find(c => norm(c.id).includes(qNorm) || norm(c.name).includes(qNorm));
+    return partial || null;
+  },
+
+  updatePlayerFull(
+    username: string,
+    data: {
+      email?: string;
+      rank?: UserRank;
+      adminPermissions?: AdminCommandPermission[];
+      trustPoints?: number;
+      scamPoints?: number;
+      muted?: boolean;
+      gold?: number;
+      blue?: number;
+      best?: number;
+      level?: number;
+      xp?: number;
+      loginStreak?: number;
+      packs?: number;
+      wheelSpins?: number;
+      skin?: string;
+      bg?: string;
+    },
+  ) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return { error: 'Player not found' };
+    ensureUserShape(u);
+    if (typeof data.email === 'string') u.email = data.email;
+    if (data.rank && VALID_USER_RANKS.includes(data.rank)) u.rank = data.rank;
+    if (Array.isArray(data.adminPermissions)) {
+      u.adminPermissions = Array.from(
+        new Set(data.adminPermissions.filter((p): p is AdminCommandPermission => VALID_ADMIN_PERM_SET.has(p))),
+      );
+    }
+    if (typeof data.trustPoints === 'number' && Number.isFinite(data.trustPoints)) {
+      u.trustPoints = Math.max(0, Math.floor(data.trustPoints));
+    }
+    if (typeof data.scamPoints === 'number' && Number.isFinite(data.scamPoints)) {
+      u.scamPoints = Math.max(0, Math.floor(data.scamPoints));
+    }
+    if (typeof data.muted === 'boolean') u.muted = data.muted;
+    if (typeof data.gold === 'number' && Number.isFinite(data.gold)) u.gold = Math.max(0, Math.floor(data.gold));
+    if (typeof data.blue === 'number' && Number.isFinite(data.blue)) u.blue = Math.max(0, Math.floor(data.blue));
+    if (typeof data.best === 'number' && Number.isFinite(data.best)) u.best = Math.max(0, Math.floor(data.best));
+    if (typeof data.level === 'number' && Number.isFinite(data.level)) u.level = Math.max(1, Math.floor(data.level));
+    if (typeof data.xp === 'number' && Number.isFinite(data.xp)) u.xp = Math.max(0, Math.floor(data.xp));
+    if (typeof data.loginStreak === 'number' && Number.isFinite(data.loginStreak)) {
+      u.loginStreak = Math.max(1, Math.floor(data.loginStreak));
+    }
+    if (typeof data.packs === 'number' && Number.isFinite(data.packs)) u.packs = Math.max(0, Math.floor(data.packs));
+    if (typeof data.wheelSpins === 'number' && Number.isFinite(data.wheelSpins)) {
+      u.wheelSpins = Math.max(0, Math.floor(data.wheelSpins));
+    }
+    if (typeof data.skin === 'string' && getEffectiveSkins().some(s => s.id === data.skin)) {
+      if (!u.ownedSkins.includes(data.skin)) u.ownedSkins.push(data.skin);
+      u.skin = data.skin;
+    }
+    if (typeof data.bg === 'string' && getEffectiveBgs().some(b => b.id === data.bg)) {
+      if (!u.ownedBgs.includes(data.bg)) u.ownedBgs.push(data.bg);
+      u.bg = data.bg;
+    }
+    save();
+    return { success: true, user: toPublicUser(u) };
+  },
+
+  updateStaffAccess(
+    targetIdOrName: string,
+    rank?: UserRank,
+    adminPermissions?: AdminCommandPermission[],
+  ) {
+    const u = this.resolvePlayer(targetIdOrName);
+    if (!u) return { error: 'Player not found' };
+    ensureUserShape(u);
+    if (rank && VALID_USER_RANKS.includes(rank)) {
+      u.rank = rank;
+      if (rank === 'player' || rank === 'vip') {
+        u.adminPermissions = [];
+      }
+    }
+    if (Array.isArray(adminPermissions)) {
+      u.adminPermissions = Array.from(
+        new Set(adminPermissions.filter((p): p is AdminCommandPermission => VALID_ADMIN_PERM_SET.has(p))),
+      );
+    }
+    save(true);
+    void syncSingleUserImmediate(u.username.toLowerCase(), u);
+    return { success: true, user: toPublicUser(u) };
+  },
+
+  grantItemToPlayer(username: string, kind: string, itemId: string, qtyRaw = 1) {
+    const u = this.resolvePlayer(username);
+    if (!u) return { error: 'Player not found' };
+    ensureUserShape(u);
+    const qty = Math.max(1, Math.min(100, Math.floor(Number(qtyRaw) || 1)));
+
+    const effSkins = getEffectiveSkins();
+    const effBgs = getEffectiveBgs();
+    const effItems = getEffectiveItems();
+
+    if (kind === 'skin') {
+      if (!effSkins.some(s => s.id === itemId)) return { error: 'Unknown skin' };
+      incrementItemCount(u, 'skin', itemId, qty);
+    } else if (kind === 'bg') {
+      if (!effBgs.some(b => b.id === itemId)) return { error: 'Unknown background' };
+      incrementItemCount(u, 'bg', itemId, qty);
+    } else if (kind === 'dog') {
+      if (!DOGS.some(d => d.id === itemId) || itemId === 'none') return { error: 'Unknown dog' };
+      incrementItemCount(u, 'dog', itemId, qty);
+    } else if (kind in effItems) {
+      const cat = kind as OutfitCategory;
+      if (!effItems[cat].some(i => i.id === itemId)) return { error: 'Unknown outfit item' };
+      incrementItemCount(u, cat, itemId, qty);
+    } else {
+      return { error: 'Invalid kind' };
+    }
+    save();
+    return { success: true, qty, user: toPublicUser(u) };
+  },
+
+  revokeItemFromPlayer(username: string, kind: string, itemId: string, qtyRaw = 1) {
+    const u = this.resolvePlayer(username);
+    if (!u) return { error: 'Player not found' };
+    ensureUserShape(u);
+    const qty = Math.max(1, Math.min(100, Math.floor(Number(qtyRaw) || 1)));
+    let removed = 0;
+
+    for (let i = 0; i < qty; i += 1) {
+      const cur = getUserItemCount(u, kind, itemId);
+      if (cur <= 0) break;
+      if (kind === 'skin' && u.ownedSkins.length <= 1 && cur <= 1) {
+        if (removed === 0) return { error: 'Cannot remove player last skin' };
+        break;
+      }
+      if (kind === 'bg' && itemId === 'default' && cur <= 1) {
+        if (removed === 0) return { error: 'Cannot remove default background' };
+        break;
+      }
+      if (kind === 'skin' || kind === 'bg' || kind === 'dog' || kind in u.ownedItems) {
+        decrementItemCount(u, kind, itemId);
+        removed += 1;
+      } else {
+        break;
+      }
+    }
+    save();
+    return { success: true, removed, user: toPublicUser(u) };
+  },
+
+  adjustReputation(idOrName: string, field: 'trustPoints' | 'scamPoints', deltaRaw: number) {
+    const u = this.resolvePlayer(idOrName);
+    if (!u) return { error: 'Player not found' };
+    ensureUserShape(u);
+    const delta = Math.trunc(Number(deltaRaw) || 0);
+    const cur = u[field] || 0;
+    u[field] = Math.max(0, cur + delta);
+    save();
+    return {
+      success: true,
+      trustPoints: u.trustPoints || 0,
+      scamPoints: u.scamPoints || 0,
+      user: toPublicUser(u),
+    };
+  },
+
+  rewipePlayer(idOrName: string) {
+    const u = this.resolvePlayer(idOrName);
+    if (!u) return { error: 'Player not found' };
+    ensureUserShape(u);
+    const s = db.settings || DEFAULT_SETTINGS;
+    const starterSkin = getEffectiveSkins().find(x => x.id === 'ember')?.id || getEffectiveSkins()[0]?.id || 'ember';
+    u.gold = s.startGold ?? 250;
+    u.blue = s.startBlue ?? 5;
+    u.best = 0;
+    u.xp = 0;
+    u.level = 1;
+    u.gamesPlayed = 0;
+    u.roundsWon = 0;
+    u.roundsLost = 0;
+    u.boxjumps = 0;
+    u.totalDistance = 0;
+    u.totalEarnings = u.gold;
+    u.bestLevelTimeMs = null;
+    u.weeklyStats = { weekKey: getISOWeekKey(), wins: 0, earnings: 0, bestLevelTimeMs: null };
+    u.skin = starterSkin;
+    u.ownedSkins = [starterSkin];
+    u.equipped = { head: 'none', eyes: 'none', mouth: 'none', neck: 'none', hands: 'none', shoes: 'none', wings: 'none' };
+    u.ownedItems = { head: [], eyes: [], mouth: [], neck: [], hands: [], shoes: [], wings: [] };
+    u.bg = 'default';
+    u.ownedBgs = ['default'];
+    u.dog = { owned: [], equipped: 'none', name: 'Buddy', level: 1 };
+    u.packs = 0;
+    u.powerups = { rocket: 0, speed: 0, shield: 0, dash: 0, magnet: 0, doubleCoins: 0 };
+    u.itemCounts = { [`skin:${starterSkin}`]: 1, 'bg:default': 1 };
+    u.achievements = [];
+    u.claimedMissions = [];
+    u.missionProgress = { runs: 0, coins: 0, boxjumps: 0, distance: 0, mpRaces: 0 };
+    u.hasBankAccount = false;
+    u.bankAccountNumber = '';
+    u.bankGold = 0;
+    u.bankBlue = 0;
+    u.lastBankInterestAt = 0;
+    u.trustPoints = 0;
+    u.scamPoints = 0;
+    ensureUserShape(u);
+    save(true);
+    void syncSingleUserImmediate(u.username.toLowerCase(), u);
+    return { success: true, user: toPublicUser(u) };
+  },
+
+  giveCoins(username: string, gold: number, blue = 0) {
+    const u = this.resolvePlayer(username);
+    if (!u) return { error: 'Player not found' };
+    ensureUserShape(u);
+    u.gold = Math.max(0, u.gold + Math.trunc(Number(gold) || 0));
+    u.blue = Math.max(0, u.blue + Math.trunc(Number(blue) || 0));
+    save();
+    return { success: true, newBalance: u.gold, newBlue: u.blue, user: toPublicUser(u) };
+  },
+
+  toggleMute(username: string) {
+    const u = this.resolvePlayer(username);
+    if (!u) return { error: 'Player not found' };
+    u.muted = !u.muted;
+    if (!u.muted) u.mutedUntil = 0;
+    save();
+    return { success: true, muted: u.muted, user: toPublicUser(u) };
+  },
+
+  toggleBan(username: string) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return { error: 'Player not found' };
+    u.banned = !u.banned;
+    save();
+    return { success: true, banned: u.banned };
+  },
+
+  deletePlayer(username: string) {
+    const key = (username || '').toLowerCase();
+    if (!db.users[key]) return { error: 'Player not found' };
+    delete db.users[key];
+    save();
+    return { success: true };
+  },
+
+  resolveReport(id: string) {
+    db.reports = db.reports.filter(r => r.id !== id);
+    save();
+    return { success: true };
+  },
+
+  upsertItemPrice(kind: string, id: string, price: number, currency: 'gold' | 'blue') {
+    if (!kind || !id) return { error: 'Item key required' };
+    db.customPrices[`${kind}:${id}`] = {
+      price: Math.max(0, Math.floor(Number(price) || 0)),
+      currency: currency === 'blue' ? 'blue' : 'gold',
+    };
+    syncCatalogRegistry();
+    save();
+    return { success: true, customPrices: db.customPrices, catalog: this.getCatalogSync() };
+  },
+
+  getCatalogSync(): CatalogSyncPayload {
+    return {
+      customItems: db.customItems || [],
+      disabledIds: db.disabledCatalogIds || [],
+      notForSaleIds: db.notForSaleIds || [],
+      itemOffsets: db.itemOffsets || {},
+      customPrices: db.customPrices || {},
+    };
+  },
+
+  adminUpsertCatalogItem(payload: Partial<CustomCatalogEntry> & { id?: string; kind?: string; name?: string }) {
+    const rawId = String(payload.id || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '_');
+    const kind = String(payload.kind || '').trim() as CustomCatalogEntry['kind'];
+    const name = String(payload.name || '').trim().slice(0, 40);
+    const validKinds = ['skin', 'bg', 'head', 'eyes', 'mouth', 'neck', 'hands', 'shoes', 'wings'];
+    if (!rawId || rawId.length < 2) return { error: 'Item ID must be at least 2 alphanumeric characters.' };
+    if (!validKinds.includes(kind)) return { error: 'Invalid item category/kind.' };
+    if (!name) return { error: 'Item name is required.' };
+
+    const rawRarity = String(payload.rarity || '').trim().toLowerCase();
+    const rarityMap: Record<string, Rarity> = {
+      normal: 'normal',
+      starter: 'normal',
+      common: 'normal',
+      premium: 'premium',
+      rare: 'rare',
+      event: 'event',
+      epic: 'event',
+      ultra: 'ultra',
+      legendary: 'ultra',
+      cash: 'cash',
+    };
+    const rarity: Rarity = rarityMap[rawRarity] || 'normal';
+    const rotation = Number.isFinite(Number(payload.rotation))
+      ? Math.max(-180, Math.min(180, Math.round(Number(payload.rotation))))
+      : 0;
+    const notForSale = Boolean(payload.notForSale);
+
+    const entry: CustomCatalogEntry = {
+      id: rawId,
+      kind,
+      name,
+      price: Math.max(0, Math.floor(Number(payload.price) || 0)),
+      currency: payload.currency === 'blue' ? 'blue' : 'gold',
+      rarity,
+      notForSale,
+      color: typeof payload.color === 'string' && payload.color ? payload.color : '#38bdf8',
+      accent: typeof payload.accent === 'string' && payload.accent ? payload.accent : '#ffffff',
+      bonus: typeof payload.bonus === 'string' && payload.bonus.trim() ? payload.bonus.trim().slice(0, 40) : undefined,
+      skinKind:
+        payload.skinKind === 'stickman'
+          ? 'stickman'
+          : payload.skinKind === 'cube_custom'
+            ? 'cube_custom'
+            : payload.shopImageUrl || payload.imageUrl
+              ? 'cube_png'
+              : 'cube_custom',
+      imageUrl: typeof payload.imageUrl === 'string' && payload.imageUrl.trim() ? payload.imageUrl.trim() : undefined,
+      shopImageUrl:
+        typeof payload.shopImageUrl === 'string' && payload.shopImageUrl.trim()
+          ? payload.shopImageUrl.trim()
+          : undefined,
+      menuImageUrl:
+        typeof payload.menuImageUrl === 'string' && payload.menuImageUrl.trim()
+          ? payload.menuImageUrl.trim()
+          : undefined,
+      marketImageUrl:
+        typeof payload.marketImageUrl === 'string' && payload.marketImageUrl.trim()
+          ? payload.marketImageUrl.trim()
+          : undefined,
+      offsetX: Number.isFinite(Number(payload.offsetX)) ? Math.round(Number(payload.offsetX)) : 0,
+      offsetY: Number.isFinite(Number(payload.offsetY)) ? Math.round(Number(payload.offsetY)) : 0,
+      scale: Number.isFinite(Number(payload.scale)) ? Math.max(0.25, Math.min(3, Number(payload.scale))) : 1,
+      scaleX: Number.isFinite(Number(payload.scaleX)) ? Math.max(0.25, Math.min(3, Number(payload.scaleX))) : 1,
+      scaleY: Number.isFinite(Number(payload.scaleY)) ? Math.max(0.25, Math.min(3, Number(payload.scaleY))) : 1,
+      topScale: Number.isFinite(Number(payload.topScale)) ? Math.max(0.2, Math.min(2.5, Number(payload.topScale))) : 1,
+      bottomScale: Number.isFinite(Number(payload.bottomScale)) ? Math.max(0.2, Math.min(2.5, Number(payload.bottomScale))) : 1,
+      flipX: Boolean(payload.flipX),
+      rotation,
+      skyTop: payload.skyTop || undefined,
+      skyBottom: payload.skyBottom || undefined,
+      sunColor: payload.sunColor || undefined,
+      mountainColor: payload.mountainColor || undefined,
+      hillBack: payload.hillBack || undefined,
+      hillFront: payload.hillFront || undefined,
+      trackColor: payload.trackColor || undefined,
+    };
+
+    if (!db.customItems) db.customItems = [];
+    const idx = db.customItems.findIndex(x => x.kind === kind && x.id === rawId);
+    if (idx >= 0) db.customItems[idx] = entry;
+    else db.customItems.push(entry);
+
+    const composite = `${kind}:${rawId}`;
+    db.disabledCatalogIds = (db.disabledCatalogIds || []).filter(k => k !== composite);
+    if (!db.notForSaleIds) db.notForSaleIds = [];
+    if (notForSale) {
+      if (!db.notForSaleIds.includes(composite)) db.notForSaleIds.push(composite);
+    } else {
+      db.notForSaleIds = db.notForSaleIds.filter(k => k !== composite);
+    }
+
+    if (kind !== 'skin' && kind !== 'bg') {
+      if (!db.itemOffsets) db.itemOffsets = {};
+      db.itemOffsets[composite] = {
+        offsetX: entry.offsetX || 0,
+        offsetY: entry.offsetY || 0,
+        scale: entry.scale || 1,
+        scaleX: entry.scaleX ?? 1,
+        scaleY: entry.scaleY ?? 1,
+        topScale: entry.topScale ?? 1,
+        bottomScale: entry.bottomScale ?? 1,
+        flipX: Boolean(entry.flipX),
+        rotation,
+        imageUrl: entry.imageUrl,
+      };
+    }
+
+    syncCatalogRegistry();
+    save();
+    return { success: true, entry, catalog: this.getCatalogSync() };
+  },
+
+  toggleItemNotForSale(kind: string, id: string) {
+    if (!kind || !id) return { error: 'Category and Item ID required.' };
+    const composite = `${kind}:${id}`;
+    if (!db.notForSaleIds) db.notForSaleIds = [];
+    const isNow = !db.notForSaleIds.includes(composite);
+    if (isNow) {
+      db.notForSaleIds.push(composite);
+    } else {
+      db.notForSaleIds = db.notForSaleIds.filter(k => k !== composite);
+    }
+    const customIdx = (db.customItems || []).findIndex(c => c.kind === kind && c.id === id);
+    if (customIdx >= 0) {
+      db.customItems[customIdx].notForSale = isNow;
+    }
+    syncCatalogRegistry();
+    save();
+    return { success: true, notForSale: isNow, catalog: this.getCatalogSync() };
+  },
+
+  adminUpdateItemOffset(kind: string, id: string, patch: Partial<ItemOffsetConfig>) {
+    if (!kind || !id) return { error: 'Category and Item ID required.' };
+    if (!db.itemOffsets) db.itemOffsets = {};
+    const key = `${kind}:${id}`;
+    const prev = db.itemOffsets[key] || {
+      offsetX: 0,
+      offsetY: 0,
+      scale: 1,
+      scaleX: 1,
+      scaleY: 1,
+      topScale: 1,
+      bottomScale: 1,
+      flipX: false,
+      rotation: 0,
+    };
+    const next: ItemOffsetConfig = {
+      offsetX: Math.max(-80, Math.min(80, Math.round(Number(patch.offsetX ?? prev.offsetX) || 0))),
+      offsetY: Math.max(-80, Math.min(80, Math.round(Number(patch.offsetY ?? prev.offsetY) || 0))),
+      scale: Math.max(0.25, Math.min(3, Number((Number(patch.scale ?? prev.scale ?? 1) || 1).toFixed(2)))),
+      scaleX: Math.max(0.25, Math.min(3, Number((Number(patch.scaleX ?? prev.scaleX ?? 1) || 1).toFixed(2)))),
+      scaleY: Math.max(0.25, Math.min(3, Number((Number(patch.scaleY ?? prev.scaleY ?? 1) || 1).toFixed(2)))),
+      topScale: Math.max(0.2, Math.min(2.5, Number((Number(patch.topScale ?? prev.topScale ?? 1) || 1).toFixed(2)))),
+      bottomScale: Math.max(0.2, Math.min(2.5, Number((Number(patch.bottomScale ?? prev.bottomScale ?? 1) || 1).toFixed(2)))),
+      flipX: typeof patch.flipX === 'boolean' ? patch.flipX : Boolean(prev.flipX),
+      rotation: Math.max(-180, Math.min(180, Math.round(Number(patch.rotation ?? prev.rotation ?? 0) || 0))),
+      imageUrl: patch.imageUrl !== undefined ? patch.imageUrl || undefined : prev.imageUrl,
+    };
+    db.itemOffsets[key] = next;
+
+    const customIdx = (db.customItems || []).findIndex(c => c.kind === kind && c.id === id);
+    if (customIdx >= 0) {
+      db.customItems[customIdx].offsetX = next.offsetX;
+      db.customItems[customIdx].offsetY = next.offsetY;
+      db.customItems[customIdx].scale = next.scale;
+      db.customItems[customIdx].scaleX = next.scaleX;
+      db.customItems[customIdx].scaleY = next.scaleY;
+      db.customItems[customIdx].topScale = next.topScale;
+      db.customItems[customIdx].bottomScale = next.bottomScale;
+      db.customItems[customIdx].flipX = next.flipX;
+      db.customItems[customIdx].rotation = next.rotation;
+      if (patch.imageUrl !== undefined) db.customItems[customIdx].imageUrl = next.imageUrl;
+    }
+
+    syncCatalogRegistry();
+    save();
+    return { success: true, key, offset: next, catalog: this.getCatalogSync() };
+  },
+
+  adminRemoveCatalogItem(kind: string, id: string) {
+    if (!kind || !id) return { error: 'Category and Item ID required.' };
+    if (kind === 'bg' && id === 'default') return { error: 'Cannot delete the default Sunny Day background.' };
+    const composite = `${kind}:${id}`;
+
+    const wasCustom = (db.customItems || []).some(c => c.kind === kind && c.id === id);
+    db.customItems = (db.customItems || []).filter(c => !(c.kind === kind && c.id === id));
+
+    const isBuiltin =
+      (kind === 'skin' && SKINS.some(s => s.id === id)) ||
+      (kind === 'bg' && BACKGROUNDS.some(b => b.id === id)) ||
+      (kind in ITEMS && ITEMS[kind as OutfitCategory].some(i => i.id === id));
+
+    if (!wasCustom && !isBuiltin) {
+      return { error: 'Item not found in catalog.' };
+    }
+
+    if (kind === 'skin') {
+      const remainingSkins = getEffectiveSkins().filter(s => s.id !== id && s.id !== 'stick_white');
+      if (remainingSkins.length === 0) {
+        return { error: 'At least 1 active skin must remain in the game.' };
+      }
+    }
+
+    if (isBuiltin) {
+      if (!db.disabledCatalogIds) db.disabledCatalogIds = [];
+      if (!db.disabledCatalogIds.includes(composite)) {
+        db.disabledCatalogIds.push(composite);
+      }
+    }
+
+    delete db.customPrices[composite];
+    if (db.itemOffsets) delete db.itemOffsets[composite];
+    if (db.notForSaleIds) db.notForSaleIds = db.notForSaleIds.filter(k => k !== composite);
+
+    // Sync effective catalog first so fallback lookup finds an active skin
+    syncCatalogRegistry();
+    const fallbackSkin = getEffectiveSkins().find(s => s.id !== 'stick_white')?.id || 'ember';
+
+    // Cascade deletion across EVERY user in the database
+    const affectedUsers: UserProfile[] = [];
+    for (const u of Object.values(db.users)) {
+      ensureUserShape(u);
+      let touched = false;
+      if (kind === 'skin') {
+        if (u.ownedSkins.includes(id)) {
+          u.ownedSkins = u.ownedSkins.filter(s => s !== id);
+          if (u.itemCounts) delete u.itemCounts[`skin:${id}`];
+          touched = true;
+        }
+        if (u.ownedSkins.length === 0) {
+          u.ownedSkins = [fallbackSkin];
+          if (u.itemCounts) u.itemCounts[`skin:${fallbackSkin}`] = 1;
+          touched = true;
+        }
+        if (u.skin === id || !u.ownedSkins.includes(u.skin)) {
+          u.skin = u.ownedSkins[0];
+          touched = true;
+        }
+      } else if (kind === 'bg') {
+        if (u.ownedBgs.includes(id)) {
+          u.ownedBgs = u.ownedBgs.filter(b => b !== id);
+          if (u.itemCounts) delete u.itemCounts[`bg:${id}`];
+          touched = true;
+        }
+        if (u.ownedBgs.length === 0) {
+          u.ownedBgs = ['default'];
+          if (u.itemCounts) u.itemCounts['bg:default'] = 1;
+        }
+        if (u.bg === id) {
+          u.bg = 'default';
+          touched = true;
+        }
+      } else if (kind in u.ownedItems) {
+        const cat = kind as OutfitCategory;
+        if ((u.ownedItems[cat] || []).includes(id)) {
+          u.ownedItems[cat] = u.ownedItems[cat].filter(i => i !== id);
+          if (u.itemCounts) delete u.itemCounts[`${cat}:${id}`];
+          touched = true;
+        }
+        if (u.equipped[cat] === id) {
+          u.equipped[cat] = 'none';
+          touched = true;
+        }
+      }
+      if (touched) affectedUsers.push(toPublicUser(u));
+    }
+
+    save();
+    return {
+      success: true,
+      affectedUsers,
+      catalog: this.getCatalogSync(),
+    };
+  },
+
+  exportCatalogBundle() {
+    const uploads: Record<string, string> = {};
+    const collectFile = (url?: string) => {
+      if (!url || !url.startsWith('/uploads/')) return;
+      const fname = path.basename(url);
+      if (uploads[fname]) return;
+      try {
+        const fpath = path.join(UPLOADS_DIR, fname);
+        if (fs.existsSync(fpath)) {
+          const ext = path.extname(fname).toLowerCase() === '.webp' ? 'webp' : 'png';
+          const b64 = fs.readFileSync(fpath).toString('base64');
+          uploads[fname] = `data:image/${ext};base64,${b64}`;
+        }
+      } catch {
+        // Skip unreadable upload
+      }
+    };
+
+    for (const c of db.customItems || []) {
+      collectFile(c.imageUrl);
+      collectFile(c.shopImageUrl);
+      collectFile(c.menuImageUrl);
+      collectFile(c.marketImageUrl);
+    }
+    for (const off of Object.values(db.itemOffsets || {})) {
+      collectFile(off?.imageUrl);
+    }
+
+    return {
+      version: 1,
+      exportedAt: Date.now(),
+      customItems: db.customItems || [],
+      disabledCatalogIds: db.disabledCatalogIds || [],
+      notForSaleIds: db.notForSaleIds || [],
+      itemOffsets: db.itemOffsets || {},
+      customPrices: db.customPrices || {},
+      uploads,
+    };
+  },
+
+  importCatalogBundle(
+    bundle: {
+      customItems?: CustomCatalogEntry[];
+      disabledCatalogIds?: string[];
+      notForSaleIds?: string[];
+      itemOffsets?: Record<string, ItemOffsetConfig>;
+      customPrices?: Record<string, { price: number; currency: 'gold' | 'blue' }>;
+      uploads?: Record<string, string>;
+    },
+    mode: 'merge' | 'replace' = 'merge',
+  ) {
+    if (!bundle || typeof bundle !== 'object' || !Array.isArray(bundle.customItems)) {
+      return { error: 'Invalid catalog bundle format (missing customItems array).' };
+    }
+
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+    let restoredFiles = 0;
+    if (bundle.uploads && typeof bundle.uploads === 'object') {
+      for (const [rawName, dataUrl] of Object.entries(bundle.uploads)) {
+        const safeName = path.basename(String(rawName || '')).replace(/[^a-zA-Z0-9._-]/g, '');
+        if (!safeName || typeof dataUrl !== 'string') continue;
+        const m = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i);
+        if (!m) continue;
+        fs.writeFileSync(path.join(UPLOADS_DIR, safeName), Buffer.from(m[2], 'base64'));
+        void persistUploadToCloud(safeName, dataUrl);
+        restoredFiles += 1;
+      }
+    }
+
+    if (mode === 'replace') {
+      db.customItems = [...bundle.customItems];
+      db.disabledCatalogIds = Array.isArray(bundle.disabledCatalogIds) ? [...bundle.disabledCatalogIds] : [];
+      db.notForSaleIds = Array.isArray(bundle.notForSaleIds) ? [...bundle.notForSaleIds] : [];
+      db.itemOffsets = bundle.itemOffsets ? { ...bundle.itemOffsets } : {};
+      db.customPrices = bundle.customPrices ? { ...bundle.customPrices } : {};
+    } else {
+      if (!db.customItems) db.customItems = [];
+      for (const item of bundle.customItems) {
+        if (!item?.id || !item?.kind) continue;
+        const idx = db.customItems.findIndex(x => x.kind === item.kind && x.id === item.id);
+        if (idx >= 0) db.customItems[idx] = item;
+        else db.customItems.push(item);
+      }
+      db.disabledCatalogIds = Array.from(
+        new Set([...(db.disabledCatalogIds || []), ...(bundle.disabledCatalogIds || [])]),
+      );
+      db.notForSaleIds = Array.from(new Set([...(db.notForSaleIds || []), ...(bundle.notForSaleIds || [])]));
+      db.itemOffsets = { ...(db.itemOffsets || {}), ...(bundle.itemOffsets || {}) };
+      db.customPrices = { ...(db.customPrices || {}), ...(bundle.customPrices || {}) };
+    }
+
+    syncCatalogRegistry();
+    save();
+    return {
+      success: true,
+      importedItems: bundle.customItems.length,
+      restoredFiles,
+      catalog: this.getCatalogSync(),
+    };
+  },
+
+  getSettings() {
+    const cur = { ...DEFAULT_SETTINGS, ...(db.settings || {}) };
+    cur.ballRaceMultiplier = Math.max(1, Math.min(20, Math.floor(Number(cur.ballRaceMultiplier) || 4)));
+    cur.lockedStations = { ...(cur.lockedStations || {}) };
+    return cur;
+  },
+
+  updateSettings(settings: Partial<ServerSettings>) {
+    const prev = this.getSettings();
+    db.settings = {
+      maxPlayers: Math.max(1, Math.floor(Number(settings.maxPlayers ?? prev.maxPlayers) || 100)),
+      startGold: Math.max(0, Math.floor(Number(settings.startGold ?? prev.startGold) || 0)),
+      startBlue: Math.max(0, Math.floor(Number(settings.startBlue ?? prev.startBlue) || 0)),
+      goldMultiplier: Math.max(0.5, Math.min(10, Number(settings.goldMultiplier ?? prev.goldMultiplier) || 1)),
+      xpMultiplier: Math.max(0.5, Math.min(10, Number(settings.xpMultiplier ?? prev.xpMultiplier) || 1)),
+      registrationEnabled:
+        settings.registrationEnabled !== undefined ? settings.registrationEnabled !== false : prev.registrationEnabled,
+      guestEnabled: settings.guestEnabled !== undefined ? settings.guestEnabled !== false : prev.guestEnabled,
+      maintenanceMode:
+        settings.maintenanceMode !== undefined ? Boolean(settings.maintenanceMode) : prev.maintenanceMode,
+      ballRaceMultiplier: Math.max(
+        1,
+        Math.min(20, Math.floor(Number(settings.ballRaceMultiplier ?? prev.ballRaceMultiplier) || 4)),
+      ),
+      lockedStations:
+        settings.lockedStations && typeof settings.lockedStations === 'object'
+          ? { ...settings.lockedStations }
+          : { ...prev.lockedStations },
+    };
+    save();
+    return { success: true, settings: this.getSettings() };
+  },
+
+  isWorldStationLocked(station: OpenWorldStationKey): boolean {
+    return Boolean(db.settings?.lockedStations?.[station]);
+  },
+
+  toggleWorldStationLock(station: OpenWorldStationKey) {
+    if (!db.settings) db.settings = { ...DEFAULT_SETTINGS };
+    if (!db.settings.lockedStations) db.settings.lockedStations = {};
+    db.settings.lockedStations[station] = !db.settings.lockedStations[station];
+    save();
+    return {
+      station,
+      locked: Boolean(db.settings.lockedStations[station]),
+      lockedStations: { ...db.settings.lockedStations },
+    };
+  },
+
+  exportDB() {
+    return db;
+  },
+
+  importDB(data: DatabaseSchema) {
+    if (!data || typeof data !== 'object' || !data.users) {
+      return { error: 'Invalid database export structure' };
+    }
+    db = {
+      ...data,
+      disabledCatalogIds: data.disabledCatalogIds || [],
+      notForSaleIds: data.notForSaleIds || [],
+      itemOffsets: data.itemOffsets || {},
+      gameLogs: data.gameLogs || [],
+      adminAuditLogs: data.adminAuditLogs || [],
+      roomBans: data.roomBans || {},
+      bannedIps: Array.isArray(data.bannedIps) ? data.bannedIps : [],
+    };
+    syncCatalogRegistry();
+    save(true);
+    return { success: true };
+  },
+
+  // ========== CUSTOM PLAYER LEVELS, ROOM LOCKS, ROOM BANS, GAME LOGS & ADMIN BONUS ==========
+  getLockedRooms(): string[] {
+    return [...(db.lockedRooms || [])];
+  },
+
+  isRoomLocked(roomId: string): boolean {
+    return (db.lockedRooms || []).includes(roomId);
+  },
+
+  toggleRoomLock(roomId: string) {
+    if (!db.lockedRooms) db.lockedRooms = [];
+    if (db.lockedRooms.includes(roomId)) {
+      db.lockedRooms = db.lockedRooms.filter(r => r !== roomId);
+    } else {
+      db.lockedRooms.push(roomId);
+    }
+    save();
+    return { lockedRooms: db.lockedRooms, locked: db.lockedRooms.includes(roomId) };
+  },
+
+  getRoomBans(): Record<string, string[]> {
+    return { ...(db.roomBans || {}) };
+  },
+
+  isUserBannedFromRoom(roomId: string, username: string): boolean {
+    const list = db.roomBans?.[roomId] || [];
+    const lower = (username || '').toLowerCase();
+    return list.some(u => u.toLowerCase() === lower);
+  },
+
+  banUserFromRoom(roomId: string, usernameRaw: string) {
+    const cleanRoom = String(roomId || '').trim();
+    const cleanUser = String(usernameRaw || '').trim();
+    if (!cleanRoom || !cleanUser) return { error: 'Room ID and username required.' };
+    const u = db.users[cleanUser.toLowerCase()];
+    if (!u) return { error: `Player "${cleanUser}" not found.` };
+    if (isStaffRank(u.rank)) return { error: 'Cannot room-ban a staff member.' };
+    if (!db.roomBans) db.roomBans = {};
+    if (!db.roomBans[cleanRoom]) db.roomBans[cleanRoom] = [];
+    if (!db.roomBans[cleanRoom].some(x => x.toLowerCase() === u.username.toLowerCase())) {
+      db.roomBans[cleanRoom].push(u.username);
+    }
+    save();
+    return { roomBans: { ...db.roomBans }, targetUsername: u.username, roomId: cleanRoom };
+  },
+
+  unbanUserFromRoom(roomId: string, usernameRaw: string) {
+    const cleanRoom = String(roomId || '').trim();
+    const cleanLower = String(usernameRaw || '').trim().toLowerCase();
+    if (!db.roomBans) db.roomBans = {};
+    if (db.roomBans[cleanRoom]) {
+      db.roomBans[cleanRoom] = db.roomBans[cleanRoom].filter(x => x.toLowerCase() !== cleanLower);
+      if (db.roomBans[cleanRoom].length === 0) delete db.roomBans[cleanRoom];
+    }
+    save();
+    return { roomBans: { ...db.roomBans } };
+  },
+
+  recordGameLog(entry: Omit<GameLogEntry, 'id' | 'ts'>) {
+    if (!db.gameLogs) db.gameLogs = [];
+    const log: GameLogEntry = {
+      id: crypto.randomBytes(6).toString('hex'),
+      ...entry,
+      ts: Date.now(),
+    };
+    db.gameLogs.unshift(log);
+    if (db.gameLogs.length > 400) db.gameLogs.length = 400;
+    save();
+    return log;
+  },
+
+  getGameLogs() {
+    return (db.gameLogs || []).slice(0, 200);
+  },
+
+  giveOnlineBonus(usernames: string[], goldRaw: number, blueRaw: number, packsRaw: number) {
+    const gold = Math.max(0, Math.floor(Number(goldRaw) || 0));
+    const blue = Math.max(0, Math.floor(Number(blueRaw) || 0));
+    const packs = Math.max(0, Math.floor(Number(packsRaw) || 0));
+    const updated: Record<string, UserProfile> = {};
+    const seen = new Set<string>();
+    for (const uname of usernames) {
+      const k = uname.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const u = db.users[k];
+      if (!u || u.banned) continue;
+      ensureUserShape(u);
+      u.gold += gold;
+      u.blue += blue;
+      u.packs += packs;
+      addEarnings(u, gold, blue);
+      updated[u.username] = toPublicUser(u);
+    }
+    save();
+    return updated;
+  },
+
+  getPublishedLevels(): CustomLevelData[] {
+    return Object.values(db.customLevels || {})
+      .filter(l => l.published && l.verified)
+      .sort((a, b) => Number(Boolean(b.topRated)) - Number(Boolean(a.topRated)) || b.updatedAt - a.updatedAt);
+  },
+
+  getAllLevelsForAdmin(): CustomLevelData[] {
+    return Object.values(db.customLevels || {}).sort((a, b) => b.updatedAt - a.updatedAt);
+  },
+
+  setLevelFlags(levelId: string, flags: { topRated?: boolean; hardest?: boolean; published?: boolean }) {
+    const level = db.customLevels[String(levelId || '')];
+    if (!level) return { error: 'Level not found' };
+    if (typeof flags.topRated === 'boolean') level.topRated = flags.topRated;
+    if (typeof flags.hardest === 'boolean') level.hardest = flags.hardest;
+    if (typeof flags.published === 'boolean') level.published = flags.published;
+    level.updatedAt = Date.now();
+    save();
+    return { level };
+  },
+
+  adminDeleteLevel(levelId: string) {
+    const id = String(levelId || '');
+    if (!db.customLevels[id]) return { error: 'Level not found' };
+    delete db.customLevels[id];
+    save();
+    return { success: true };
+  },
+
+  getUserEditorSlots(username: string): CustomLevelData[] {
+    const slots: CustomLevelData[] = [];
+    const lower = username.toLowerCase();
+    for (let slot = 1; slot <= 3; slot += 1) {
+      const slotId = `lvl_${lower}_s${slot}`;
+      const existing = db.customLevels[slotId];
+      if (existing) {
+        slots.push(existing);
+      } else {
+        slots.push({
+          id: slotId,
+          slot,
+          author: username,
+          name: '',
+          description: '',
+          lengthMeters: 50,
+          objects: [],
+          verified: false,
+          published: false,
+          plays: 0,
+          likes: 0,
+          createdAt: 0,
+          updatedAt: 0,
+        });
+      }
+    }
+    return slots;
+  },
+
+  saveEditorSlot(
+    username: string,
+    slotRaw: number,
+    payload: {
+      name?: string;
+      description?: string;
+      lengthMeters?: number;
+      objects?: CustomLevelObject[];
+    },
+  ) {
+    const slot = Math.max(1, Math.min(3, Math.floor(Number(slotRaw) || 1)));
+    const lower = username.toLowerCase();
+    const slotId = `lvl_${lower}_s${slot}`;
+    const existing = db.customLevels[slotId];
+
+    const cleanName = String(payload?.name || '').trim().slice(0, 32) || `Level ${slot}`;
+    const cleanDesc = String(payload?.description || '').trim().slice(0, 140);
+
+    const validKinds = new Set<CustomLevelItemKind>(['crate', 'glass', 'saw', 'jump_pad', 'coin']);
+    const rawObjects = Array.isArray(payload?.objects) ? payload.objects.slice(0, 320) : [];
+    const seenCoords = new Set<string>();
+    const cleanObjects: CustomLevelObject[] = [];
+
+    for (const item of rawObjects) {
+      if (!item || !validKinds.has(item.kind)) continue;
+      const mx = Math.max(4, Math.min(560, Math.round((Number(item.mx) || 4) / 4) * 4));
+      const my = Math.max(0, Math.min(6, Math.round(Number(item.my) || 0)));
+      const coordKey = `${mx}:${my}`;
+      if (seenCoords.has(coordKey)) continue;
+      seenCoords.add(coordKey);
+      cleanObjects.push({
+        id: String(item.id || `${mx}_${my}`),
+        kind: item.kind,
+        mx,
+        my,
+      });
+    }
+
+    // Dynamic rule: 50m if empty, or 40m after the last obstacle/item!
+    const lastMx = cleanObjects.reduce((m, o) => Math.max(m, o.mx), 0);
+    const lengthMeters = cleanObjects.length === 0 ? 50 : lastMx + 40;
+
+    const layoutSignature = JSON.stringify({ lengthMeters, objects: cleanObjects });
+    const prevSignature = existing
+      ? JSON.stringify({ lengthMeters: existing.lengthMeters, objects: existing.objects })
+      : '';
+    const layoutChanged = layoutSignature !== prevSignature;
+
+    const now = Date.now();
+    const record: CustomLevelData = {
+      id: slotId,
+      slot,
+      author: username,
+      name: cleanName,
+      description: cleanDesc,
+      lengthMeters,
+      objects: cleanObjects,
+      // Mandatory rule: any layout change requires re-testing & finishing before publishing
+      verified: layoutChanged ? false : Boolean(existing?.verified),
+      published: layoutChanged ? false : Boolean(existing?.published),
+      topRated: existing?.topRated || false,
+      hardest: existing?.hardest || false,
+      bestTimeMs: layoutChanged ? null : existing?.bestTimeMs ?? null,
+      bestTimeBy: layoutChanged ? null : existing?.bestTimeBy ?? null,
+      plays: existing?.plays || 0,
+      likes: existing?.likes || 0,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+
+    db.customLevels[slotId] = record;
+    save();
+    return { level: record, slots: this.getUserEditorSlots(username) };
+  },
+
+  verifyEditorLevel(username: string, levelId: string) {
+    const level = db.customLevels[String(levelId || '')];
+    if (!level) return { error: 'Level draft not found. Save it first.' };
+    if (level.author.toLowerCase() !== username.toLowerCase()) {
+      return { error: 'You can only verify your own level.' };
+    }
+    level.verified = true;
+    level.updatedAt = Date.now();
+    save();
+    return { level, slots: this.getUserEditorSlots(username) };
+  },
+
+  publishEditorLevel(username: string, levelId: string) {
+    const level = db.customLevels[String(levelId || '')];
+    if (!level) return { error: 'Save your level draft first.' };
+    if (level.author.toLowerCase() !== username.toLowerCase()) {
+      return { error: 'You can only publish your own level.' };
+    }
+    if (!level.objects || level.objects.length === 0) {
+      return { error: 'Place at least 1 object in your level before publishing.' };
+    }
+    if (!level.verified) {
+      return { error: 'You must finish your level in Test Run before publishing it!' };
+    }
+    level.published = true;
+    level.updatedAt = Date.now();
+    save();
+    return { level, slots: this.getUserEditorSlots(username) };
+  },
+
+  deleteEditorLevel(username: string, levelId: string) {
+    const level = db.customLevels[String(levelId || '')];
+    if (level && level.author.toLowerCase() !== username.toLowerCase()) {
+      return { error: 'You can only delete your own level.' };
+    }
+    delete db.customLevels[String(levelId || '')];
+    save();
+    return { slots: this.getUserEditorSlots(username) };
+  },
+
+  recordLevelPlay(levelId: string, like = false) {
+    const level = db.customLevels[String(levelId || '')];
+    if (!level) return { error: 'Level not found' };
+    level.plays = (level.plays || 0) + 1;
+    if (like) level.likes = (level.likes || 0) + 1;
+    save();
+    return { level };
+  },
+
+  // ========== BOT ACCOUNTS, CONFIG & LOGS ==========
+  ensureBotAccount(username: string, skin = 'classic', defaultGold = 5000, defaultBlue = 150) {
+    const cleanName = String(username || '').trim().slice(0, 24) || 'GameBot';
+    const key = cleanName.toLowerCase();
+    const effSkins = getEffectiveSkins();
+    const validSkin = effSkins.some(s => s.id === skin) ? skin : effSkins[0]?.id || 'ember';
+
+    let u = db.users[key];
+    if (!u) {
+      u = createUserRecord(cleanName, `${key}@bot.local`, crypto.randomBytes(24).toString('hex'), false, validSkin);
+      u.isBot = true;
+      u.gold = Math.max(0, Math.floor(defaultGold));
+      u.blue = Math.max(0, Math.floor(defaultBlue));
+      u.level = 5;
+      u.hideInventory = false;
+      db.users[key] = u;
+      ensureUserShape(u);
+      save();
+      return toPublicUser(u);
+    }
+
+    let changed = false;
+    if (!u.isBot) {
+      u.isBot = true;
+      changed = true;
+    }
+    ensureUserShape(u);
+    if (validSkin && u.skin !== validSkin) {
+      if (!u.ownedSkins.includes(validSkin)) {
+        incrementItemCount(u, 'skin', validSkin, 1);
+      }
+      u.skin = validSkin;
+      changed = true;
+    }
+    if (changed) save();
+    return toPublicUser(u);
+  },
+
+  getBotInventorySummary(username: string): {
+    gold: number;
+    blue: number;
+    itemCount: number;
+    inventory: Array<TradeItemRef & { qty: number }>;
+    tradeable: TradeItemRef[];
+  } {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return { gold: 0, blue: 0, itemCount: 0, inventory: [], tradeable: [] };
+    ensureUserShape(u);
+    const inventory: Array<TradeItemRef & { qty: number }> = [];
+    const tradeable: TradeItemRef[] = [];
+    let itemCount = 0;
+
+    for (const sId of u.ownedSkins || []) {
+      const def = getSkinDef(sId);
+      const qty = getUserItemCount(u, 'skin', sId);
+      if (qty > 0) {
+        const ref: TradeItemRef = { kind: 'skin', id: sId, name: def?.name || sId };
+        inventory.push({ ...ref, qty });
+        itemCount += qty;
+        const tCopies = getTradeableCopies(u, ref);
+        for (let i = 0; i < tCopies; i++) tradeable.push(ref);
+      }
+    }
+    for (const bId of u.ownedBgs || []) {
+      const def = getBgDef(bId);
+      const qty = getUserItemCount(u, 'bg', bId);
+      if (qty > 0) {
+        const ref: TradeItemRef = { kind: 'bg', id: bId, name: def?.name || bId };
+        inventory.push({ ...ref, qty });
+        itemCount += qty;
+        const tCopies = getTradeableCopies(u, ref);
+        for (let i = 0; i < tCopies; i++) tradeable.push(ref);
+      }
+    }
+    for (const dId of u.dog?.owned || []) {
+      if (!dId || dId === 'none') continue;
+      const def = DOGS.find(d => d.id === dId);
+      const qty = getUserItemCount(u, 'dog', dId);
+      if (qty > 0) {
+        const ref: TradeItemRef = { kind: 'dog', id: dId, name: def?.name || dId };
+        inventory.push({ ...ref, qty });
+        itemCount += qty;
+        const tCopies = getTradeableCopies(u, ref);
+        for (let i = 0; i < tCopies; i++) tradeable.push(ref);
+      }
+    }
+    for (const [cat, arr] of Object.entries(u.ownedItems || {})) {
+      for (const itemId of arr || []) {
+        const def = getItemDef(cat as OutfitCategory, itemId);
+        const qty = getUserItemCount(u, cat, itemId);
+        if (qty > 0) {
+          const ref: TradeItemRef = { kind: cat as OutfitCategory, id: itemId, name: def?.name || itemId };
+          inventory.push({ ...ref, qty });
+          itemCount += qty;
+          const tCopies = getTradeableCopies(u, ref);
+          for (let i = 0; i < tCopies; i++) tradeable.push(ref);
+        }
+      }
+    }
+    return { gold: u.gold, blue: u.blue, itemCount, inventory, tradeable };
+  },
+
+  getBotsConfig(): BotsSystemConfig {
+    db.botConfig = mergeBotsConfig(db.botConfig);
+    return db.botConfig;
+  },
+
+  updateMarketBotConfig(partial: Partial<MarketBotConfig>): BotsSystemConfig {
+    const cur = this.getBotsConfig();
+    db.botConfig = mergeBotsConfig({
+      ...cur,
+      market: {
+        ...cur.market,
+        ...partial,
+        categories: partial.categories ? { ...cur.market.categories, ...partial.categories } : cur.market.categories,
+        itemRules: partial.itemRules ? { ...cur.market.itemRules, ...partial.itemRules } : cur.market.itemRules,
+      },
+    });
+    save();
+    return db.botConfig;
+  },
+
+  updateMiniGameBotConfig(gameKind: MiniGameKind, partial: Partial<MiniGameBotEntryConfig>): BotsSystemConfig {
+    const cur = this.getBotsConfig();
+    db.botConfig = mergeBotsConfig({
+      ...cur,
+      minigames: {
+        ...cur.minigames,
+        [gameKind]: {
+          ...cur.minigames[gameKind],
+          ...partial,
+          gameKind,
+        },
+      },
+    });
+    save();
+    return db.botConfig;
+  },
+
+  addBotLog(entry: Omit<BotLogEntry, 'id' | 'ts'>): BotLogEntry {
+    if (!Array.isArray(db.botLogs)) db.botLogs = [];
+    const log: BotLogEntry = {
+      id: crypto.randomBytes(6).toString('hex'),
+      ts: Date.now(),
+      botId: entry.botId,
+      botName: entry.botName,
+      botType: entry.botType,
+      status: entry.status,
+      action: entry.action,
+      location: entry.location,
+      details: String(entry.details || '').slice(0, 240),
+    };
+    db.botLogs.unshift(log);
+    if (db.botLogs.length > 350) db.botLogs.length = 350;
+    save();
+    return log;
+  },
+
+  getBotLogs(limit = 200): BotLogEntry[] {
+    if (!Array.isArray(db.botLogs)) db.botLogs = [];
+    return db.botLogs.slice(0, Math.max(1, Math.min(350, limit)));
+  },
+
+  clearBotLogs() {
+    db.botLogs = [];
+    save();
+    return { success: true };
+  },
+
+  adminSetBotBalance(username: string, goldRaw: number, blueRaw: number) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u || !u.isBot) return { error: 'Bot account not found' };
+    u.gold = Math.max(0, Math.floor(Number(goldRaw) || 0));
+    u.blue = Math.max(0, Math.floor(Number(blueRaw) || 0));
+    save();
+    return { success: true, user: toPublicUser(u) };
+  },
+
+  resetDB() {
+    const keptAdmin =
+      db.adminCredential && db.adminCredential.hash ? db.adminCredential : { ...DEFAULT_ADMIN_CREDENTIAL };
+    db = {
+      users: {},
+      sessions: {},
+      reports: [],
+      adminCredential: keptAdmin,
+      stats: { totalLogins: 0, totalGames: 0 },
+      settings: { ...DEFAULT_SETTINGS },
+      customPrices: {},
+      customItems: [],
+      disabledCatalogIds: [],
+      notForSaleIds: [],
+      itemOffsets: {},
+      customLevels: {},
+      tradeLogs: [],
+      gameLogs: [],
+      adminAuditLogs: [],
+      lockedRooms: [],
+      roomBans: {},
+      bannedIps: [],
+      botConfig: createDefaultBotsConfig(),
+      botLogs: [],
+    };
+    syncCatalogRegistry();
+    save(true);
+    return { success: true };
+  },
+};

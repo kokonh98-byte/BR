@@ -1,0 +1,5012 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Ban,
+  Check,
+  Coins,
+  Database,
+  Download,
+  Edit3,
+  Eye,
+  Flame,
+  Gift,
+  Globe,
+  History,
+  ImagePlus,
+  KeyRound,
+  Layers,
+  Lock,
+  LogOut,
+  Megaphone,
+  MessageSquareOff,
+  Move,
+  PackagePlus,
+  Palette,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Send,
+  Shield,
+  ShieldAlert,
+  Skull,
+  Sliders,
+  Sparkles,
+  Star,
+  Store,
+  Trash2,
+  Trophy,
+  Unlock,
+  Upload,
+  UserX,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { io, type Socket } from 'socket.io-client';
+import {
+  applyCatalogState,
+  DOGS,
+  getEffectiveBgs,
+  getEffectiveItems,
+  getEffectiveSkins,
+  getItemOffset,
+  SKINS,
+  subscribeCatalog,
+} from '../data/catalog';
+import {
+  ADMIN_COMMAND_PERMISSIONS,
+  isStaffRank,
+  isSuperStaffRank,
+  type AdminAuditEntry,
+  type AdminCommandPermission,
+  type BotLogEntry,
+  type CatalogSyncPayload,
+  type CustomLevelData,
+  type GameLogEntry,
+  type IpBanEntry,
+  type LoginHistoryEntry,
+  type MarketplaceOffer,
+  type MarketplaceTrader,
+  type MiniGameKind,
+  type OpenWorldStationKey,
+  type OutfitCategory,
+  type Rarity,
+  type RoomCountsResponse,
+  type TradeItemRef,
+  type TradeLogEntry,
+  type UserRank,
+} from '../types/game';
+import { OPEN_WORLD_STATION_LOCKS } from '../data/worldLayout';
+import { apiFetch, SERVER_BASE } from '../utils/api';
+import { getRarityMeta } from '../utils/rarity';
+import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
+import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
+import {
+  type AdminBotsStatePayload,
+  BotMonitoringTab,
+  MarketBotTab,
+  MiniGameBotsTab,
+} from './AdminBotsTabs';
+
+interface AdminSessionState {
+  token: string;
+  actor: string;
+  lastActivity: number;
+}
+
+interface AdminPanelProps {
+  onBack: () => void;
+  playerToken?: string | null;
+  userRank?: UserRank;
+  adminSession?: AdminSessionState | null;
+  onAdminSessionChange?: (next: AdminSessionState | null) => void;
+  onAdminActivity?: () => void;
+}
+
+interface AdminPlayerRow {
+  playerId?: number;
+  username: string;
+  email: string;
+  rank: UserRank;
+  adminPermissions?: AdminCommandPermission[];
+  trustPoints?: number;
+  scamPoints?: number;
+  muted: boolean;
+  gold: number;
+  blue: number;
+  best: number;
+  xp: number;
+  level: number;
+  loginStreak: number;
+  packs: number;
+  wheelSpins: number;
+  gamesPlayed: number;
+  roundsWon: number;
+  roundsLost?: number;
+  created: number;
+  lastLogin: number;
+  skin: string;
+  bg: string;
+  banned: boolean;
+  isGuest?: boolean;
+  registeredIp?: string;
+  lastIp?: string;
+  loginHistory?: LoginHistoryEntry[];
+  itemCounts?: Record<string, number>;
+  ownedSkins: string[];
+  ownedItems: Record<OutfitCategory, string[]>;
+  ownedBgs: string[];
+  dog: { owned: string[]; equipped: string; name: string; level: number };
+}
+
+interface RecentPlayerSummary {
+  playerId?: number;
+  username: string;
+  email?: string;
+  created: number;
+  lastLogin?: number;
+  gold: number;
+  blue?: number;
+  best?: number;
+  level?: number;
+  rank: UserRank | string;
+  banned?: boolean;
+  muted?: boolean;
+  isGuest?: boolean;
+  registeredIp?: string;
+  lastIp?: string;
+  loginHistory?: LoginHistoryEntry[];
+}
+
+interface PlayerTradePartnerSummary {
+  partnerUsername: string;
+  tradeCount: number;
+  lastTradeTs: number;
+  sources: string[];
+  gaveGold: number;
+  gaveBlue: number;
+  receivedGold: number;
+  receivedBlue: number;
+  gaveItemsCount: number;
+  receivedItemsCount: number;
+  coPlayedGamesCount: number;
+  coPlayedGameTypes: string[];
+  coPlayedLastTs: number | null;
+}
+
+interface PlayerActivityDetailsPayload {
+  player: AdminPlayerRow;
+  trades: TradeLogEntry[];
+  games: GameLogEntry[];
+  partnerSummaries: PlayerTradePartnerSummary[];
+}
+
+interface AdminStats {
+  totalPlayers: number;
+  onlinePlayers: number;
+  totalCoins: number;
+  totalBlue: number;
+  totalItems: number;
+  totalGames: number;
+  ownershipCounts: Record<string, number>;
+  customPrices: Record<string, { price: number; currency: 'gold' | 'blue' }>;
+  reports: Array<{ id: string; reporter: string; target: string; reason: string; created: number }>;
+  recentPlayers: RecentPlayerSummary[];
+  topPlayers: Array<{ username: string; best: number; level: number }>;
+  bannedIps?: IpBanEntry[];
+}
+
+interface WorldState {
+  online: string[];
+  worldPlayers: Array<{ id: string; username: string; x: number; y: number }>;
+  marketTraders?: MarketplaceTrader[];
+  marketOffers?: MarketplaceOffer[];
+  activeTrades: Array<{ tradeId: string; a: { username: string }; b: { username: string } }>;
+  racePlayers: Array<{ id: string; username: string; score: number }>;
+  roomCounts?: RoomCountsResponse;
+  lockedRooms?: string[];
+  lockedStations?: Record<string, boolean>;
+  roomBans?: Record<string, string[]>;
+}
+
+const ALL_LOCKABLE_ROOMS = [
+  { id: 'fast-lane', label: 'Race: Fast Lane' },
+  { id: 'chill-runs', label: 'Race: Chill Runs' },
+  { id: 'run-crew', label: 'Race: Run Crew' },
+  { id: 'speed-trials', label: 'Race: Speed Trials' },
+  { id: 'sector-a', label: 'Marketplace: Sector A' },
+  { id: 'sector-b', label: 'Marketplace: Sector B' },
+  { id: 'sector-c', label: 'Marketplace: Sector C' },
+  { id: 'marketroom-a', label: 'World: Market Room 1' },
+  { id: 'marketroom-b', label: 'World: Market Room 2' },
+  { id: 'casino-a', label: 'World: Casino Lobby 1' },
+  { id: 'casino-b', label: 'World: Casino Lobby 2' },
+  { id: 'minigame:coinflip', label: 'Mini-Game: CoinFlip' },
+  { id: 'minigame:tictactoe', label: 'Mini-Game: Tic-Tac-Toe' },
+  { id: 'minigame:dotsandboxes', label: 'Mini-Game: Dots & Boxes' },
+  { id: 'minigame:mills', label: 'Mini-Game: Mills (Morris)' },
+  { id: 'minigame:rps', label: 'Mini-Game: Rock-Paper-Scissors' },
+];
+
+interface ServerSettings {
+  maxPlayers: number;
+  startGold: number;
+  startBlue: number;
+  goldMultiplier: number;
+  xpMultiplier: number;
+  registrationEnabled: boolean;
+  guestEnabled: boolean;
+  maintenanceMode: boolean;
+  ballRaceMultiplier?: number;
+  lockedStations?: Record<string, boolean>;
+}
+
+const OUTFIT_CATEGORIES: OutfitCategory[] = ['head', 'eyes', 'mouth', 'neck', 'hands', 'shoes', 'wings'];
+const RARITIES: Rarity[] = ['normal', 'premium', 'rare', 'event', 'ultra', 'cash'];
+
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to read image file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+export function AdminPanel({
+  onBack,
+  playerToken,
+  userRank,
+  adminSession,
+  onAdminSessionChange,
+  onAdminActivity,
+}: AdminPanelProps) {
+  const [adminToken, setAdminToken] = useState<string | null>(() => adminSession?.token || null);
+  const [adminActor, setAdminActor] = useState<string>(() => adminSession?.actor || 'ADMIN');
+  const [staffRank, setStaffRank] = useState<UserRank>('owner');
+  const [staffPerms, setStaffPerms] = useState<AdminCommandPermission[]>([]);
+  const [isMasterSession, setIsMasterSession] = useState(false);
+  const [cmdInput, setCmdInput] = useState('');
+  const [cmdBusy, setCmdBusy] = useState(false);
+  const [passcode, setPasscode] = useState('');
+  const [err, setErr] = useState('');
+  const [tab, setTab] = useState<
+    | 'dashboard'
+    | 'players'
+    | 'items'
+    | 'trades'
+    | 'levels'
+    | 'world'
+    | 'bot-monitor'
+    | 'market-bot'
+    | 'minigame-bots'
+    | 'settings'
+  >('dashboard');
+  const [, setCatTick] = useState(0);
+  const [stats, setStats] = useState<AdminStats | null>(null);
+  const [players, setPlayers] = useState<AdminPlayerRow[]>([]);
+  const [worldState, setWorldState] = useState<WorldState | null>(null);
+  const [tradeLogs, setTradeLogs] = useState<TradeLogEntry[]>([]);
+  const [gameLogs, setGameLogs] = useState<GameLogEntry[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AdminAuditEntry[]>([]);
+  const [botsState, setBotsState] = useState<AdminBotsStatePayload | null>(null);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const [roomBans, setRoomBans] = useState<Record<string, string[]>>({});
+  const [banRoomId, setBanRoomId] = useState<string>('fast-lane');
+  const [banUsername, setBanUsername] = useState<string>('');
+  const [adminLevels, setAdminLevels] = useState<CustomLevelData[]>([]);
+  const [liveOffers, setLiveOffers] = useState<MarketplaceOffer[]>([]);
+  const [spectateOffer, setSpectateOffer] = useState<MarketplaceOffer | null>(null);
+  const [spectateChatInput, setSpectateChatInput] = useState('');
+  const adminSocketRef = useRef<Socket | null>(null);
+  const [bonusGold, setBonusGold] = useState(100);
+  const [bonusBlue, setBonusBlue] = useState(2);
+  const [bonusPacks, setBonusPacks] = useState(0);
+  const [search, setSearch] = useState('');
+  const [editing, setEditing] = useState<AdminPlayerRow | null>(null);
+  const [grantTarget, setGrantTarget] = useState<AdminPlayerRow | null>(null);
+  const [grantKind, setGrantKind] = useState<string>('skin');
+  const [grantItemId, setGrantItemId] = useState<string>(SKINS[0]?.id || 'ember');
+  const [priceEdit, setPriceEdit] = useState<{ kind: string; id: string; name: string; price: number; currency: 'gold' | 'blue' } | null>(null);
+  const [announceMsg, setAnnounceMsg] = useState('');
+  const [toast, setToast] = useState('');
+  const [confirmDeleteUser, setConfirmDeleteUser] = useState<string | null>(null);
+  const [confirmResetDb, setConfirmResetDb] = useState(false);
+  const [confirmRemoveCatalogKey, setConfirmRemoveCatalogKey] = useState<string | null>(null);
+  const [uploadingField, setUploadingField] = useState<string | null>(null);
+  const [reloadingAll, setReloadingAll] = useState(false);
+  const [supabaseBusy, setSupabaseBusy] = useState(false);
+  const [dbStatus, setDbStatus] = useState<{
+    mode: 'postgres' | 'supabase-rest' | 'memory-preview';
+    connected: boolean;
+    hasPostgresEnv: boolean;
+    hasRestEnv: boolean;
+    lastError: string | null;
+    counts: { profiles: number; userStreaks: number; customItems: number; customLevels: number };
+  } | null>(null);
+
+  // Studio: New Skin (3 PNG variants)
+  const [skinId, setSkinId] = useState('');
+  const [skinName, setSkinName] = useState('');
+  const [skinPrice, setSkinPrice] = useState(150);
+  const [skinCurrency, setSkinCurrency] = useState<'gold' | 'blue'>('gold');
+  const [skinRarity, setSkinRarity] = useState<Rarity>('rare');
+  const [skinBonus, setSkinBonus] = useState('');
+  const [skinColor, setSkinColor] = useState('#38bdf8');
+  const [skinAccent, setSkinAccent] = useState('#0f172a');
+  const [skinNotForSale, setSkinNotForSale] = useState(false);
+  const [shopImageUrl, setShopImageUrl] = useState('');
+  const [menuImageUrl, setMenuImageUrl] = useState('');
+  const [marketImageUrl, setMarketImageUrl] = useState('');
+
+  // Studio: New Accessory / Background
+  const [itemKind, setItemKind] = useState<'bg' | OutfitCategory>('head');
+  const [itemId, setItemId] = useState('');
+  const [itemName, setItemName] = useState('');
+  const [itemPrice, setItemPrice] = useState(100);
+  const [itemCurrency, setItemCurrency] = useState<'gold' | 'blue'>('gold');
+  const [itemRarity, setItemRarity] = useState<Rarity>('rare');
+  const [itemBonus, setItemBonus] = useState('');
+  const [itemColor, setItemColor] = useState('#facc15');
+  const [itemAccent, setItemAccent] = useState('#0f172a');
+  const [itemNotForSale, setItemNotForSale] = useState(false);
+  const [itemImgUrl, setItemImgUrl] = useState('');
+  const [bgSkyTop, setBgSkyTop] = useState('#0f172a');
+  const [bgSkyBottom, setBgSkyBottom] = useState('#38bdf8');
+  const [bgSunColor, setBgSunColor] = useState('#fde047');
+  const [bgMountainColor, setBgMountainColor] = useState('#475569');
+  const [bgHillBack, setBgHillBack] = useState('#15803d');
+  const [bgHillFront, setBgHillFront] = useState('#14532d');
+  const [bgTrackColor, setBgTrackColor] = useState('#78350f');
+
+  // Studio: Interactive Outfit Offset & Sprite Fixer
+  const [offCat, setOffCat] = useState<OutfitCategory>('head');
+  const [offItemId, setOffItemId] = useState<string>(() => getEffectiveItems().head[0]?.id || '');
+  const [offX, setOffX] = useState(0);
+  const [offY, setOffY] = useState(0);
+  const [offScale, setOffScale] = useState(1);
+  const [offScaleX, setOffScaleX] = useState(1);
+  const [offScaleY, setOffScaleY] = useState(1);
+  const [offTopScale, setOffTopScale] = useState(1);
+  const [offBottomScale, setOffBottomScale] = useState(1);
+  const [offFlipX, setOffFlipX] = useState(false);
+  const [offRotation, setOffRotation] = useState(0);
+  const [offImgUrl, setOffImgUrl] = useState('');
+  const [offPreviewZoom, setOffPreviewZoom] = useState(1.35);
+  const [offPanX, setOffPanX] = useState(0);
+  const [offPanY, setOffPanY] = useState(0);
+  const panDragRef = useRef<{ active: boolean; startX: number; startY: number; origX: number; origY: number }>({
+    active: false,
+    startX: 0,
+    startY: 0,
+    origX: 0,
+    origY: 0,
+  });
+  const itemsSectionRef = useRef<HTMLDivElement | null>(null);
+
+  // Studio: Catalog Filter
+  const [catalogSearch, setCatalogSearch] = useState('');
+  const [catalogFilter, setCatalogFilter] = useState<'all' | 'skin' | 'bg' | OutfitCategory>('all');
+
+  // IP Bans, Recent Registration Detail, Player Logs & Match Log Filters
+  const [bannedIps, setBannedIps] = useState<IpBanEntry[]>([]);
+  const [manualIpBanInput, setManualIpBanInput] = useState('');
+  const [manualIpBanReason, setManualIpBanReason] = useState('');
+  const [inspectRecentPlayer, setInspectRecentPlayer] = useState<RecentPlayerSummary | null>(null);
+  const [playerActivity, setPlayerActivity] = useState<{
+    loading: boolean;
+    username: string;
+    data?: PlayerActivityDetailsPayload;
+    error?: string;
+  } | null>(null);
+  const [matchLogFilterType, setMatchLogFilterType] = useState<'all' | 'race' | MiniGameKind>('all');
+  const [matchLogSearch, setMatchLogSearch] = useState('');
+
+  const [settings, setSettings] = useState<ServerSettings>({
+    maxPlayers: 100,
+    startGold: 250,
+    startBlue: 5,
+    goldMultiplier: 1,
+    xpMultiplier: 1,
+    registrationEnabled: true,
+    guestEnabled: true,
+    maintenanceMode: false,
+    ballRaceMultiplier: 4,
+    lockedStations: {},
+  });
+
+  useEffect(() => {
+    return subscribeCatalog(() => setCatTick(v => v + 1));
+  }, []);
+
+  function flash(msg: string) {
+    setToast(msg);
+    window.setTimeout(() => setToast(prev => (prev === msg ? '' : prev)), 2800);
+  }
+
+  const loadAll = useCallback(async (tok: string) => {
+    onAdminActivity?.();
+    const [st, pl, se, ws, tr, lv, mo, rm, gl, cat, dbs, aud, bots, bip] = await Promise.all([
+      apiFetch<AdminStats>('/api/admin/stats', { token: tok }),
+      apiFetch<AdminPlayerRow[]>('/api/admin/players', { token: tok }),
+      apiFetch<ServerSettings>('/api/admin/settings', { token: tok }),
+      apiFetch<WorldState>('/api/admin/world-state', { token: tok }),
+      apiFetch<{ trades: TradeLogEntry[] }>('/api/admin/trades', { token: tok }),
+      apiFetch<{ levels: CustomLevelData[] }>('/api/admin/levels', { token: tok }),
+      apiFetch<{ offers: MarketplaceOffer[] }>('/api/admin/market-offers', { token: tok }),
+      apiFetch<{ lockedRooms?: string[]; roomBans?: Record<string, string[]> }>('/api/admin/rooms', { token: tok }).catch(() => null),
+      apiFetch<{ logs: GameLogEntry[] }>('/api/admin/game-logs', { token: tok }).catch(() => ({ logs: [] })),
+      apiFetch<CatalogSyncPayload>('/api/catalog').catch(() => null),
+      apiFetch<{
+        mode: 'postgres' | 'supabase-rest' | 'memory-preview';
+        connected: boolean;
+        hasPostgresEnv: boolean;
+        hasRestEnv: boolean;
+        lastError: string | null;
+        counts: { profiles: number; userStreaks: number; customItems: number; customLevels: number };
+      }>('/api/admin/supabase/status', { token: tok }).catch(() => null),
+      apiFetch<{ logs: AdminAuditEntry[] }>('/api/admin/audit-logs', { token: tok }).catch(() => ({ logs: [] })),
+      apiFetch<AdminBotsStatePayload>('/api/admin/bots/state', { token: tok }).catch(() => null),
+      apiFetch<{ bannedIps: IpBanEntry[] }>('/api/admin/banned-ips', { token: tok }).catch(() => null),
+    ]);
+    if (cat) applyCatalogState(cat);
+    if (dbs) setDbStatus(dbs);
+    if (bots) setBotsState(bots);
+    setStats(st);
+    setPlayers(pl);
+    setGrantTarget(cur => (cur ? pl.find(x => x.username === cur.username) || cur : null));
+    setSettings({ ...se, guestEnabled: se.guestEnabled !== false });
+    setWorldState(ws);
+    setTradeLogs(tr.trades || []);
+    setAdminLevels(lv.levels || []);
+    setLiveOffers(mo.offers || []);
+    setGameLogs(gl?.logs || []);
+    setAuditLogs(aud?.logs || []);
+    setRoomBans(rm?.roomBans || ws?.roomBans || {});
+    setBannedIps(bip?.bannedIps || st?.bannedIps || []);
+  }, [onAdminActivity]);
+
+  function hasAdminPerm(perm?: AdminCommandPermission): boolean {
+    if (isMasterSession || isSuperStaffRank(staffRank)) return true;
+    if (!perm) return true;
+    return staffPerms.includes(perm);
+  }
+
+  // Resume active in-memory admin session across tab/screen switches within 10-minute idle limit
+  useEffect(() => {
+    if (!adminSession?.token) {
+      setAdminToken(null);
+      return;
+    }
+    let cancelled = false;
+    setAdminToken(adminSession.token);
+    setAdminActor(adminSession.actor || 'ADMIN');
+    apiFetch<{
+      username: string;
+      actor?: string;
+      rank?: UserRank;
+      permissions?: AdminCommandPermission[];
+      isMaster?: boolean;
+    }>('/api/admin/me', { token: adminSession.token })
+      .then(me => {
+        if (cancelled) return;
+        if (me.actor) setAdminActor(me.actor);
+        if (me.rank) setStaffRank(me.rank);
+        setStaffPerms(Array.isArray(me.permissions) ? me.permissions : []);
+        setIsMasterSession(Boolean(me.isMaster));
+        onAdminActivity?.();
+        return loadAll(adminSession.token);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAdminToken(null);
+        onAdminSessionChange?.(null);
+        setErr('Admin session expired after 10 minutes of inactivity. Please sign in again.');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [adminSession?.token]);
+
+  // Sync offset sliders when selecting a category or item in Offset Fixer
+  useEffect(() => {
+    const o = getItemOffset(offCat, offItemId);
+    setOffX(o.offsetX ?? 0);
+    setOffY(o.offsetY ?? 0);
+    setOffScale(o.scale ?? 1);
+    setOffScaleX(o.scaleX ?? 1);
+    setOffScaleY(o.scaleY ?? 1);
+    setOffTopScale(o.topScale ?? 1);
+    setOffBottomScale(o.bottomScale ?? 1);
+    setOffFlipX(Boolean(o.flipX));
+    setOffRotation(o.rotation ?? 0);
+    setOffImgUrl(o.imageUrl || '');
+  }, [offCat, offItemId]);
+
+  // Connect dedicated Admin Socket.IO observer when logged into AdminPanel
+  useEffect(() => {
+    if (!adminToken) {
+      if (adminSocketRef.current) {
+        adminSocketRef.current.disconnect();
+        adminSocketRef.current = null;
+      }
+      return;
+    }
+
+    const sock = io(SERVER_BASE || undefined, { transports: ['websocket', 'polling'] });
+    sock.on('connect', () => {
+      sock.emit('admin:auth', { adminToken });
+    });
+    sock.on('market:offer_sync', (offer: MarketplaceOffer) => {
+      setSpectateOffer(offer);
+    });
+    sock.on('market:offer_kicked', (d: { offerId?: string; reason?: string }) => {
+      setSpectateOffer(cur => (!cur || cur.offerId === d?.offerId ? null : cur));
+      if (d?.reason) flash(d.reason);
+    });
+    sock.on('market:offer_completed', (d: { withUsername?: string }) => {
+      setSpectateOffer(null);
+      flash(`Trade completed (${d?.withUsername || ''})`);
+      loadAll(adminToken).catch(() => {});
+    });
+    sock.on('admin:bots_state', (payload: AdminBotsStatePayload) => {
+      if (payload) setBotsState(payload);
+    });
+    sock.on('admin:bot_log', (entry: BotLogEntry) => {
+      if (!entry) return;
+      setBotsState(prev => {
+        if (!prev) return prev;
+        const nextLogs = [entry, ...(prev.logs || []).filter(x => x.id !== entry.id)].slice(0, 200);
+        return { ...prev, logs: nextLogs };
+      });
+    });
+    adminSocketRef.current = sock;
+
+    return () => {
+      sock.disconnect();
+      adminSocketRef.current = null;
+    };
+  }, [adminToken, loadAll]);
+
+  async function handleAuth(e: React.FormEvent) {
+    e.preventDefault();
+    setErr('');
+    try {
+      const res = await apiFetch<{
+        token: string;
+        actor?: string;
+        rank?: UserRank;
+        permissions?: AdminCommandPermission[];
+        isMaster?: boolean;
+      }>('/api/admin/login', {
+        method: 'POST',
+        body: { passcode, playerToken: playerToken || undefined },
+      });
+      const resolvedActor = res.actor || 'ADMIN';
+      setAdminToken(res.token);
+      setAdminActor(resolvedActor);
+      setStaffRank(res.rank || 'owner');
+      setStaffPerms(Array.isArray(res.permissions) ? res.permissions : []);
+      setIsMasterSession(res.isMaster !== false);
+      onAdminSessionChange?.({ token: res.token, actor: resolvedActor, lastActivity: Date.now() });
+      await loadAll(res.token);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Authentication failed');
+    }
+  }
+
+  async function handleStaffSsoLogin() {
+    if (!playerToken) return;
+    setErr('');
+    try {
+      const res = await apiFetch<{
+        token: string;
+        actor?: string;
+        rank?: UserRank;
+        permissions?: AdminCommandPermission[];
+        isMaster?: boolean;
+      }>('/api/admin/staff-session', {
+        method: 'POST',
+        body: { playerToken },
+      });
+      const resolvedActor = res.actor || 'STAFF';
+      setAdminToken(res.token);
+      setAdminActor(resolvedActor);
+      setStaffRank(res.rank || 'admin');
+      setStaffPerms(Array.isArray(res.permissions) ? res.permissions : []);
+      setIsMasterSession(Boolean(res.isMaster));
+      onAdminSessionChange?.({ token: res.token, actor: resolvedActor, lastActivity: Date.now() });
+      await loadAll(res.token);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Staff access denied');
+    }
+  }
+
+  async function handleRunCommand(e: React.FormEvent) {
+    e.preventDefault();
+    if (!adminToken || !cmdInput.trim() || cmdBusy) return;
+    setCmdBusy(true);
+    try {
+      const res = await apiFetch<{ success: boolean; message?: string }>('/api/admin/command', {
+        method: 'POST',
+        token: adminToken,
+        body: { command: cmdInput.trim() },
+      });
+      flash(res.message || 'Command executed!');
+      setCmdInput('');
+      await loadAll(adminToken);
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Command failed');
+    } finally {
+      setCmdBusy(false);
+    }
+  }
+
+  async function savePlayerEdit() {
+    if (!editing || !adminToken) return;
+    try {
+      const canManageStaff = isMasterSession || isSuperStaffRank(staffRank);
+      const { adminPermissions: editPerms, rank: editRank, ...restFields } = editing;
+      const updatePayload: Record<string, unknown> = {
+        ...restFields,
+        ...(canManageStaff || editRank === 'player' || editRank === 'vip' ? { rank: editRank } : {}),
+      };
+      await apiFetch('/api/admin/player/update', {
+        method: 'POST',
+        token: adminToken,
+        body: updatePayload,
+      });
+      if (canManageStaff) {
+        await apiFetch('/api/admin/player/staff-permissions', {
+          method: 'POST',
+          token: adminToken,
+          body: {
+            username: editing.username,
+            rank: editRank,
+            adminPermissions: editPerms || [],
+          },
+        });
+      }
+      setEditing(null);
+      flash(`Saved changes for ${editing.username}`);
+      loadAll(adminToken);
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Failed to save player');
+    }
+  }
+
+  async function grantOrRevoke(username: string, kind: string, itemId: string, revoke = false) {
+    if (!adminToken) return;
+    const ep = revoke ? '/api/admin/player/revoke-item' : '/api/admin/player/grant-item';
+    await apiFetch(ep, {
+      method: 'POST',
+      token: adminToken,
+      body: { username, kind, itemId },
+    });
+    flash(revoke ? `Revoked ${itemId} from ${username}` : `Granted ${itemId} to ${username}`);
+    await loadAll(adminToken);
+  }
+
+  async function giveCoins(username: string, gold: number, blue = 0) {
+    if (!adminToken) return;
+    await apiFetch('/api/admin/player/give-coins', {
+      method: 'POST',
+      token: adminToken,
+      body: { username, gold, blue },
+    });
+    flash(`Credited ${username}`);
+    loadAll(adminToken);
+  }
+
+  async function toggleMute(username: string) {
+    if (!adminToken) return;
+    await apiFetch('/api/admin/player/toggle-mute', { method: 'POST', token: adminToken, body: { username } });
+    loadAll(adminToken);
+  }
+
+  async function toggleBan(username: string) {
+    if (!adminToken) return;
+    await apiFetch('/api/admin/player/toggle-ban', { method: 'POST', token: adminToken, body: { username } });
+    loadAll(adminToken);
+  }
+
+  async function kickPlayer(username: string) {
+    if (!adminToken) return;
+    await apiFetch('/api/admin/player/kick', { method: 'POST', token: adminToken, body: { username } });
+    flash(`Kicked ${username}`);
+    loadAll(adminToken);
+  }
+
+  async function deletePlayer(username: string) {
+    if (!adminToken) return;
+    await apiFetch('/api/admin/player/delete', { method: 'POST', token: adminToken, body: { username } });
+    flash(`Deleted ${username}`);
+    loadAll(adminToken);
+  }
+
+  async function openPlayerActivity(username: string) {
+    if (!adminToken) return;
+    setPlayerActivity({ loading: true, username });
+    try {
+      const data = await apiFetch<PlayerActivityDetailsPayload>(
+        `/api/admin/player/details/${encodeURIComponent(username)}`,
+        { token: adminToken },
+      );
+      setPlayerActivity({ loading: false, username, data });
+    } catch (e) {
+      setPlayerActivity({
+        loading: false,
+        username,
+        error: e instanceof Error ? e.message : 'Failed to load player activity',
+      });
+    }
+  }
+
+  async function ipBanPlayer(opts: { ip?: string; username?: string; reason?: string }) {
+    if (!adminToken) return;
+    try {
+      const res = await apiFetch<{ bannedIp: string; bannedIps: IpBanEntry[]; kickedCount: number }>(
+        '/api/admin/player/ip-ban',
+        {
+          method: 'POST',
+          token: adminToken,
+          body: {
+            ip: opts.ip || undefined,
+            username: opts.username || undefined,
+            reason: opts.reason || 'IP Banned by administrator.',
+            alsoBanAccount: true,
+          },
+        },
+      );
+      setBannedIps(res.bannedIps || []);
+      flash(`IP Banned ${res.bannedIp}${opts.username ? ` (${opts.username})` : ''} · Kicked ${res.kickedCount}`);
+      await loadAll(adminToken);
+      if (inspectRecentPlayer && opts.username && inspectRecentPlayer.username === opts.username) {
+        setInspectRecentPlayer(cur => (cur ? { ...cur, banned: true } : cur));
+      }
+      if (playerActivity?.data && opts.username && playerActivity.username === opts.username) {
+        openPlayerActivity(opts.username);
+      }
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'IP Ban failed');
+    }
+  }
+
+  async function ipUnban(ip: string) {
+    if (!adminToken) return;
+    try {
+      const res = await apiFetch<{ bannedIps: IpBanEntry[] }>('/api/admin/player/ip-unban', {
+        method: 'POST',
+        token: adminToken,
+        body: { ip },
+      });
+      setBannedIps(res.bannedIps || []);
+      flash(`Unbanned IP ${ip}`);
+      await loadAll(adminToken);
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'IP Unban failed');
+    }
+  }
+
+  async function sendBroadcast(e: React.FormEvent) {
+    e.preventDefault();
+    if (!adminToken || !announceMsg.trim()) return;
+    await apiFetch('/api/admin/announce', {
+      method: 'POST',
+      token: adminToken,
+      body: { message: announceMsg },
+    });
+    setAnnounceMsg('');
+    flash('Broadcast sent to all live players!');
+  }
+
+  async function saveItemPrice() {
+    if (!adminToken || !priceEdit) return;
+    const res = await apiFetch<{ catalog?: CatalogSyncPayload }>('/api/admin/item/upsert', {
+      method: 'POST',
+      token: adminToken,
+      body: priceEdit,
+    });
+    if (res.catalog) applyCatalogState(res.catalog);
+    setPriceEdit(null);
+    flash('Economy price updated & synced live!');
+    loadAll(adminToken);
+  }
+
+  async function uploadPngField(
+    file: File | undefined,
+    prefix: string,
+    fieldKey: string,
+    onUrl: (url: string) => void,
+  ) {
+    if (!file || !adminToken) return;
+    setUploadingField(fieldKey);
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      const res = await apiFetch<{ url: string }>('/api/admin/upload-png', {
+        method: 'POST',
+        token: adminToken,
+        body: { dataUrl, prefix },
+      });
+      onUrl(res.url);
+      flash('Uploaded image!');
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Image upload failed');
+    } finally {
+      setUploadingField(null);
+    }
+  }
+
+  async function handleCreateSkin(e: React.FormEvent) {
+    e.preventDefault();
+    if (!adminToken) return;
+    try {
+      const cleanId =
+        skinId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_') ||
+        skinName.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+      if (!cleanId || !skinName.trim()) {
+        flash('Provide a valid Skin ID and Name.');
+        return;
+      }
+      const res = await apiFetch<{ catalog: CatalogSyncPayload }>('/api/admin/catalog/add-item', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          id: cleanId,
+          kind: 'skin',
+          name: skinName.trim(),
+          price: Number(skinPrice) || 0,
+          currency: skinCurrency,
+          rarity: skinRarity,
+          bonus: skinBonus.trim() || undefined,
+          notForSale: skinNotForSale,
+          color: skinColor,
+          accent: skinAccent,
+          skinKind: shopImageUrl ? 'cube_png' : 'cube_custom',
+          imageUrl: shopImageUrl || undefined,
+          shopImageUrl: shopImageUrl || undefined,
+          menuImageUrl: menuImageUrl || undefined,
+          marketImageUrl: marketImageUrl || undefined,
+        },
+      });
+      applyCatalogState(res.catalog);
+      flash(`Saved skin "${skinName.trim()}"! Click "Reload All Players" to refresh everyone.`);
+      setSkinId('');
+      setSkinName('');
+      setSkinBonus('');
+      setSkinNotForSale(false);
+      setShopImageUrl('');
+      setMenuImageUrl('');
+      setMarketImageUrl('');
+      loadAll(adminToken);
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Failed to save skin');
+    }
+  }
+
+  async function handleCreateAccessoryOrBg(e: React.FormEvent) {
+    e.preventDefault();
+    if (!adminToken) return;
+    try {
+      const cleanId =
+        itemId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_') ||
+        itemName.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+      if (!cleanId || !itemName.trim()) {
+        flash('Provide a valid Item ID and Name.');
+        return;
+      }
+      const res = await apiFetch<{ catalog: CatalogSyncPayload }>('/api/admin/catalog/add-item', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          id: cleanId,
+          kind: itemKind,
+          name: itemName.trim(),
+          price: Number(itemPrice) || 0,
+          currency: itemCurrency,
+          rarity: itemRarity,
+          bonus: itemBonus.trim() || undefined,
+          notForSale: itemNotForSale,
+          color: itemColor,
+          accent: itemAccent,
+          imageUrl: itemImgUrl || undefined,
+          ...(itemKind === 'bg'
+            ? {
+                skyTop: bgSkyTop,
+                skyBottom: bgSkyBottom,
+                sunColor: bgSunColor,
+                mountainColor: bgMountainColor,
+                hillBack: bgHillBack,
+                hillFront: bgHillFront,
+                trackColor: bgTrackColor,
+              }
+            : {}),
+        },
+      });
+      applyCatalogState(res.catalog);
+      flash(`Saved ${itemKind} "${itemName.trim()}"!`);
+      setItemId('');
+      setItemName('');
+      setItemBonus('');
+      setItemNotForSale(false);
+      setItemImgUrl('');
+      loadAll(adminToken);
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Failed to save item');
+    }
+  }
+
+  async function handleSaveOffset() {
+    if (!adminToken || !offItemId) return;
+    try {
+      const res = await apiFetch<{ catalog: CatalogSyncPayload }>('/api/admin/catalog/update-offset', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          kind: offCat,
+          id: offItemId,
+          offsetX: Number(offX) || 0,
+          offsetY: Number(offY) || 0,
+          scale: Number(offScale) || 1,
+          scaleX: Number(offScaleX) || 1,
+          scaleY: Number(offScaleY) || 1,
+          topScale: Number(offTopScale) || 1,
+          bottomScale: Number(offBottomScale) || 1,
+          flipX: Boolean(offFlipX),
+          rotation: Number(offRotation) || 0,
+          imageUrl: offImgUrl.trim() || undefined,
+        },
+      });
+      applyCatalogState(res.catalog);
+      flash(`Saved offset & warp for ${offCat}:${offItemId} across all players!`);
+      loadAll(adminToken);
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Failed to save offset');
+    }
+  }
+
+  async function handleToggleNotForSale(kind: string, id: string) {
+    if (!adminToken) return;
+    try {
+      const res = await apiFetch<{ notForSale: boolean; catalog: CatalogSyncPayload }>(
+        '/api/admin/catalog/toggle-not-for-sale',
+        {
+          method: 'POST',
+          token: adminToken,
+          body: { kind, id },
+        },
+      );
+      applyCatalogState(res.catalog);
+      flash(`${kind}:${id} is now ${res.notForSale ? 'NOT FOR SALE (Exclusive)' : 'Listed in Shop'}`);
+      loadAll(adminToken);
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Failed to toggle sale status');
+    }
+  }
+
+  function handleLoadItemIntoEditor(kind: string, id: string) {
+    const ov = stats?.customPrices[`${kind}:${id}`];
+    if (kind === 'skin') {
+      const s = getEffectiveSkins().find(x => x.id === id);
+      if (!s) return;
+      setSkinId(s.id);
+      setSkinName(s.name);
+      setSkinPrice(ov ? ov.price : s.price);
+      setSkinCurrency(ov ? ov.currency : s.currency);
+      setSkinRarity(s.rarity);
+      setSkinBonus(s.bonus || '');
+      setSkinColor(s.color || '#38bdf8');
+      setSkinAccent(s.accent || '#0f172a');
+      setSkinNotForSale(Boolean(s.notForSale));
+      setShopImageUrl(s.shopImageUrl || s.imageUrl || '');
+      setMenuImageUrl(s.menuImageUrl || '');
+      setMarketImageUrl(s.marketImageUrl || '');
+      flash(`Loaded skin "${s.name}" into editor above — click Save to apply!`);
+    } else if (kind === 'bg') {
+      const b = getEffectiveBgs().find(x => x.id === id);
+      if (!b) return;
+      setItemKind('bg');
+      setItemId(b.id);
+      setItemName(b.name);
+      setItemPrice(ov ? ov.price : b.price);
+      setItemCurrency(ov ? ov.currency : b.currency);
+      setItemRarity(b.rarity);
+      setItemBonus('');
+      setItemNotForSale(Boolean(b.notForSale));
+      setItemImgUrl(b.imageUrl || '');
+      setBgSkyTop(b.skyTop);
+      setBgSkyBottom(b.skyBottom);
+      setBgSunColor(b.sunColor);
+      setBgMountainColor(b.mountainColor);
+      setBgHillBack(b.hillBack);
+      setBgHillFront(b.hillFront);
+      setBgTrackColor(b.trackColor);
+      flash(`Loaded background "${b.name}" into editor above!`);
+    } else {
+      const cat = kind as OutfitCategory;
+      const it = getEffectiveItems()[cat]?.find(x => x.id === id);
+      if (!it) return;
+      setItemKind(cat);
+      setItemId(it.id);
+      setItemName(it.name);
+      setItemPrice(ov ? ov.price : it.price);
+      setItemCurrency(ov ? ov.currency : it.currency);
+      setItemRarity(it.rarity);
+      setItemBonus(it.bonus || '');
+      setItemColor(it.color || '#facc15');
+      setItemAccent(it.accent || '#0f172a');
+      setItemNotForSale(Boolean(it.notForSale));
+      setItemImgUrl(it.imageUrl || '');
+      setOffCat(cat);
+      setOffItemId(it.id);
+      flash(`Loaded "${it.name}" into Accessory Editor + Sprite Fixer!`);
+    }
+    itemsSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  async function exportCatalogBundle() {
+    if (!adminToken) return;
+    try {
+      const data = await apiFetch<unknown>('/api/admin/catalog/export', { token: adminToken });
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `ballrun-custom-items-bundle-${Date.now()}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      flash('Exported Custom Items + PNGs Bundle!');
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Export failed');
+    }
+  }
+
+  function importCatalogBundle(mode: 'merge' | 'replace') {
+    if (!adminToken) return;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json';
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const res = await apiFetch<{ customCount?: number; uploadsRestored?: number; catalog?: CatalogSyncPayload }>(
+          '/api/admin/catalog/import',
+          {
+            method: 'POST',
+            token: adminToken,
+            body: { bundle: JSON.parse(text), mode },
+          },
+        );
+        if (res.catalog) applyCatalogState(res.catalog);
+        flash(`Imported ${res.customCount ?? 0} custom item(s) & ${res.uploadsRestored ?? 0} PNG(s) (${mode})!`);
+        loadAll(adminToken);
+      } catch (errVal) {
+        flash(errVal instanceof Error ? errVal.message : 'Invalid bundle JSON');
+      }
+    };
+    input.click();
+  }
+
+  async function handleRemoveCatalogItem(kind: string, id: string) {
+    if (!adminToken) return;
+    try {
+      const res = await apiFetch<{ affectedCount: number; catalog: CatalogSyncPayload }>('/api/admin/catalog/remove-item', {
+        method: 'POST',
+        token: adminToken,
+        body: { kind, id },
+      });
+      applyCatalogState(res.catalog);
+      setConfirmRemoveCatalogKey(null);
+      flash(`Deleted ${kind}:${id} (cleaned ${res.affectedCount} player DB record(s)).`);
+      loadAll(adminToken);
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Failed to remove item');
+    }
+  }
+
+  async function handleForceReloadAll() {
+    if (!adminToken || reloadingAll) return;
+    setReloadingAll(true);
+    try {
+      const res = await apiFetch<{ notifiedSockets: number }>('/api/admin/force-reload', {
+        method: 'POST',
+        token: adminToken,
+      });
+      flash(`Force reload sent to ${res.notifiedSockets} connected socket(s)!`);
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Force reload failed');
+    } finally {
+      setReloadingAll(false);
+    }
+  }
+
+  async function resolveReport(id: string) {
+    if (!adminToken) return;
+    await apiFetch('/api/admin/report/resolve', { method: 'POST', token: adminToken, body: { id } });
+    loadAll(adminToken);
+  }
+
+  async function saveSettings() {
+    if (!adminToken) return;
+    await apiFetch('/api/admin/settings/update', {
+      method: 'POST',
+      token: adminToken,
+      body: settings,
+    });
+    flash('Server settings saved!');
+    loadAll(adminToken);
+  }
+
+  async function exportDb() {
+    if (!adminToken) return;
+    const data = await apiFetch<unknown>('/api/admin/db/export', { token: adminToken });
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ballrun-db-${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function importDb() {
+    if (!adminToken) return;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json';
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      await apiFetch('/api/admin/db/import', {
+        method: 'POST',
+        token: adminToken,
+        body: { data: JSON.parse(text) },
+      });
+      flash('Database imported!');
+      loadAll(adminToken);
+    };
+    input.click();
+  }
+
+  async function resetDb() {
+    if (!adminToken) return;
+    await apiFetch('/api/admin/db/reset', { method: 'POST', token: adminToken });
+    setConfirmResetDb(false);
+    flash('Database reset to fresh state.');
+    loadAll(adminToken);
+  }
+
+  async function handleMigrateToSupabase() {
+    if (!adminToken || supabaseBusy) return;
+    setSupabaseBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        migratedProfiles?: number;
+        error?: string;
+        status?: typeof dbStatus;
+      }>('/api/admin/supabase/migrate', {
+        method: 'POST',
+        token: adminToken,
+      });
+      if (res.status) setDbStatus(res.status);
+      flash(`Migrated ${res.migratedProfiles ?? 0} profile(s) & full game data to Supabase!`);
+      await loadAll(adminToken);
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Supabase migration failed');
+    } finally {
+      setSupabaseBusy(false);
+    }
+  }
+
+  async function handleReloadFromSupabase() {
+    if (!adminToken || supabaseBusy) return;
+    setSupabaseBusy(true);
+    try {
+      const res = await apiFetch<{ ok: boolean; status: NonNullable<typeof dbStatus> }>(
+        '/api/admin/supabase/reload',
+        {
+          method: 'POST',
+          token: adminToken,
+        },
+      );
+      setDbStatus(res.status);
+      flash(
+        res.ok
+          ? `Reloaded ${res.status.counts.profiles} profile(s) live from Supabase (${res.status.mode})!`
+          : res.status.lastError || 'Supabase env vars not set — running in ephemeral memory preview.',
+      );
+      await loadAll(adminToken);
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Reload from Supabase failed');
+    } finally {
+      setSupabaseBusy(false);
+    }
+  }
+
+  async function handleAdminLogout() {
+    if (adminToken) {
+      await apiFetch('/api/admin/logout', { method: 'POST', token: adminToken }).catch(() => {});
+      setAdminToken(null);
+      onAdminSessionChange?.(null);
+      setPasscode('');
+    }
+    onBack();
+  }
+
+  async function toggleRoomLock(roomId: string) {
+    if (!adminToken) return;
+    const res = await apiFetch<{ locked: boolean }>('/api/admin/rooms/toggle-lock', {
+      method: 'POST',
+      token: adminToken,
+      body: { roomId },
+    });
+    flash(`${roomId} is now ${res.locked ? 'LOCKED 🔒' : 'UNLOCKED 🔓'}`);
+    loadAll(adminToken);
+  }
+
+  async function toggleStationLock(stationKey: OpenWorldStationKey) {
+    if (!adminToken) return;
+    try {
+      const res = await apiFetch<{
+        station: string;
+        locked: boolean;
+        lockedStations: Record<string, boolean>;
+      }>('/api/admin/world/station-lock', {
+        method: 'POST',
+        token: adminToken,
+        body: { station: stationKey },
+      });
+      flash(`Station [${stationKey.toUpperCase()}] is now ${res.locked ? 'LOCKED 🔒' : 'UNLOCKED 🔓'}`);
+      setSettings(prev => ({
+        ...prev,
+        lockedStations: res.lockedStations,
+      }));
+      setWorldState(prev => (prev ? { ...prev, lockedStations: res.lockedStations } : prev));
+      loadAll(adminToken);
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'Station lock failed');
+    }
+  }
+
+  async function banUserInRoom(e: React.FormEvent) {
+    e.preventDefault();
+    if (!adminToken || !banUsername.trim() || !banRoomId) return;
+    try {
+      await apiFetch('/api/admin/rooms/ban-user', {
+        method: 'POST',
+        token: adminToken,
+        body: { roomId: banRoomId, username: banUsername.trim() },
+      });
+      flash(`Banned ${banUsername.trim()} from ${banRoomId}`);
+      setBanUsername('');
+      loadAll(adminToken);
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Room ban failed');
+    }
+  }
+
+  async function unbanUserInRoom(roomId: string, username: string) {
+    if (!adminToken) return;
+    try {
+      await apiFetch('/api/admin/rooms/unban-user', {
+        method: 'POST',
+        token: adminToken,
+        body: { roomId, username },
+      });
+      flash(`Unbanned ${username} from ${roomId}`);
+      loadAll(adminToken);
+    } catch (errVal) {
+      flash(errVal instanceof Error ? errVal.message : 'Unban failed');
+    }
+  }
+
+  async function clearAllChats() {
+    if (!adminToken) return;
+    await apiFetch('/api/admin/chat/clear', { method: 'POST', token: adminToken });
+    flash('Cleared all live Marketplace & Race chats!');
+  }
+
+  async function sendOnlineBonus(e: React.FormEvent) {
+    e.preventDefault();
+    if (!adminToken) return;
+    const res = await apiFetch<{ count: number }>('/api/admin/event/bonus-online', {
+      method: 'POST',
+      token: adminToken,
+      body: { gold: bonusGold, blue: bonusBlue, packs: bonusPacks },
+    });
+    flash(`Sent event bonus to ${res.count} online player(s)!`);
+    loadAll(adminToken);
+  }
+
+  async function updateLevelFlag(levelId: string, patch: { topRated?: boolean; hardest?: boolean; published?: boolean }) {
+    if (!adminToken) return;
+    await apiFetch('/api/admin/levels/update', {
+      method: 'POST',
+      token: adminToken,
+      body: { levelId, ...patch },
+    });
+    flash('Level updated!');
+    loadAll(adminToken);
+  }
+
+  async function deleteLevelAdmin(levelId: string) {
+    if (!adminToken) return;
+    await apiFetch('/api/admin/levels/delete', {
+      method: 'POST',
+      token: adminToken,
+      body: { levelId },
+    });
+    flash('Level deleted!');
+    loadAll(adminToken);
+  }
+
+  const effectiveSkins = getEffectiveSkins();
+  const effectiveBgs = getEffectiveBgs();
+  const effectiveItems = getEffectiveItems();
+
+  const economyCatalog = [
+    ...effectiveSkins.map(s => ({
+      kind: 'skin',
+      id: s.id,
+      name: s.name,
+      price: s.price,
+      currency: s.currency,
+      rarity: s.rarity,
+      color: s.color,
+      notForSale: Boolean(s.notForSale),
+    })),
+    ...effectiveBgs.map(b => ({
+      kind: 'bg',
+      id: b.id,
+      name: b.name,
+      price: b.price,
+      currency: b.currency,
+      rarity: b.rarity,
+      color: b.skyBottom,
+      notForSale: Boolean(b.notForSale),
+    })),
+    ...OUTFIT_CATEGORIES.flatMap(cat =>
+      effectiveItems[cat].map(it => ({
+        kind: cat,
+        id: it.id,
+        name: it.name,
+        price: it.price,
+        currency: it.currency,
+        rarity: it.rarity,
+        color: it.color,
+        notForSale: Boolean(it.notForSale),
+      })),
+    ),
+  ];
+
+  const offsetItemsList = effectiveItems[offCat] || [];
+
+  const grantOptions: Array<{
+    id: string;
+    name: string;
+    rarity: Rarity;
+    color?: string;
+    bgImg?: string;
+    skyTop?: string;
+    skyBottom?: string;
+    hillFront?: string;
+  }> =
+    grantKind === 'skin'
+      ? effectiveSkins.map(s => ({ id: s.id, name: s.name, rarity: s.rarity, color: s.color }))
+      : grantKind === 'bg'
+        ? effectiveBgs.map(b => ({
+            id: b.id,
+            name: b.name,
+            rarity: b.rarity,
+            bgImg: b.imageUrl,
+            skyTop: b.skyTop,
+            skyBottom: b.skyBottom,
+            hillFront: b.hillFront,
+          }))
+        : grantKind === 'dog'
+          ? DOGS.filter(d => d.id !== 'none').map(d => ({
+              id: d.id,
+              name: d.name,
+              rarity: (d.currency === 'blue' ? 'rare' : 'normal') as Rarity,
+              color: d.color,
+            }))
+          : (effectiveItems[grantKind as OutfitCategory] || []).map(i => ({
+              id: i.id,
+              name: i.name,
+              rarity: i.rarity,
+              color: i.color,
+            }));
+
+  const bannedIpSet = new Set(bannedIps.map(b => b.ip));
+
+  function renderCatalogThumb(kind: TradeItemRef['kind'], id: string, size = 34) {
+    if (kind === 'skin') {
+      return <SkinThumb skinId={id} size={size} />;
+    }
+    if (kind === 'bg') {
+      const bg = effectiveBgs.find(b => b.id === id);
+      if (bg?.imageUrl) {
+        return (
+          <img
+            src={bg.imageUrl}
+            alt={bg.name}
+            style={{ width: size, height: size }}
+            className="rounded-lg object-cover border border-white/30 shrink-0"
+          />
+        );
+      }
+      return (
+        <div
+          style={{
+            width: size,
+            height: size,
+            background: bg
+              ? `linear-gradient(180deg, ${bg.skyTop} 0%, ${bg.skyBottom} 62%, ${bg.hillFront} 100%)`
+              : '#1e293b',
+          }}
+          className="rounded-lg border border-white/30 shrink-0"
+        />
+      );
+    }
+    if (kind === 'dog') {
+      const dog = DOGS.find(d => d.id === id);
+      return (
+        <div
+          style={{ width: size, height: size, backgroundColor: dog?.color || '#334155' }}
+          className="rounded-lg border border-white/30 flex items-center justify-center text-base shrink-0"
+          title={dog?.name || id}
+        >
+          🐕
+        </div>
+      );
+    }
+    return <ItemThumb category={kind as OutfitCategory} itemId={id} size={size} />;
+  }
+
+  if (!adminToken) {
+    return (
+      <div className="h-dvh w-screen overflow-y-auto game-scroll bg-gradient-to-br from-[#5b4bc4] via-[#6d3fc0] to-[#9b4dca] text-white flex items-center justify-center p-3 sm:p-4">
+        <div className="w-full max-w-md rounded-2xl bg-slate-950/70 backdrop-blur-md border-2 border-amber-400 p-4 sm:p-6 shadow-2xl my-auto">
+          <button
+            onClick={onBack}
+            className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-300 hover:text-white mb-4 cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" /> Back to Game
+          </button>
+
+          <div className="flex items-center gap-2.5 mb-2">
+            <Shield className="w-7 h-7 text-amber-400" />
+            <h1 className="font-display text-2xl font-bold tracking-wide">
+              BALLRUN ADMIN LOGIN
+            </h1>
+          </div>
+          <p className="text-xs text-slate-300 mb-4">
+            Enter your unique Admin Panel password (managed exclusively in Supabase table{' '}
+            <code className="text-amber-300">public.admin_access</code>).
+          </p>
+
+          <form onSubmit={handleAuth} className="space-y-3">
+            {playerToken && isStaffRank(userRank) && (
+              <div className="p-3 rounded-xl bg-indigo-950/80 border border-indigo-400/50 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-bold text-indigo-200">Staff Account Detected</span>
+                  <StaffRankBadge rank={userRank} />
+                </div>
+                <button
+                  type="button"
+                  onClick={handleStaffSsoLogin}
+                  className="w-full py-2 rounded-xl bg-gradient-to-r from-sky-400 to-indigo-500 text-slate-950 font-display font-bold text-sm cursor-pointer shadow-lg"
+                >
+                  ⚡ Enter Admin Panel as {String(userRank).toUpperCase()}
+                </button>
+              </div>
+            )}
+            <input
+              type="password"
+              required
+              minLength={1}
+              value={passcode}
+              onChange={e => setPasscode(e.target.value)}
+              placeholder="Or enter Master Admin password"
+              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border-2 border-purple-400/50 text-sm text-white"
+            />
+            {err && <p className="text-xs font-bold text-rose-300">{err}</p>}
+            <button
+              type="submit"
+              className="w-full py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-display font-bold text-base cursor-pointer shadow-lg"
+            >
+              Unlock Admin Panel
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  const normalizedSearch = search.trim().toLowerCase().replace(/^#/, '');
+  const filteredPlayers = players.filter(
+    p =>
+      !normalizedSearch ||
+      p.username.toLowerCase().includes(normalizedSearch) ||
+      (p.email || '').toLowerCase().includes(normalizedSearch) ||
+      String(p.playerId || '').includes(normalizedSearch) ||
+      (p.lastIp || '').toLowerCase().includes(normalizedSearch) ||
+      (p.registeredIp || '').toLowerCase().includes(normalizedSearch),
+  );
+
+  return (
+    <div
+      onPointerDown={() => onAdminActivity?.()}
+      onKeyDown={() => onAdminActivity?.()}
+      className="h-dvh w-screen overflow-y-auto bg-gradient-to-br from-[#5b56d6] via-[#7448c8] to-[#a255c8] text-white p-3 sm:p-6 game-scroll"
+    >
+      <div className="max-w-6xl mx-auto space-y-5">
+        {/* TOP HEADER */}
+        <div className="flex flex-col items-center gap-1.5 text-center">
+          <div className="inline-flex items-center gap-3 font-display text-3xl sm:text-4xl font-bold tracking-wider text-white text-outline-sm">
+            <span>🎮</span>
+            <span>BALLRUN ADMIN</span>
+            <span>🎮</span>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-indigo-950/80 border border-indigo-400/60 text-indigo-200">
+              <Shield className="w-3.5 h-3.5 text-amber-300" />
+              Signed in as: <strong className="text-amber-300">{adminActor}</strong>
+              <StaffRankBadge rank={isMasterSession ? 'owner' : staffRank} />
+              <span>· Auto-lock after 10m idle</span>
+            </span>
+            {dbStatus && (
+              <div
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold border ${
+                  dbStatus.connected
+                    ? 'bg-emerald-950/75 border-emerald-400/70 text-emerald-300'
+                    : 'bg-amber-950/75 border-amber-400/70 text-amber-200'
+                }`}
+              >
+                <Database className="w-3.5 h-3.5" />
+                <span>
+                  {dbStatus.connected
+                    ? `Supabase Connected (${dbStatus.mode}) · ${dbStatus.counts.profiles} profiles · ${dbStatus.counts.customItems} custom items`
+                    : `Ephemeral Memory Mode (${dbStatus.counts.profiles} profiles — set DATABASE_URL or SUPABASE_SERVICE_ROLE_KEY for cloud save)`}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* NAVIGATION BAR */}
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-black/25 backdrop-blur-sm border border-white/20 rounded-2xl p-2">
+          <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 flex-1">
+            {([
+              { id: 'dashboard', label: '🏠 Dashboard' },
+              { id: 'players', label: '👥 Players' },
+              { id: 'items', label: '🎨 Items, Skins & Offsets' },
+              { id: 'trades', label: '🏪 Marketplace' },
+              { id: 'levels', label: '🗺️ Levels' },
+              { id: 'world', label: '🌐 World & Rooms' },
+              { id: 'bot-monitor', label: '📡 Bot Monitoring' },
+              { id: 'market-bot', label: '🤖 Market Bot' },
+              { id: 'minigame-bots', label: '🎮 MiniGame Bots' },
+              { id: 'settings', label: '⚙️ Settings' },
+            ] as const).map(t => (
+              <button
+                key={t.id}
+                onClick={() => {
+                  setTab(t.id);
+                  if (adminToken) loadAll(adminToken).catch(() => {});
+                }}
+                className={`px-3 py-1.5 sm:py-2 rounded-xl font-display text-xs sm:text-sm font-bold cursor-pointer transition-all whitespace-nowrap ${
+                  tab === t.id
+                    ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 border-2 border-white shadow'
+                    : 'bg-white/10 text-white hover:bg-white/20'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            <button
+              onClick={() => setWhatsNewOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 text-white font-display text-xs font-bold cursor-pointer whitespace-nowrap shadow"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+              <span>What&apos;s New</span>
+            </button>
+            <button
+              onClick={handleForceReloadAll}
+              disabled={reloadingAll}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display text-xs font-bold cursor-pointer whitespace-nowrap shadow"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${reloadingAll ? 'animate-spin' : ''}`} />
+              <span>Reload All Players</span>
+            </button>
+            <button
+              onClick={handleAdminLogout}
+              className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-rose-700/80 hover:bg-rose-600 text-xs font-bold cursor-pointer whitespace-nowrap"
+              title="Revoke admin session token and exit"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+            <button
+              onClick={onBack}
+              className="px-3.5 py-2 rounded-xl bg-slate-950/60 hover:bg-slate-950 text-xs font-bold cursor-pointer whitespace-nowrap"
+            >
+              Exit Admin
+            </button>
+          </div>
+        </div>
+
+        {toast && (
+          <div className="px-4 py-2 rounded-xl bg-slate-950/85 border border-amber-400 text-amber-300 text-xs font-bold text-center">
+            {toast}
+          </div>
+        )}
+
+        {/* SLASH COMMAND CONSOLE */}
+        <form
+          onSubmit={handleRunCommand}
+          className="bg-slate-950/60 backdrop-blur-sm border border-amber-400/40 rounded-2xl p-3 space-y-1.5"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-display font-bold text-amber-300 shrink-0">⚡ STAFF CONSOLE</span>
+            <input
+              type="text"
+              value={cmdInput}
+              onChange={e => setCmdInput(e.target.value)}
+              placeholder="Run command (e.g. /give-1001-crown-1, /addcoins-1001-500, /givetrust-1001-1, /alert-Hello!, /clear)..."
+              className="flex-1 min-w-[200px] px-3 py-1.5 rounded-xl bg-slate-900 border border-white/20 text-xs text-white font-mono"
+            />
+            <button
+              type="submit"
+              disabled={cmdBusy || !cmdInput.trim()}
+              className="px-4 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-display text-xs font-bold cursor-pointer disabled:opacity-50"
+            >
+              {cmdBusy ? 'Running...' : 'Execute'}
+            </button>
+          </div>
+          <div className="text-[10px] text-white/70 font-mono leading-relaxed">
+            /clear · /alert-text · /kick-id · /mute-id · /give-id-item-qty · /remove-id-item-qty · /rewipe-id · /addcoins-id-qty · /removecoins-id-qty · /adddiamonds-id-qty · /removediamonds-id-qty · /play · /gc-item · /givetrust-id-qty · /removetrust-id-qty · /givescam-id-qty · /removescam-id-qty
+          </div>
+        </form>
+
+        {/* TAB 1: DASHBOARD (STATS, COMPACT REGISTRATIONS, REPORTS & LIVE WORLD) */}
+        {tab === 'dashboard' && stats && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 text-center">
+                <div className="text-2xl mb-1">👥</div>
+                <div className="font-num text-3xl font-bold text-amber-300">{stats.totalPlayers}</div>
+                <div className="text-xs text-white/80">Total Players</div>
+              </div>
+              <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 text-center">
+                <div className="text-2xl mb-1">🟢</div>
+                <div className="font-num text-3xl font-bold text-emerald-300">{stats.onlinePlayers}</div>
+                <div className="text-xs text-white/80">Online Now</div>
+              </div>
+              <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 text-center">
+                <div className="text-2xl mb-1">💰</div>
+                <div className="font-num text-3xl font-bold text-amber-300">{stats.totalCoins}</div>
+                <div className="text-xs text-white/80">Gold Economy (💎 {stats.totalBlue})</div>
+              </div>
+              <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 text-center">
+                <div className="text-2xl mb-1">🎁</div>
+                <div className="font-num text-3xl font-bold text-amber-300">{stats.totalItems}</div>
+                <div className="text-xs text-white/80">Owned Items ({stats.totalGames} runs)</div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Compact Recent Registrations (Clickable for Full Time, IP & Quick Actions) */}
+              <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-display text-base font-bold text-amber-300">
+                    RECENT REGISTRATIONS ({stats.recentPlayers.length})
+                  </h3>
+                  <span className="text-[11px] text-white/70">Click row for IP &amp; details</span>
+                </div>
+                {stats.recentPlayers.length === 0 ? (
+                  <p className="text-xs text-white/70">No registered players yet.</p>
+                ) : (
+                  <div className="max-h-56 overflow-y-auto game-scroll space-y-1.5 pr-1">
+                    {stats.recentPlayers.map(p => {
+                      const ipDisplay = p.lastIp || p.registeredIp || 'unknown';
+                      const isIpBlocked = ipDisplay !== 'unknown' && bannedIpSet.has(ipDisplay);
+                      return (
+                        <button
+                          key={p.username}
+                          type="button"
+                          onClick={() => setInspectRecentPlayer(p)}
+                          className="w-full text-left flex items-center justify-between gap-2 bg-black/25 hover:bg-black/45 border border-amber-400/30 rounded-xl px-3 py-2 text-xs transition-colors cursor-pointer"
+                        >
+                          <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-white truncate">{p.username}</span>
+                            {p.playerId ? (
+                              <span className="text-[10px] font-num px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/40 text-sky-200 font-bold">
+                                #{p.playerId}
+                              </span>
+                            ) : null}
+                            <StaffRankBadge rank={p.rank as UserRank} />
+                            {p.isGuest && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700 text-slate-200 font-bold">
+                                GUEST
+                              </span>
+                            )}
+                            {p.banned && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-600 text-white font-bold">
+                                BANNED
+                              </span>
+                            )}
+                            <span
+                              className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                                isIpBlocked ? 'bg-rose-700/80 text-white' : 'bg-slate-900/80 text-white/75'
+                              }`}
+                            >
+                              {ipDisplay}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2.5 shrink-0">
+                            <span className="text-[10px] text-white/65 hidden sm:inline">
+                              {new Date(p.created).toLocaleString()}
+                            </span>
+                            <span className="font-num font-bold text-amber-300">🪙 {p.gold}</span>
+                            <span className="text-[10px] text-sky-300 font-bold">Inspect →</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Player Reports (Moved to Dashboard) */}
+              <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-2">
+                <h3 className="font-display text-base font-bold text-amber-300">
+                  PLAYER REPORTS ({stats.reports.length})
+                </h3>
+                {stats.reports.length === 0 ? (
+                  <p className="text-xs text-white/70">No active player reports.</p>
+                ) : (
+                  <div className="max-h-56 overflow-y-auto game-scroll space-y-2 pr-1">
+                    {stats.reports.map(r => (
+                      <div
+                        key={r.id}
+                        className="flex flex-wrap items-center justify-between gap-2 bg-black/25 rounded-xl p-2.5 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-amber-300">
+                            Target: {r.target} · Reported by {r.reporter}
+                          </div>
+                          <div className="text-white/85 mt-0.5">{r.reason}</div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            onClick={() => toggleBan(r.target)}
+                            className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 font-bold cursor-pointer"
+                          >
+                            Ban {r.target}
+                          </button>
+                          <button
+                            onClick={() => ipBanPlayer({ username: r.target, reason: `Report: ${r.reason}` })}
+                            className="px-2.5 py-1 rounded bg-rose-900 hover:bg-rose-800 border border-rose-400/50 font-bold cursor-pointer"
+                          >
+                            IP Ban
+                          </button>
+                          <button
+                            onClick={() => resolveReport(r.id)}
+                            className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 font-bold cursor-pointer"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Online Traders & Online Users + Races (Moved to Dashboard) */}
+            {worldState && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-2">
+                  <h3 className="font-display text-base font-bold text-amber-300 flex items-center gap-2">
+                    <Globe className="w-4 h-4" /> Online Traders in Marketplace ({worldState.marketTraders?.length || 0})
+                  </h3>
+                  {(worldState.marketTraders || []).length === 0 && (
+                    <p className="text-xs text-white/70">No traders inside Marketplace sectors right now.</p>
+                  )}
+                  <div className="max-h-48 overflow-y-auto game-scroll space-y-1.5 pr-1">
+                    {(worldState.marketTraders || []).map(tr => (
+                      <div key={tr.socketId} className="flex items-center justify-between bg-black/25 rounded-xl px-3 py-2 text-xs">
+                        <span className="font-bold">
+                          {tr.username} ({tr.sectorId})
+                        </span>
+                        <button
+                          onClick={() => kickPlayer(tr.username)}
+                          className="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 font-bold cursor-pointer"
+                        >
+                          Kick
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-2">
+                  <h3 className="font-display text-base font-bold text-amber-300">
+                    Online Users ({worldState.online.length}) &amp; Races ({worldState.racePlayers.length})
+                  </h3>
+                  <div className="text-xs text-white/80">
+                    Connected: {worldState.online.join(', ') || 'None'}
+                  </div>
+                  <div className="max-h-40 overflow-y-auto game-scroll space-y-1.5 pr-1">
+                    {worldState.racePlayers.map(rp => (
+                      <div key={rp.id} className="bg-black/25 rounded-xl px-3 py-2 text-xs flex items-center justify-between">
+                        <span>Race: {rp.username}</span>
+                        <span className="font-num text-amber-300 font-bold">{Math.floor(rp.score)}m</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 2: FULL PLAYERS, IP BANS & ACTIVITY CONTROL */}
+        {tab === 'players' && (
+          <div className="space-y-3">
+            <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display text-base font-bold text-amber-300">
+                  SEARCH, LOGS, IP BANS &amp; EDIT PLAYERS ({filteredPlayers.length})
+                </h3>
+              </div>
+              <input
+                type="text"
+                value={search}
+                onChange={e => setSearch(e.target.value)}
+                placeholder="Search by nickname, #PlayerID, email or IP..."
+                className="w-full px-4 py-2.5 rounded-xl bg-white text-slate-950 font-bold text-sm"
+              />
+            </div>
+
+            {/* IP Ban Control Bar */}
+            <div className="bg-white/15 backdrop-blur-sm border border-rose-400/40 rounded-2xl p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display text-sm font-bold text-rose-200 flex items-center gap-2">
+                  <ShieldAlert className="w-4 h-4 text-rose-400" />
+                  <span>BANNED IP ADDRESSES ({bannedIps.length})</span>
+                </h3>
+                <form
+                  onSubmit={e => {
+                    e.preventDefault();
+                    if (!manualIpBanInput.trim()) return;
+                    ipBanPlayer({ ip: manualIpBanInput.trim(), reason: manualIpBanReason.trim() });
+                    setManualIpBanInput('');
+                    setManualIpBanReason('');
+                  }}
+                  className="flex flex-wrap items-center gap-1.5 text-xs"
+                >
+                  <input
+                    type="text"
+                    value={manualIpBanInput}
+                    onChange={e => setManualIpBanInput(e.target.value)}
+                    placeholder="IP address (e.g. 203.0.113.5)"
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-white/20 text-white font-mono"
+                  />
+                  <input
+                    type="text"
+                    value={manualIpBanReason}
+                    onChange={e => setManualIpBanReason(e.target.value)}
+                    placeholder="Reason (optional)"
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                  />
+                  <button
+                    type="submit"
+                    className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 font-bold cursor-pointer"
+                  >
+                    + Ban IP
+                  </button>
+                </form>
+              </div>
+              {bannedIps.length === 0 ? (
+                <p className="text-xs text-white/70">No banned IP addresses right now.</p>
+              ) : (
+                <div className="flex flex-wrap gap-2 text-xs">
+                  {bannedIps.map(entry => (
+                    <div
+                      key={entry.ip}
+                      className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-rose-950/80 border border-rose-400/50"
+                    >
+                      <span className="font-mono font-bold text-rose-200">{entry.ip}</span>
+                      {entry.targetUsername && (
+                        <span className="text-amber-300 font-bold">({entry.targetUsername})</span>
+                      )}
+                      <span className="text-white/70 truncate max-w-[180px]" title={entry.reason}>
+                        {entry.reason}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => ipUnban(entry.ip)}
+                        className="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-[11px] font-bold cursor-pointer"
+                      >
+                        Unban IP
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {filteredPlayers.map(p => {
+                  const playerIp = p.lastIp || p.registeredIp || '';
+                  const isIpBanned = Boolean(playerIp && bannedIpSet.has(playerIp));
+                  return (
+                    <div
+                      key={p.username}
+                      className={`rounded-2xl bg-white/15 backdrop-blur-sm border p-4 space-y-3 ${
+                        p.banned || isIpBanned ? 'border-rose-400 opacity-80' : 'border-white/25'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <SkinThumb skinId={p.skin} size={42} />
+                          <div className="min-w-0">
+                            <div className="font-display text-lg font-bold text-amber-300 flex items-center gap-1.5 flex-wrap">
+                              <span>{p.username}</span>
+                              <button
+                                type="button"
+                                onClick={() => copyPlayerIdToClipboard(p.playerId, p.username, flash)}
+                                className="text-[10px] font-num px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/40 text-sky-200 cursor-pointer"
+                                title="Click to copy Player ID"
+                              >
+                                {formatPlayerId(p.playerId)} 📋
+                              </button>
+                              <StaffRankBadge rank={p.rank} />
+                              {p.isGuest && (
+                                <span className="text-[10px] px-2 py-0.5 rounded bg-slate-700 text-slate-200">
+                                  GUEST
+                                </span>
+                              )}
+                              {p.muted && <span className="text-[10px] px-2 py-0.5 rounded bg-orange-600 text-white">MUTED</span>}
+                              {p.banned && <span className="text-[10px] px-2 py-0.5 rounded bg-rose-600 text-white">BANNED</span>}
+                              {isIpBanned && (
+                                <span className="text-[10px] px-2 py-0.5 rounded bg-rose-900 border border-rose-400 text-rose-100">
+                                  IP BANNED
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-xs text-white/75 truncate">{p.email}</div>
+                            <div className="text-[11px] text-white/70 flex flex-wrap gap-2 mt-0.5">
+                              <span className="font-mono text-sky-200">
+                                IP: {playerIp || 'unknown'}
+                              </span>
+                              <span>· Joined {new Date(p.created).toLocaleDateString()}</span>
+                              <span className="text-emerald-300 font-bold">· 🛡️ {p.trustPoints ?? 0}</span>
+                              <span className="text-rose-300 font-bold">· ⚠️ {p.scamPoints ?? 0}</span>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="text-right font-num text-xs font-bold shrink-0">
+                          <div className="text-amber-300">🪙 {p.gold} · 💎 {p.blue}</div>
+                          <div className="text-white/80">Best: {p.best}m · Lv.{p.level} · 🔥 {p.loginStreak}d</div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          onClick={() => openPlayerActivity(p.username)}
+                          className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <History className="w-3.5 h-3.5" /> Logs &amp; Partners
+                        </button>
+                        <button
+                          onClick={() => setEditing(p)}
+                          className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" /> Edit All
+                        </button>
+                        {(hasAdminPerm('give') || hasAdminPerm('remove')) && (
+                          <button
+                            onClick={() => {
+                              setGrantTarget(p);
+                              setGrantKind('skin');
+                              setGrantItemId(effectiveSkins[0]?.id || SKINS[0].id);
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-600 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <PackagePlus className="w-3.5 h-3.5" /> Items
+                          </button>
+                        )}
+                        {hasAdminPerm('addcoins') && (
+                          <button
+                            onClick={() => giveCoins(p.username, 500, 10)}
+                            className="px-2.5 py-1.5 rounded-lg bg-amber-400 text-slate-950 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Coins className="w-3.5 h-3.5" /> +500🪙 / +10💎
+                          </button>
+                        )}
+                        {hasAdminPerm('mute') && (
+                          <button
+                            onClick={() => toggleMute(p.username)}
+                            className="px-2.5 py-1.5 rounded-lg bg-orange-600 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <MessageSquareOff className="w-3.5 h-3.5" /> {p.muted ? 'Unmute' : 'Mute'}
+                          </button>
+                        )}
+                        {hasAdminPerm('kick') && (
+                          <button
+                            onClick={() => kickPlayer(p.username)}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-800 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <UserX className="w-3.5 h-3.5" /> Kick
+                          </button>
+                        )}
+                        {hasAdminPerm('ban') && (
+                          <>
+                            <button
+                              onClick={() => toggleBan(p.username)}
+                              className="px-2.5 py-1.5 rounded-lg bg-rose-600 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Ban className="w-3.5 h-3.5" /> {p.banned ? 'Unban' : 'Ban'}
+                            </button>
+                            {isIpBanned ? (
+                              <button
+                                onClick={() => ipUnban(playerIp)}
+                                className="px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                              >
+                                <ShieldAlert className="w-3.5 h-3.5" /> Unban IP
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() =>
+                                  ipBanPlayer({
+                                    ip: playerIp || undefined,
+                                    username: p.username,
+                                    reason: `IP Banned (${p.username})`,
+                                  })
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-rose-900 hover:bg-rose-800 border border-rose-400/50 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                              >
+                                <ShieldAlert className="w-3.5 h-3.5" /> IP Ban
+                              </button>
+                            )}
+                          </>
+                        )}
+                        {(isMasterSession || isSuperStaffRank(staffRank)) && (
+                          <button
+                            onClick={() => {
+                              if (confirmDeleteUser === p.username) {
+                                setConfirmDeleteUser(null);
+                                deletePlayer(p.username);
+                              } else {
+                                setConfirmDeleteUser(p.username);
+                              }
+                            }}
+                            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer ${
+                              confirmDeleteUser === p.username ? 'bg-red-600 ring-2 ring-white' : 'bg-red-800'
+                            }`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            {confirmDeleteUser === p.username && <span>Confirm?</span>}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2B: STUDIO — ADD 3-VARIANT SKINS, ACCESSORIES, BGS, OUTFIT OFFSETS & CASCADING DELETE */}
+        {tab === 'items' && (
+          <div ref={itemsSectionRef} className="space-y-4">
+            {/* 1-CLICK BUNDLE BACKUP BAR (PRESERVES ALL CUSTOM ITEMS + UPLOADED PNGS ACROSS REDEPLOYS) */}
+            <div className="bg-slate-950/55 border border-amber-400/50 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="font-display text-sm font-bold text-amber-300">
+                  📦 Preserve Custom Items &amp; Uploaded PNGs Across Redeploys
+                </div>
+                <div className="text-[11px] text-white/75">
+                  Export a single portable bundle (.json with embedded PNG sprites, offsets &amp; prices) before upgrading the server, then import it anytime!
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={exportCatalogBundle}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-display text-xs font-extrabold cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" /> Export Custom Bundle
+                </button>
+                <button
+                  type="button"
+                  onClick={() => importCatalogBundle('merge')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display text-xs font-extrabold cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" /> Import (Merge)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => importCatalogBundle('replace')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-display text-xs font-extrabold cursor-pointer"
+                >
+                  <Upload className="w-3.5 h-3.5" /> Import (Replace)
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* 1. ADD SKIN (3 PNG VARIANTS) */}
+              <form
+                onSubmit={handleCreateSkin}
+                className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div
+                      className={`w-10 h-10 rounded-xl border-2 ${getRarityMeta(skinRarity).borderClass} bg-slate-950 flex items-center justify-center overflow-hidden shrink-0`}
+                      style={{ backgroundColor: shopImageUrl ? undefined : skinColor }}
+                    >
+                      {shopImageUrl ? (
+                        <img src={shopImageUrl} alt="Skin preview" className="w-full h-full object-cover" />
+                      ) : (
+                        <Palette className="w-4 h-4 text-white drop-shadow" />
+                      )}
+                    </div>
+                    <h3 className="font-display text-base font-bold text-amber-300 flex items-center gap-2">
+                      ADD SKIN (3 PNG VARIANTS)
+                    </h3>
+                  </div>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-black/30 text-sky-200">
+                    Shop · Menu · Marketplace
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                  <div>
+                    <label className="text-white/75 font-bold">Skin ID</label>
+                    <input
+                      type="text"
+                      value={skinId}
+                      onChange={e => setSkinId(e.target.value)}
+                      placeholder="e.g. cyber_knight"
+                      className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-white/75 font-bold">Display Name</label>
+                    <input
+                      type="text"
+                      required
+                      value={skinName}
+                      onChange={e => setSkinName(e.target.value)}
+                      placeholder="e.g. Cyber Knight"
+                      className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-white/75 font-bold">Price</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={skinPrice}
+                      onChange={e => setSkinPrice(Number(e.target.value))}
+                      className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-white/75 font-bold">Currency &amp; Rarity</label>
+                    <div className="flex gap-1.5 mt-1">
+                      <select
+                        value={skinCurrency}
+                        onChange={e => setSkinCurrency(e.target.value === 'blue' ? 'blue' : 'gold')}
+                        className="flex-1 px-2 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                      >
+                        <option value="gold">🪙 Gold</option>
+                        <option value="blue">💎 Blue</option>
+                      </select>
+                      <select
+                        value={skinRarity}
+                        onChange={e => setSkinRarity(e.target.value as Rarity)}
+                        className="flex-1 px-2 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white uppercase"
+                      >
+                        {RARITIES.map(r => (
+                          <option key={r} value={r}>{r}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-white/75 font-bold">Bonus Label (optional)</label>
+                    <input
+                      type="text"
+                      value={skinBonus}
+                      onChange={e => setSkinBonus(e.target.value)}
+                      placeholder="e.g. +10% Coins"
+                      className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-white/75 font-bold">Fallback Colors (Primary / Accent)</label>
+                    <div className="flex items-center gap-2 mt-1">
+                      <input
+                        type="color"
+                        value={skinColor}
+                        onChange={e => setSkinColor(e.target.value)}
+                        className="h-9 w-12 rounded bg-transparent cursor-pointer"
+                      />
+                      <input
+                        type="color"
+                        value={skinAccent}
+                        onChange={e => setSkinAccent(e.target.value)}
+                        className="h-9 w-12 rounded bg-transparent cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3 PNG Variant Uploaders */}
+                <div className="space-y-2 pt-1 text-xs">
+                  {(
+                    [
+                      {
+                        key: 'shop',
+                        label: '1. Shop / Inventory Square PNG',
+                        val: shopImageUrl,
+                        setVal: setShopImageUrl,
+                      },
+                      {
+                        key: 'menu',
+                        label: '2. Menu Profile Card Banner PNG',
+                        val: menuImageUrl,
+                        setVal: setMenuImageUrl,
+                      },
+                      {
+                        key: 'market',
+                        label: '3. Marketplace Traders Banner PNG',
+                        val: marketImageUrl,
+                        setVal: setMarketImageUrl,
+                      },
+                    ] as const
+                  ).map(slot => (
+                    <div key={slot.key} className="bg-black/25 border border-white/15 rounded-xl p-2.5 flex flex-wrap items-center gap-2">
+                      <div className="w-10 h-10 rounded-lg bg-slate-950 border border-white/20 flex items-center justify-center overflow-hidden shrink-0">
+                        {slot.val ? (
+                          <img src={slot.val} alt={slot.label} className="w-full h-full object-cover" />
+                        ) : (
+                          <ImagePlus className="w-4 h-4 text-white/40" />
+                        )}
+                      </div>
+                      <div className="flex-1 min-w-[150px]">
+                        <div className="font-bold text-amber-200 mb-1">{slot.label}</div>
+                        <input
+                          type="text"
+                          value={slot.val}
+                          onChange={e => slot.setVal(e.target.value)}
+                          placeholder="/uploads/... or https://..."
+                          className="w-full px-2.5 py-1 rounded bg-slate-950/80 border border-white/20 text-[11px] text-white"
+                        />
+                      </div>
+                      <label className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 font-bold text-[11px] cursor-pointer shrink-0">
+                        {uploadingField === slot.key ? 'Uploading...' : 'Upload PNG'}
+                        <input
+                          type="file"
+                          accept="image/png,image/webp,image/jpeg"
+                          className="hidden"
+                          onChange={e => {
+                            const f = e.target.files?.[0];
+                            if (f) uploadPngField(f, `skin_${slot.key}`, slot.key, slot.setVal);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                    </div>
+                  ))}
+                </div>
+
+                <label className="flex items-center gap-2 text-xs font-bold text-amber-200 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={skinNotForSale}
+                    onChange={e => setSkinNotForSale(e.target.checked)}
+                    className="accent-amber-400"
+                  />
+                  <span>Not For Sale in Shop (Exclusive / Drop Only)</span>
+                </label>
+
+                <button
+                  type="submit"
+                  className="w-full py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-display font-bold text-sm cursor-pointer shadow-lg flex items-center justify-center gap-1.5"
+                >
+                  <Check className="w-4 h-4" /> Save Skin to Game Catalog
+                </button>
+              </form>
+
+              {/* 2. ADD ACCESSORY OR BACKGROUND */}
+              <form
+                onSubmit={handleCreateAccessoryOrBg}
+                className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div
+                      className={`w-10 h-10 rounded-xl border-2 ${getRarityMeta(itemRarity).borderClass} bg-slate-950 flex items-center justify-center overflow-hidden shrink-0`}
+                      style={
+                        itemKind === 'bg' && !itemImgUrl
+                          ? { background: `linear-gradient(180deg, ${bgSkyTop}, ${bgSkyBottom}, ${bgHillFront})` }
+                          : undefined
+                      }
+                    >
+                      {itemImgUrl ? (
+                        <img src={itemImgUrl} alt="Preview" className="w-full h-full object-contain" />
+                      ) : itemKind === 'bg' ? null : (
+                        <PackagePlus className="w-4 h-4 text-emerald-300" />
+                      )}
+                    </div>
+                    <h3 className="font-display text-base font-bold text-emerald-300">
+                      ADD ACCESSORY OR BACKGROUND
+                    </h3>
+                  </div>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-black/30 text-emerald-200 uppercase">
+                    {itemKind}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                  <div>
+                    <label className="text-white/75 font-bold">Category</label>
+                    <select
+                      value={itemKind}
+                      onChange={e => setItemKind(e.target.value as 'bg' | OutfitCategory)}
+                      className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white uppercase"
+                    >
+                      {OUTFIT_CATEGORIES.map(c => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                      <option value="bg">bg (Background)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-white/75 font-bold">Item ID</label>
+                    <input
+                      type="text"
+                      value={itemId}
+                      onChange={e => setItemId(e.target.value)}
+                      placeholder="e.g. neon_crown"
+                      className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-white/75 font-bold">Display Name</label>
+                    <input
+                      type="text"
+                      required
+                      value={itemName}
+                      onChange={e => setItemName(e.target.value)}
+                      placeholder="e.g. Neon Crown"
+                      className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-white/75 font-bold">Price &amp; Currency</label>
+                    <div className="flex gap-1.5 mt-1">
+                      <input
+                        type="number"
+                        min={0}
+                        value={itemPrice}
+                        onChange={e => setItemPrice(Number(e.target.value))}
+                        className="w-24 px-2.5 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                      />
+                      <select
+                        value={itemCurrency}
+                        onChange={e => setItemCurrency(e.target.value === 'blue' ? 'blue' : 'gold')}
+                        className="flex-1 px-2 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                      >
+                        <option value="gold">🪙 Gold</option>
+                        <option value="blue">💎 Blue</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="text-white/75 font-bold">Rarity</label>
+                    <select
+                      value={itemRarity}
+                      onChange={e => setItemRarity(e.target.value as Rarity)}
+                      className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white uppercase"
+                    >
+                      {RARITIES.map(r => (
+                        <option key={r} value={r}>{r}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-white/75 font-bold">Bonus / Colors</label>
+                    <div className="flex items-center gap-1.5 mt-1">
+                      <input
+                        type="text"
+                        value={itemBonus}
+                        onChange={e => setItemBonus(e.target.value)}
+                        placeholder="+5% XP"
+                        className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                      />
+                      <input
+                        type="color"
+                        value={itemColor}
+                        onChange={e => setItemColor(e.target.value)}
+                        className="h-9 w-9 rounded bg-transparent cursor-pointer shrink-0"
+                      />
+                      <input
+                        type="color"
+                        value={itemAccent}
+                        onChange={e => setItemAccent(e.target.value)}
+                        className="h-9 w-9 rounded bg-transparent cursor-pointer shrink-0"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Custom Sprite/BG Image Uploader */}
+                <div className="bg-black/25 border border-white/15 rounded-xl p-2.5 flex flex-wrap items-center gap-2 text-xs">
+                  <div className="w-10 h-10 rounded-lg bg-slate-950 border border-white/20 flex items-center justify-center overflow-hidden shrink-0">
+                    {itemImgUrl ? (
+                      <img src={itemImgUrl} alt="Sprite" className="w-full h-full object-contain" />
+                    ) : (
+                      <ImagePlus className="w-4 h-4 text-white/40" />
+                    )}
+                  </div>
+                  <div className="flex-1 min-w-[150px]">
+                    <div className="font-bold text-emerald-200 mb-1">
+                      {itemKind === 'bg' ? 'Background Backdrop Image (optional)' : 'Custom Outfit PNG Sprite'}
+                    </div>
+                    <input
+                      type="text"
+                      value={itemImgUrl}
+                      onChange={e => setItemImgUrl(e.target.value)}
+                      placeholder="/uploads/... or https://..."
+                      className="w-full px-2.5 py-1 rounded bg-slate-950/80 border border-white/20 text-[11px] text-white"
+                    />
+                  </div>
+                  <label className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 font-bold text-[11px] cursor-pointer shrink-0">
+                    {uploadingField === 'item' ? 'Uploading...' : 'Upload PNG'}
+                    <input
+                      type="file"
+                      accept="image/png,image/webp,image/jpeg"
+                      className="hidden"
+                      onChange={e => {
+                        const f = e.target.files?.[0];
+                        if (f) uploadPngField(f, `item_${itemKind}`, 'item', setItemImgUrl);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                </div>
+
+                {itemKind === 'bg' && (
+                  <div className="grid grid-cols-4 sm:grid-cols-7 gap-2 bg-black/25 border border-white/15 rounded-xl p-2.5 text-[10px] text-center">
+                    {(
+                      [
+                        { label: 'Sky Top', v: bgSkyTop, sv: setBgSkyTop },
+                        { label: 'Sky Bot', v: bgSkyBottom, sv: setBgSkyBottom },
+                        { label: 'Sun', v: bgSunColor, sv: setBgSunColor },
+                        { label: 'Mtn', v: bgMountainColor, sv: setBgMountainColor },
+                        { label: 'Hill 1', v: bgHillBack, sv: setBgHillBack },
+                        { label: 'Hill 2', v: bgHillFront, sv: setBgHillFront },
+                        { label: 'Track', v: bgTrackColor, sv: setBgTrackColor },
+                      ] as const
+                    ).map(c => (
+                      <div key={c.label}>
+                        <div className="text-white/75 mb-1 truncate">{c.label}</div>
+                        <input
+                          type="color"
+                          value={c.v}
+                          onChange={e => c.sv(e.target.value)}
+                          className="w-full h-7 rounded bg-transparent cursor-pointer"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <label className="flex items-center gap-2 text-xs font-bold text-emerald-200 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={itemNotForSale}
+                    onChange={e => setItemNotForSale(e.target.checked)}
+                    className="accent-emerald-400"
+                  />
+                  <span>Not For Sale in Shop (Exclusive / Drop Only)</span>
+                </label>
+
+                <button
+                  type="submit"
+                  className="w-full py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display font-bold text-sm cursor-pointer shadow-lg flex items-center justify-center gap-1.5"
+                >
+                  <Check className="w-4 h-4" /> Save {itemKind === 'bg' ? 'Background' : 'Accessory'} to Catalog
+                </button>
+              </form>
+            </div>
+
+            {/* 3. INTERACTIVE OUTFIT OFFSET & SPRITE FIXER */}
+            <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display text-base font-bold text-amber-300 flex items-center gap-2">
+                  <Sliders className="w-4 h-4" /> INTERACTIVE OUTFIT OFFSET &amp; SPRITE FIXER
+                </h3>
+                <span className="text-xs text-white/75">Adjust exact X/Y/Scale alignment on Stickman Classic</span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+                <div className="md:col-span-4 flex flex-col items-center justify-center bg-slate-950/60 border border-white/20 rounded-2xl p-3 space-y-2">
+                  {/* Interactive Zoom + Pan/Drag Viewport */}
+                  <div
+                    onWheel={e => {
+                      e.preventDefault();
+                      const delta = e.deltaY < 0 ? 0.15 : -0.15;
+                      setOffPreviewZoom(z => Math.min(3.6, Math.max(0.6, Number((z + delta).toFixed(2)))));
+                    }}
+                    onPointerDown={e => {
+                      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                      panDragRef.current = {
+                        active: true,
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        origX: offPanX,
+                        origY: offPanY,
+                      };
+                    }}
+                    onPointerMove={e => {
+                      if (!panDragRef.current.active) return;
+                      const dx = e.clientX - panDragRef.current.startX;
+                      const dy = e.clientY - panDragRef.current.startY;
+                      setOffPanX(Math.round(Math.max(-140, Math.min(140, panDragRef.current.origX + dx))));
+                      setOffPanY(Math.round(Math.max(-140, Math.min(140, panDragRef.current.origY + dy))));
+                    }}
+                    onPointerUp={() => {
+                      panDragRef.current.active = false;
+                    }}
+                    onPointerCancel={() => {
+                      panDragRef.current.active = false;
+                    }}
+                    className="relative w-full flex items-center justify-center rounded-xl bg-slate-900/90 border border-white/15 overflow-hidden cursor-grab active:cursor-grabbing select-none touch-none"
+                    title="Drag to move stickman view · Scroll to zoom"
+                  >
+                    <CharacterPreview
+                      skinId="stick_white"
+                      equipped={{
+                        head: '',
+                        eyes: '',
+                        mouth: '',
+                        neck: '',
+                        hands: '',
+                        shoes: '',
+                        wings: '',
+                        [offCat]: offItemId,
+                      }}
+                      overrideItem={{
+                        category: offCat,
+                        id: offItemId,
+                        offsetX: offX,
+                        offsetY: offY,
+                        scale: offScale,
+                        scaleX: offScaleX,
+                        scaleY: offScaleY,
+                        topScale: offTopScale,
+                        bottomScale: offBottomScale,
+                        flipX: offFlipX,
+                        rotation: offRotation,
+                        imageUrl: offImgUrl || undefined,
+                      }}
+                      width={220}
+                      height={250}
+                      scale={offPreviewZoom}
+                      panX={offPanX}
+                      panY={offPanY}
+                      animated
+                    />
+                    <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/60 text-[10px] font-num font-bold text-sky-300 pointer-events-none flex items-center gap-1">
+                      <Move className="w-3 h-3" /> Drag · {offPreviewZoom.toFixed(2)}x
+                    </span>
+                  </div>
+
+                  {/* Zoom & Pan Camera Controls */}
+                  <div className="w-full space-y-1.5 text-[11px]">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setOffPreviewZoom(z => Math.max(0.6, Number((z - 0.2).toFixed(2))))}
+                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 cursor-pointer"
+                        title="Zoom Out"
+                      >
+                        <ZoomOut className="w-3.5 h-3.5" />
+                      </button>
+                      <input
+                        type="range"
+                        min={0.6}
+                        max={3.6}
+                        step={0.05}
+                        value={offPreviewZoom}
+                        onChange={e => setOffPreviewZoom(Number(e.target.value))}
+                        className="flex-1 accent-sky-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setOffPreviewZoom(z => Math.min(3.6, Number((z + 0.2).toFixed(2))))}
+                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 cursor-pointer"
+                        title="Zoom In"
+                      >
+                        <ZoomIn className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-1">
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setOffPanX(v => Math.max(-140, v - 12))}
+                          className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
+                        >
+                          ←
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOffPanY(v => Math.max(-140, v - 12))}
+                          className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOffPanY(v => Math.min(140, v + 12))}
+                          className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
+                        >
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOffPanX(v => Math.min(140, v + 12))}
+                          className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 font-bold cursor-pointer"
+                        >
+                          →
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOffPreviewZoom(1.35);
+                          setOffPanX(0);
+                          setOffPanY(0);
+                        }}
+                        className="px-2.5 py-1 rounded bg-sky-700 hover:bg-sky-600 font-bold cursor-pointer"
+                      >
+                        Reset View
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="text-[11px] font-num text-amber-300 font-bold text-center">
+                    X:{offX} · Y:{offY} · {offScale.toFixed(2)}x · {offRotation}°
+                  </div>
+                </div>
+
+                <div className="md:col-span-8 space-y-3 text-xs">
+                  <div className="space-y-2">
+                    <div>
+                      <label className="text-white/75 font-bold">Outfit Slot</label>
+                      <div className="flex flex-wrap gap-1.5 mt-1">
+                        {OUTFIT_CATEGORIES.map(c => (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => {
+                              setOffCat(c);
+                              const firstId = getEffectiveItems()[c]?.[0]?.id || '';
+                              setOffItemId(firstId);
+                            }}
+                            className={`px-2.5 py-1.5 rounded-lg uppercase font-bold text-[11px] cursor-pointer ${
+                              offCat === c
+                                ? 'bg-amber-400 text-slate-950'
+                                : 'bg-slate-950/80 border border-white/20 text-white hover:bg-slate-800'
+                            }`}
+                          >
+                            {c}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <label className="text-white/75 font-bold">
+                        Select Item ({offsetItemsList.length})
+                      </label>
+                      {offsetItemsList.length === 0 ? (
+                        <div className="mt-1 px-3 py-2 rounded-lg bg-slate-950/70 border border-white/15 text-white/60">
+                          No items in this category yet
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-6 gap-1.5 max-h-36 overflow-y-auto game-scroll p-1.5 mt-1 rounded-xl bg-slate-950/60 border border-white/15">
+                          {offsetItemsList.map(it => {
+                            const selected = offItemId === it.id;
+                            const meta = getRarityMeta(it.rarity);
+                            return (
+                              <button
+                                key={it.id}
+                                type="button"
+                                onClick={() => setOffItemId(it.id)}
+                                className={`flex flex-col items-center p-1.5 rounded-xl border-2 text-center cursor-pointer transition-all ${
+                                  selected
+                                    ? 'border-amber-300 bg-amber-400/20 ring-2 ring-amber-300'
+                                    : `${meta.borderClass} bg-black/35 hover:bg-black/55`
+                                }`}
+                              >
+                                <ItemThumb category={offCat} itemId={it.id} size={32} />
+                                <span className="text-[10px] font-bold text-white truncate w-full mt-1">
+                                  {it.name}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 bg-black/25 rounded-xl p-3 border border-white/15">
+                    <div>
+                      <div className="flex justify-between font-bold mb-1">
+                        <span>Offset X</span>
+                        <span className="font-num text-amber-300">{offX}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-60}
+                        max={60}
+                        value={offX}
+                        onChange={e => setOffX(Number(e.target.value))}
+                        className="w-full accent-amber-400"
+                      />
+                      <input
+                        type="number"
+                        value={offX}
+                        onChange={e => setOffX(Number(e.target.value))}
+                        className="w-full mt-1 px-2 py-1 rounded bg-slate-950 border border-white/20 font-num"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between font-bold mb-1">
+                        <span>Offset Y</span>
+                        <span className="font-num text-amber-300">{offY}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-60}
+                        max={60}
+                        value={offY}
+                        onChange={e => setOffY(Number(e.target.value))}
+                        className="w-full accent-amber-400"
+                      />
+                      <input
+                        type="number"
+                        value={offY}
+                        onChange={e => setOffY(Number(e.target.value))}
+                        className="w-full mt-1 px-2 py-1 rounded bg-slate-950 border border-white/20 font-num"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between font-bold mb-1">
+                        <span>Scale</span>
+                        <span className="font-num text-amber-300">{offScale.toFixed(2)}x</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.3}
+                        max={2.5}
+                        step={0.05}
+                        value={offScale}
+                        onChange={e => setOffScale(Number(e.target.value))}
+                        className="w-full accent-amber-400"
+                      />
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={0.3}
+                        max={2.5}
+                        value={offScale}
+                        onChange={e => setOffScale(Number(e.target.value))}
+                        className="w-full mt-1 px-2 py-1 rounded bg-slate-950 border border-white/20 font-num"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between font-bold mb-1">
+                        <span>Rotation</span>
+                        <span className="font-num text-amber-300">{offRotation}°</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-180}
+                        max={180}
+                        value={offRotation}
+                        onChange={e => setOffRotation(Number(e.target.value))}
+                        className="w-full accent-amber-400"
+                      />
+                      <input
+                        type="number"
+                        min={-180}
+                        max={180}
+                        value={offRotation}
+                        onChange={e => setOffRotation(Number(e.target.value))}
+                        className="w-full mt-1 px-2 py-1 rounded bg-slate-950 border border-white/20 font-num"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between font-bold mb-1">
+                        <span>Width (Scale X)</span>
+                        <span className="font-num text-sky-300">{offScaleX.toFixed(2)}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.3}
+                        max={2.5}
+                        step={0.05}
+                        value={offScaleX}
+                        onChange={e => setOffScaleX(Number(e.target.value))}
+                        className="w-full accent-sky-400"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between font-bold mb-1">
+                        <span>Height (Scale Y)</span>
+                        <span className="font-num text-sky-300">{offScaleY.toFixed(2)}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.3}
+                        max={2.5}
+                        step={0.05}
+                        value={offScaleY}
+                        onChange={e => setOffScaleY(Number(e.target.value))}
+                        className="w-full accent-sky-400"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between font-bold mb-1">
+                        <span>Top Taper</span>
+                        <span className="font-num text-emerald-300">{offTopScale.toFixed(2)}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.3}
+                        max={2.2}
+                        step={0.05}
+                        value={offTopScale}
+                        onChange={e => setOffTopScale(Number(e.target.value))}
+                        className="w-full accent-emerald-400"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between font-bold mb-1">
+                        <span>Bottom Taper</span>
+                        <span className="font-num text-emerald-300">{offBottomScale.toFixed(2)}</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.3}
+                        max={2.2}
+                        step={0.05}
+                        value={offBottomScale}
+                        onChange={e => setOffBottomScale(Number(e.target.value))}
+                        className="w-full accent-emerald-400"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 bg-black/25 rounded-xl p-2.5 border border-white/15">
+                    <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 border border-white/20 font-bold text-[11px] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={offFlipX}
+                        onChange={e => setOffFlipX(e.target.checked)}
+                        className="accent-amber-400"
+                      />
+                      <span>Flip Horizontal</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={offImgUrl}
+                      onChange={e => setOffImgUrl(e.target.value)}
+                      placeholder="Optional custom PNG override URL..."
+                      className="flex-1 min-w-[160px] px-2.5 py-1.5 rounded bg-slate-950/80 border border-white/20 text-[11px] text-white"
+                    />
+                    <label className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 font-bold text-[11px] cursor-pointer">
+                      {uploadingField === 'offset' ? 'Uploading...' : 'Upload Sprite PNG'}
+                      <input
+                        type="file"
+                        accept="image/png,image/webp,image/jpeg"
+                        className="hidden"
+                        onChange={e => {
+                          const f = e.target.files?.[0];
+                          if (f) uploadPngField(f, `off_${offCat}`, 'offset', setOffImgUrl);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                    {offImgUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setOffImgUrl('')}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 font-bold text-[11px] cursor-pointer"
+                      >
+                        Clear PNG
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSaveOffset}
+                      className="px-4 py-2 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-display font-bold text-xs cursor-pointer shadow"
+                    >
+                      Save Offset &amp; Warp to All Players
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOffX(0);
+                        setOffY(0);
+                        setOffScale(1);
+                        setOffScaleX(1);
+                        setOffScaleY(1);
+                        setOffTopScale(1);
+                        setOffBottomScale(1);
+                        setOffFlipX(false);
+                        setOffRotation(0);
+                      }}
+                      className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs cursor-pointer"
+                    >
+                      Reset All
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 4. CATALOG MANAGER (CASCADING DELETE & PRICE EDIT) */}
+            <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display text-base font-bold text-amber-300">
+                  CATALOG MANAGER — DELETE &amp; PRICING ({economyCatalog.length})
+                </h3>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <input
+                    type="text"
+                    value={catalogSearch}
+                    onChange={e => setCatalogSearch(e.target.value)}
+                    placeholder="Filter catalog..."
+                    className="px-3 py-1.5 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                  />
+                  <select
+                    value={catalogFilter}
+                    onChange={e => setCatalogFilter(e.target.value as 'all' | 'skin' | 'bg' | OutfitCategory)}
+                    className="px-3 py-1.5 rounded-lg bg-slate-950/80 border border-white/20 text-white uppercase"
+                  >
+                    <option value="all">ALL</option>
+                    <option value="skin">SKINS</option>
+                    <option value="bg">BACKGROUNDS</option>
+                    {OUTFIT_CATEGORIES.map(c => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-[52vh] overflow-y-auto game-scroll pr-1">
+                {economyCatalog
+                  .filter(item => catalogFilter === 'all' || item.kind === catalogFilter)
+                  .filter(
+                    item =>
+                      !catalogSearch.trim() ||
+                      item.name.toLowerCase().includes(catalogSearch.toLowerCase()) ||
+                      item.id.toLowerCase().includes(catalogSearch.toLowerCase()),
+                  )
+                  .map(item => {
+                    const key = `${item.kind}:${item.id}`;
+                    const protectedDefault = key === 'skin:stick_white' || key === 'bg:default';
+                    const ownedCount = stats?.ownershipCounts[key] || 0;
+                    const ov = stats?.customPrices[key];
+                    const effPrice = ov ? ov.price : item.price;
+                    const effCur = ov ? ov.currency : item.currency;
+                    const meta = getRarityMeta(item.rarity);
+                    return (
+                      <div
+                        key={key}
+                        className={`flex items-center justify-between gap-2 bg-black/30 rounded-2xl border-2 ${meta.borderClass} ${meta.shineClass} p-2.5 text-xs`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {renderCatalogThumb(item.kind as TradeItemRef['kind'], item.id, 40)}
+                          <div className="min-w-0">
+                            <div className="font-bold text-white truncate">{item.name}</div>
+                            <div className="text-[10px] text-white/65 truncate">
+                              {item.kind.toUpperCase()} · {item.id} · Owned: {ownedCount}
+                            </div>
+                            <div className="text-[10px] font-num font-bold text-amber-300 flex items-center gap-1.5">
+                              <span>{effPrice} {effCur === 'blue' ? '💎' : '🪙'}</span>
+                              <span className={`font-sans uppercase ${meta.textClass}`}>{meta.label}</span>
+                              {item.notForSale && (
+                                <span className="px-1 rounded bg-rose-600 text-white font-sans text-[9px]">NOT FOR SALE</span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleLoadItemIntoEditor(item.kind, item.id)}
+                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 font-bold text-[11px] cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleNotForSale(item.kind, item.id)}
+                            className={`px-2 py-1 rounded font-bold text-[11px] cursor-pointer ${
+                              item.notForSale
+                                ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'
+                                : 'bg-slate-700 text-white hover:bg-slate-600'
+                            }`}
+                            title="Toggle Not For Sale (Exclusive)"
+                          >
+                            {item.notForSale ? 'Excl.' : 'Sale'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPriceEdit({
+                                kind: item.kind,
+                                id: item.id,
+                                name: item.name,
+                                price: effPrice,
+                                currency: effCur,
+                              })
+                            }
+                            className="px-2 py-1 rounded bg-sky-600 hover:bg-sky-500 font-bold text-[11px] cursor-pointer"
+                          >
+                            Price
+                          </button>
+                          {!protectedDefault && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (confirmRemoveCatalogKey === key) {
+                                  handleRemoveCatalogItem(item.kind, item.id);
+                                } else {
+                                  setConfirmRemoveCatalogKey(key);
+                                }
+                              }}
+                              className={`px-2 py-1 rounded font-bold text-[11px] cursor-pointer ${
+                                confirmRemoveCatalogKey === key
+                                  ? 'bg-red-600 ring-2 ring-white'
+                                  : 'bg-rose-800 hover:bg-rose-700'
+                              }`}
+                            >
+                              {confirmRemoveCatalogKey === key ? 'Sure?' : 'Delete'}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: LIVE MARKETPLACE OFFERS & TRADE LOG */}
+        {tab === 'trades' && (
+          <div className="space-y-4">
+            {/* Live Marketplace Offers + Spectate */}
+            <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="font-display text-base font-bold text-amber-300 flex items-center gap-2">
+                  <Store className="w-4 h-4" /> LIVE MARKETPLACE OFFERS ({liveOffers.length})
+                </h3>
+                <button
+                  onClick={() => adminToken && loadAll(adminToken)}
+                  className="px-3 py-1 rounded-lg bg-black/30 hover:bg-black/50 text-xs font-bold cursor-pointer"
+                >
+                  Refresh
+                </button>
+              </div>
+              {liveOffers.length === 0 ? (
+                <p className="text-xs text-white/75">No active offers posted in Marketplace sectors right now.</p>
+              ) : (
+                <div className="space-y-2">
+                  {liveOffers.map(off => (
+                    <div
+                      key={off.offerId}
+                      className="flex flex-wrap items-center justify-between gap-2 bg-black/30 border border-white/15 rounded-xl px-3.5 py-2.5 text-xs"
+                    >
+                      <div>
+                        <div className="font-bold text-amber-300">
+                          [{off.sectorId}] {off.makerUsername}: {off.makerItem.name}
+                          {off.makerGold > 0 ? ` +${off.makerGold}🪙` : ''}
+                          {off.makerBlue > 0 ? ` +${off.makerBlue}💎` : ''}
+                        </div>
+                        <div className="text-white/80 mt-0.5">
+                          Category: <span className="uppercase">{off.category}</span> · Buyer:{' '}
+                          {off.buyerUsername ? (
+                            <span className="text-sky-300 font-bold">
+                              {off.buyerUsername} ({off.buyerItems.length} items, {off.buyerGold}🪙, {off.buyerBlue}💎{' '}
+                              {off.buyerLocked ? 'LOCKED' : 'editing'})
+                            </span>
+                          ) : (
+                            'Waiting for buyer'
+                          )}
+                        </div>
+                      </div>
+
+                      <button
+                        onClick={() => {
+                          adminSocketRef.current?.emit('admin:spectate_offer', { offerId: off.offerId });
+                          setSpectateOffer(off);
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 font-bold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Eye className="w-3.5 h-3.5" /> Spectate &amp; Chat
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Completed Trade History Audit Log */}
+            <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
+              <h3 className="font-display text-base font-bold text-amber-300 flex items-center gap-2">
+                <History className="w-4 h-4" /> TRADE AUDIT LOG ({tradeLogs.length})
+              </h3>
+              {tradeLogs.length === 0 ? (
+                <p className="text-xs text-white/75">No completed player trades logged yet.</p>
+              ) : (
+                <div className="max-h-96 overflow-y-auto game-scroll space-y-2 pr-1">
+                  {tradeLogs.map(tr => (
+                    <div
+                      key={tr.id}
+                      className="rounded-xl bg-black/30 border border-white/15 p-3 text-xs space-y-1"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-amber-300 font-bold">
+                        <span>
+                          [{tr.source.toUpperCase()} · {tr.sectorOrRoom}] {tr.sellerUsername} ↔ {tr.buyerUsername}
+                        </span>
+                        <span className="text-white/60 font-num">{new Date(tr.ts).toLocaleString()}</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-[11px]">
+                        <div className="bg-slate-950/60 rounded-lg p-2 space-y-1">
+                          <div className="text-sky-300 font-bold">
+                            {tr.sellerUsername} gave:
+                            {tr.sellerGaveGold > 0 ? ` +${tr.sellerGaveGold}🪙` : ''}
+                            {tr.sellerGaveBlue > 0 ? ` +${tr.sellerGaveBlue}💎` : ''}
+                          </div>
+                          {tr.sellerGaveItems.length > 0 ? (
+                            <div className="flex flex-wrap gap-1.5">
+                              {tr.sellerGaveItems.map((it, idx) => (
+                                <span
+                                  key={`${it.kind}-${it.id}-${idx}`}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/40 border border-white/15"
+                                >
+                                  {renderCatalogThumb(it.kind, it.id, 20)}
+                                  <span>{it.name}</span>
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            !tr.sellerGaveGold && !tr.sellerGaveBlue && <div className="text-white/50">Nothing</div>
+                          )}
+                        </div>
+                        <div className="bg-slate-950/60 rounded-lg p-2 space-y-1">
+                          <div className="text-emerald-300 font-bold">
+                            {tr.buyerUsername} gave:
+                            {tr.buyerGaveGold > 0 ? ` +${tr.buyerGaveGold}🪙` : ''}
+                            {tr.buyerGaveBlue > 0 ? ` +${tr.buyerGaveBlue}💎` : ''}
+                          </div>
+                          {tr.buyerGaveItems.length > 0 ? (
+                            <div className="flex flex-wrap gap-1.5">
+                              {tr.buyerGaveItems.map((it, idx) => (
+                                <span
+                                  key={`${it.kind}-${it.id}-${idx}`}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-black/40 border border-white/15"
+                                >
+                                  {renderCatalogThumb(it.kind, it.id, 20)}
+                                  <span>{it.name}</span>
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            !tr.buyerGaveGold && !tr.buyerGaveBlue && <div className="text-white/50">Nothing</div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: LEVEL BROWSER MODERATION (TOP RATED / HARDEST / DELETE) */}
+        {tab === 'levels' && (
+          <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
+            <h3 className="font-display text-base font-bold text-amber-300 flex items-center gap-2">
+              <Layers className="w-4 h-4" /> CUSTOM LEVELS MODERATION ({adminLevels.length})
+            </h3>
+            {adminLevels.length === 0 ? (
+              <p className="text-xs text-white/75">No custom levels saved by players yet.</p>
+            ) : (
+              <div className="space-y-2 max-h-[65vh] overflow-y-auto game-scroll pr-1">
+                {adminLevels.map(lvl => (
+                  <div
+                    key={lvl.id}
+                    className="flex flex-wrap items-center justify-between gap-2 bg-black/30 border border-white/15 rounded-xl px-3.5 py-2.5 text-xs"
+                  >
+                    <div>
+                      <div className="font-display text-sm font-bold text-white flex items-center gap-2">
+                        <span>{lvl.name || '(Untitled)'}</span>
+                        <span className="text-[11px] font-normal text-sky-300">by {lvl.author}</span>
+                        {lvl.published ? (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-[10px] font-bold">PUBLISHED</span>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-700 text-[10px] font-bold">DRAFT</span>
+                        )}
+                      </div>
+                      <div className="text-white/75 font-num mt-0.5">
+                        {lvl.lengthMeters}m · {lvl.objects.length} items · ▶ {lvl.plays} · ♥ {lvl.likes}
+                        {lvl.bestTimeMs ? ` · ⏱️ ${(lvl.bestTimeMs / 1000).toFixed(2)}s (${lvl.bestTimeBy})` : ''}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        onClick={() => updateLevelFlag(lvl.id, { topRated: !lvl.topRated })}
+                        className={`px-2.5 py-1.5 rounded-lg font-bold flex items-center gap-1 cursor-pointer ${
+                          lvl.topRated ? 'bg-amber-400 text-slate-950' : 'bg-black/40 text-white/80'
+                        }`}
+                      >
+                        <Star className="w-3.5 h-3.5" /> Top Rated
+                      </button>
+                      <button
+                        onClick={() => updateLevelFlag(lvl.id, { hardest: !lvl.hardest })}
+                        className={`px-2.5 py-1.5 rounded-lg font-bold flex items-center gap-1 cursor-pointer ${
+                          lvl.hardest ? 'bg-rose-500 text-white' : 'bg-black/40 text-white/80'
+                        }`}
+                      >
+                        <Skull className="w-3.5 h-3.5" /> Hardest
+                      </button>
+                      <button
+                        onClick={() => updateLevelFlag(lvl.id, { published: !lvl.published })}
+                        className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 font-bold cursor-pointer"
+                      >
+                        {lvl.published ? 'Unpublish' : 'Publish'}
+                      </button>
+                      <button
+                        onClick={() => deleteLevelAdmin(lvl.id)}
+                        className="px-2.5 py-1.5 rounded-lg bg-red-800 hover:bg-red-700 font-bold cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 5: ROOMS, EVENTS, CLEAR CHAT & REPORTS */}
+        {tab === 'world' && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* Announcement + Clear Chat */}
+              <form
+                onSubmit={sendBroadcast}
+                className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-2.5"
+              >
+                <h3 className="font-display text-base font-bold text-amber-300 flex items-center gap-2">
+                  <Megaphone className="w-4 h-4" /> GLOBAL ANNOUNCEMENT &amp; CHAT
+                </h3>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={announceMsg}
+                    onChange={e => setAnnounceMsg(e.target.value)}
+                    placeholder="Broadcast alert message (or /alert in chat)..."
+                    className="flex-1 px-3.5 py-2 rounded-xl bg-slate-950/75 border border-white/20 text-sm text-white"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!hasAdminPerm('alert')}
+                    className="px-4 py-2 rounded-xl bg-amber-400 text-slate-950 font-display font-bold text-sm cursor-pointer disabled:opacity-50"
+                  >
+                    Alert
+                  </button>
+                </div>
+                {hasAdminPerm('clear') && (
+                  <button
+                    type="button"
+                    onClick={clearAllChats}
+                    className="px-3.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-bold cursor-pointer"
+                  >
+                    🧹 Clear All Server Chats (/clear)
+                  </button>
+                )}
+              </form>
+
+              {/* Event Bonus for All Online Players */}
+              <form
+                onSubmit={sendOnlineBonus}
+                className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-2.5"
+              >
+                <h3 className="font-display text-base font-bold text-emerald-300 flex items-center gap-2">
+                  <Gift className="w-4 h-4" /> SERVER EVENT: GIFT ONLINE PLAYERS
+                </h3>
+                <div className="grid grid-cols-3 gap-2 text-xs">
+                  <div>
+                    <label className="text-white/75">Gold 🪙</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={bonusGold}
+                      onChange={e => setBonusGold(Number(e.target.value) || 0)}
+                      className="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-white/20"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-white/75">Blue 💎</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={bonusBlue}
+                      onChange={e => setBonusBlue(Number(e.target.value) || 0)}
+                      className="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-white/20"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-white/75">Packs 📦</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={bonusPacks}
+                      onChange={e => setBonusPacks(Number(e.target.value) || 0)}
+                      className="w-full mt-1 px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-white/20"
+                    />
+                  </div>
+                </div>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 font-display font-bold text-xs cursor-pointer flex items-center gap-1.5"
+                >
+                  <Flame className="w-4 h-4" /> Reward All Online ({worldState?.online.length || 0})
+                </button>
+              </form>
+            </div>
+
+            {/* Room / Sector Lock Controls (Admins can enter locked rooms, regular players blocked) */}
+            <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-2.5">
+              <h3 className="font-display text-base font-bold text-amber-300 flex items-center gap-2">
+                <Lock className="w-4 h-4" /> LOCK / UNLOCK ROOMS &amp; SECTORS (Blocks non-admins)
+              </h3>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {ALL_LOCKABLE_ROOMS.map(room => {
+                  const locked = (worldState?.lockedRooms || []).includes(room.id);
+                  return (
+                    <button
+                      key={room.id}
+                      onClick={() => toggleRoomLock(room.id)}
+                      className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 cursor-pointer ${
+                        locked
+                          ? 'bg-rose-600/35 border-rose-400 text-rose-100'
+                          : 'bg-black/30 border-white/20 text-white hover:bg-black/50'
+                      }`}
+                    >
+                      <span className="truncate">{room.label}</span>
+                      {locked ? <Lock className="w-3.5 h-3.5 shrink-0" /> : <Unlock className="w-3.5 h-3.5 shrink-0 text-emerald-300" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* OpenWorld Station Locks (Blocks non-admins from minirace, slots, wheel, dice, roulette, coinflip, bank, bar) */}
+            <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-2.5">
+              <h3 className="font-display text-base font-bold text-amber-300 flex items-center gap-2">
+                <Lock className="w-4 h-4" /> LOCK / UNLOCK OPEN WORLD STATIONS (Blocks non-admins)
+              </h3>
+              <p className="text-xs text-white/70">
+                Locking an interactive station immediately blocks regular players with an in-game notice, while administrators retain full access.
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {OPEN_WORLD_STATION_LOCKS.map(st => {
+                  const locked = Boolean(
+                    settings.lockedStations?.[st.key] ?? worldState?.lockedStations?.[st.key],
+                  );
+                  return (
+                    <button
+                      key={st.key}
+                      onClick={() => toggleStationLock(st.key)}
+                      className={`px-3 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 cursor-pointer transition-all ${
+                        locked
+                          ? 'bg-rose-600/40 border-rose-400 text-rose-100 shadow-lg shadow-rose-950/40'
+                          : 'bg-black/30 border-white/20 text-white hover:bg-black/50'
+                      }`}
+                    >
+                      <span className="flex items-center gap-1.5 truncate">
+                        <span>{st.icon}</span>
+                        <span className="truncate">{st.label}</span>
+                      </span>
+                      {locked ? (
+                        <span className="flex items-center gap-1 text-[10px] text-rose-300 uppercase font-black shrink-0">
+                          <Lock className="w-3.5 h-3.5 shrink-0" />
+                          <span>LOCKED</span>
+                        </span>
+                      ) : (
+                        <span className="flex items-center gap-1 text-[10px] text-emerald-300 uppercase font-black shrink-0">
+                          <Unlock className="w-3.5 h-3.5 shrink-0" />
+                          <span>ACTIVE</span>
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Per-Room User Bans */}
+            <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
+              <h3 className="font-display text-base font-bold text-rose-300 flex items-center gap-2">
+                <Ban className="w-4 h-4" /> PER-ROOM USER BANS
+              </h3>
+              <form onSubmit={banUserInRoom} className="flex flex-wrap gap-2 text-xs">
+                <select
+                  value={banRoomId}
+                  onChange={e => setBanRoomId(e.target.value)}
+                  className="px-3 py-2 rounded-xl bg-slate-950/80 border border-white/20 text-white"
+                >
+                  {ALL_LOCKABLE_ROOMS.map(r => (
+                    <option key={r.id} value={r.id}>
+                      {r.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={banUsername}
+                  onChange={e => setBanUsername(e.target.value)}
+                  placeholder="Player username to ban from this room..."
+                  className="flex-1 min-w-[160px] px-3 py-2 rounded-xl bg-slate-950/80 border border-white/20 text-white"
+                />
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-display font-bold cursor-pointer"
+                >
+                  Ban From Room
+                </button>
+              </form>
+
+              {Object.entries(roomBans).every(([, arr]) => !arr || arr.length === 0) ? (
+                <p className="text-xs text-white/70">No active per-room player bans.</p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                  {Object.entries(roomBans)
+                    .filter(([, arr]) => arr && arr.length > 0)
+                    .map(([rId, users]) => (
+                      <div key={rId} className="rounded-xl bg-black/30 border border-white/15 p-2.5 space-y-1.5">
+                        <div className="font-bold text-amber-300">
+                          {ALL_LOCKABLE_ROOMS.find(r => r.id === rId)?.label || rId}
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {users.map(uName => (
+                            <span
+                              key={uName}
+                              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg bg-rose-600/30 border border-rose-400/50 text-rose-100 font-bold"
+                            >
+                              <span>{uName}</span>
+                              <button
+                                type="button"
+                                onClick={() => unbanUserInRoom(rId, uName)}
+                                className="text-emerald-300 hover:text-white cursor-pointer"
+                                title={`Unban ${uName}`}
+                              >
+                                ✕
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
+
+            {/* Database Game Logs (Detailed Races & Mini-Games) */}
+            <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display text-base font-bold text-amber-300 flex items-center gap-2">
+                  <History className="w-4 h-4" /> RACE &amp; MINI-GAME MATCH LOGS ({gameLogs.length})
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => adminToken && loadAll(adminToken)}
+                  className="px-3 py-1 rounded-lg bg-black/30 hover:bg-black/50 text-xs font-bold cursor-pointer"
+                >
+                  Refresh
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'race', label: 'Race' },
+                    { id: 'coinflip', label: 'CoinFlip' },
+                    { id: 'tictactoe', label: 'TicTacToe' },
+                    { id: 'dotsandboxes', label: 'Dots&Boxes' },
+                    { id: 'mills', label: 'Mills' },
+                    { id: 'rps', label: 'RPS' },
+                  ] as const
+                ).map(f => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setMatchLogFilterType(f.id)}
+                    className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                      matchLogFilterType === f.id
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'bg-black/30 text-white/80 hover:bg-black/50'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+                <div className="relative flex-1 min-w-[160px]">
+                  <Search className="w-3.5 h-3.5 text-white/50 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={matchLogSearch}
+                    onChange={e => setMatchLogSearch(e.target.value)}
+                    placeholder="Filter by player or room..."
+                    className="w-full pl-8 pr-3 py-1 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                  />
+                </div>
+              </div>
+
+              {gameLogs.length === 0 ? (
+                <p className="text-xs text-white/70">No completed Race or Mini-Game matches logged yet.</p>
+              ) : (
+                <div className="max-h-96 overflow-y-auto game-scroll space-y-2 pr-1">
+                  {gameLogs
+                    .filter(gl => matchLogFilterType === 'all' || gl.gameType === matchLogFilterType)
+                    .filter(gl => {
+                      const q = matchLogSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        (gl.roomOrTable || '').toLowerCase().includes(q) ||
+                        (gl.summary || '').toLowerCase().includes(q) ||
+                        (gl.winnerUsername || '').toLowerCase().includes(q) ||
+                        (gl.players || []).some(p => p.toLowerCase().includes(q))
+                      );
+                    })
+                    .map(gl => (
+                      <div
+                        key={gl.id}
+                        className="rounded-xl bg-black/35 border border-white/15 px-3.5 py-2.5 text-xs space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-bold text-amber-300 flex items-center gap-1.5 flex-wrap">
+                            <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-white/20 uppercase text-[10px] text-sky-300">
+                              {gl.gameType}
+                            </span>
+                            <span>{gl.roomOrTable}</span>
+                            {gl.winnerUsername ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-600/30 border border-emerald-400/50 text-emerald-200">
+                                <Trophy className="w-3 h-3 text-amber-300" /> Winner: {gl.winnerUsername}
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded bg-slate-700 text-slate-200">Draw / Ended</span>
+                            )}
+                          </div>
+                          <span className="text-[11px] text-white/60 font-num shrink-0">
+                            {new Date(gl.ts).toLocaleString()}
+                          </span>
+                        </div>
+
+                        <div className="text-white/90">{gl.summary}</div>
+
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <span className="text-white/70">
+                            Participants: <strong className="text-white">{(gl.players || []).join(', ') || '—'}</strong>
+                          </span>
+                          {gl.loserUsernames && gl.loserUsernames.length > 0 && (
+                            <span className="text-rose-300">
+                              · Loser(s): <strong>{gl.loserUsernames.join(', ')}</strong>
+                            </span>
+                          )}
+                          {(gl.stakesText || (gl.potGold || 0) + (gl.potBlue || 0) + (gl.potItemsCount || 0) > 0) && (
+                            <span className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/35 text-amber-200 font-num font-bold">
+                              Stakes: {gl.stakesText || `${gl.potGold || 0}🪙 ${gl.potBlue || 0}💎 ${gl.potItemsCount || 0}📦`}
+                            </span>
+                          )}
+                        </div>
+
+                        {gl.placements && gl.placements.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {gl.placements.map(pl => (
+                              <span
+                                key={`${gl.id}-pl-${pl.rank}-${pl.username}`}
+                                className={`px-2 py-0.5 rounded-lg text-[10px] font-num font-bold border ${
+                                  pl.rank === 1
+                                    ? 'bg-amber-400/20 border-amber-400/60 text-amber-200'
+                                    : 'bg-slate-900/80 border-white/15 text-white/80'
+                                }`}
+                              >
+                                #{pl.rank} {pl.username} ({Math.floor(pl.score)}m)
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: SERVER SETTINGS & DATABASE */}
+        {tab === 'settings' && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
+              <h3 className="font-display text-lg font-bold text-amber-300">Economy &amp; Server Controls</h3>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-white/80 mb-1">Starting Gold</label>
+                  <input
+                    type="number"
+                    value={settings.startGold}
+                    onChange={e => setSettings({ ...settings, startGold: Number(e.target.value) })}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950/75 border border-white/20 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-white/80 mb-1">Starting Blue</label>
+                  <input
+                    type="number"
+                    value={settings.startBlue}
+                    onChange={e => setSettings({ ...settings, startBlue: Number(e.target.value) })}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950/75 border border-white/20 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-white/80 mb-1">Global Gold Multiplier</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.5"
+                    max="10"
+                    value={settings.goldMultiplier}
+                    onChange={e => setSettings({ ...settings, goldMultiplier: Number(e.target.value) })}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950/75 border border-white/20 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-white/80 mb-1">Global XP Multiplier</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0.5"
+                    max="10"
+                    value={settings.xpMultiplier}
+                    onChange={e => setSettings({ ...settings, xpMultiplier: Number(e.target.value) })}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950/75 border border-white/20 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-white/80 mb-1">Ball Race Multiplier (1–20x)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="20"
+                    value={settings.ballRaceMultiplier ?? 4}
+                    onChange={e =>
+                      setSettings({
+                        ...settings,
+                        ballRaceMultiplier: Math.max(1, Math.min(20, Math.floor(Number(e.target.value) || 4))),
+                      })
+                    }
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950/75 border border-white/20 text-sm font-num text-amber-300 font-bold"
+                  />
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 text-sm font-bold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.registrationEnabled}
+                  onChange={e => setSettings({ ...settings, registrationEnabled: e.target.checked })}
+                />
+                Registration Enabled
+              </label>
+
+              <label className="flex items-center gap-2 text-sm font-bold text-sky-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.guestEnabled}
+                  onChange={e => setSettings({ ...settings, guestEnabled: e.target.checked })}
+                />
+                Quick Guest Enabled (Show &quot;Quick Guest&quot; button on Login screen)
+              </label>
+
+              <label className="flex items-center gap-2 text-sm font-bold text-rose-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.maintenanceMode}
+                  onChange={e => setSettings({ ...settings, maintenanceMode: e.target.checked })}
+                />
+                Maintenance Mode (Blocks non-admin logins/API)
+              </label>
+
+              <button
+                onClick={saveSettings}
+                className="px-5 py-2 rounded-xl bg-emerald-500 text-slate-950 font-display font-bold text-sm cursor-pointer"
+              >
+                Save All Server Settings
+              </button>
+            </div>
+
+            {/* SUPABASE CLOUD DATABASE & MIGRATION PANEL */}
+            <div className="bg-white/15 backdrop-blur-sm border border-emerald-400/50 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display text-lg font-bold text-emerald-300 flex items-center gap-2">
+                  <Database className="w-5 h-5" />
+                  <span>Supabase Cloud Database (`profiles` &amp; `user_streaks`)</span>
+                </h3>
+                {dbStatus && (
+                  <span
+                    className={`px-2.5 py-0.5 rounded-full text-xs font-extrabold ${
+                      dbStatus.connected ? 'bg-emerald-500 text-slate-950' : 'bg-amber-400 text-slate-950'
+                    }`}
+                  >
+                    {dbStatus.connected ? `LIVE: ${dbStatus.mode}` : 'MEMORY PREVIEW'}
+                  </span>
+                )}
+              </div>
+              {dbStatus && (
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                  <div className="rounded-xl bg-slate-950/60 border border-white/10 p-2.5">
+                    <div className="text-white/60">Profiles</div>
+                    <div className="font-num text-base font-bold text-amber-300">{dbStatus.counts.profiles}</div>
+                  </div>
+                  <div className="rounded-xl bg-slate-950/60 border border-white/10 p-2.5">
+                    <div className="text-white/60">User Streaks</div>
+                    <div className="font-num text-base font-bold text-emerald-300">{dbStatus.counts.userStreaks}</div>
+                  </div>
+                  <div className="rounded-xl bg-slate-950/60 border border-white/10 p-2.5">
+                    <div className="text-white/60">Custom Items</div>
+                    <div className="font-num text-base font-bold text-sky-300">{dbStatus.counts.customItems}</div>
+                  </div>
+                  <div className="rounded-xl bg-slate-950/60 border border-white/10 p-2.5">
+                    <div className="text-white/60">Custom Levels</div>
+                    <div className="font-num text-base font-bold text-fuchsia-300">{dbStatus.counts.customLevels}</div>
+                  </div>
+                </div>
+              )}
+              {dbStatus?.lastError && (
+                <div className="rounded-xl bg-rose-950/70 border border-rose-400/60 px-3 py-2 text-xs text-rose-200 font-bold">
+                  Connection notice: {dbStatus.lastError}
+                </div>
+              )}
+              <p className="text-xs text-white/80">
+                100% Cloud Database via Supabase (`profiles`, `user_streaks`, `game_kv`, `uploads`, `sessions`). All custom items &amp; PNG sprites survive full code replacements.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={handleReloadFromSupabase}
+                  disabled={supabaseBusy}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500 text-slate-950 text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-4 h-4 ${supabaseBusy ? 'animate-spin' : ''}`} />
+                  Reload All Data from Supabase
+                </button>
+                <button
+                  onClick={handleMigrateToSupabase}
+                  disabled={supabaseBusy}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-400 text-slate-950 text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                >
+                  <Upload className="w-4 h-4" />
+                  Sync Snapshot → Supabase
+                </button>
+              </div>
+            </div>
+
+            <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
+              <h3 className="font-display text-lg font-bold text-amber-300">Database Backups</h3>
+              <p className="text-xs text-white/80">
+                Export, restore, or reset the full cloud database snapshot.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={exportDb}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-sky-500 text-white text-xs font-bold cursor-pointer"
+                >
+                  <Download className="w-4 h-4" /> Export JSON
+                </button>
+                <button
+                  onClick={importDb}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
+                >
+                  <Upload className="w-4 h-4" /> Import JSON
+                </button>
+                <button
+                  onClick={() => {
+                    if (confirmResetDb) {
+                      resetDb();
+                    } else {
+                      setConfirmResetDb(true);
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-white text-xs font-bold cursor-pointer ${
+                    confirmResetDb ? 'bg-red-600 ring-2 ring-white' : 'bg-rose-700'
+                  }`}
+                >
+                  <RotateCcw className="w-4 h-4" /> {confirmResetDb ? 'Click Again to Confirm Reset!' : 'Reset DB'}
+                </button>
+              </div>
+              <div className="pt-2 border-t border-white/15 space-y-2">
+                <div className="text-xs font-bold text-emerald-300">
+                  Portable Custom Items + Uploaded PNGs Bundle
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    onClick={exportCatalogBundle}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-500 text-slate-950 text-xs font-extrabold cursor-pointer"
+                  >
+                    <Download className="w-4 h-4" /> Export Custom Bundle
+                  </button>
+                  <button
+                    onClick={() => importCatalogBundle('merge')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500 text-slate-950 text-xs font-extrabold cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" /> Import Bundle (Merge)
+                  </button>
+                  <button
+                    onClick={() => importCatalogBundle('replace')}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-400 text-slate-950 text-xs font-extrabold cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" /> Import Bundle (Replace)
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* ADMIN SECURITY: SUPABASE-MANAGED PASSWORD & AUDIT LOG */}
+            <div className="md:col-span-2 grid grid-cols-1 md:grid-cols-12 gap-4">
+              <div className="md:col-span-5 bg-white/15 backdrop-blur-sm border border-purple-400/50 rounded-2xl p-4 space-y-3">
+                <h3 className="font-display text-lg font-bold text-amber-300 flex items-center gap-2">
+                  <KeyRound className="w-5 h-5" />
+                  <span>Supabase Admin Password Lock</span>
+                </h3>
+                <p className="text-xs text-white/85 leading-relaxed">
+                  For maximum security, changing the Admin Panel password inside this UI is disabled. Update it directly in Supabase Dashboard → Table Editor → <code className="text-amber-300">public.admin_access</code> → column <code className="text-amber-300">admin_passcode</code> (row <code className="text-emerald-300">main</code>).
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleAdminLogout}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-700 hover:bg-rose-600 text-white font-bold text-xs cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" /> Sign Out Admin Session
+                  </button>
+                </div>
+              </div>
+
+              <div className="md:col-span-7 bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-display text-lg font-bold text-amber-300 flex items-center gap-2">
+                    <Shield className="w-5 h-5" /> Admin Audit Log ({auditLogs.length})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => adminToken && loadAll(adminToken)}
+                    className="px-3 py-1 rounded-lg bg-black/30 hover:bg-black/50 text-xs font-bold cursor-pointer"
+                  >
+                    Refresh
+                  </button>
+                </div>
+                {auditLogs.length === 0 ? (
+                  <p className="text-xs text-white/70">No administrator audit entries recorded yet.</p>
+                ) : (
+                  <div className="max-h-56 overflow-y-auto game-scroll space-y-1.5 pr-1">
+                    {auditLogs.map(entry => (
+                      <div
+                        key={entry.id}
+                        className="rounded-xl bg-black/30 border border-white/15 px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-amber-300 flex items-center gap-1.5 flex-wrap">
+                            <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-white/20 text-[10px] text-sky-300 font-mono">
+                              {entry.action}
+                            </span>
+                            <span className="text-white">{entry.actor}</span>
+                          </div>
+                          <div className="text-white/85 mt-0.5 truncate">{entry.details}</div>
+                        </div>
+                        <span className="text-[10px] text-white/60 font-num shrink-0">
+                          {new Date(entry.ts).toLocaleString()}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: BOT MONITORING (SEPARATED LIVE LOGS & FLEET STATUS) */}
+        {tab === 'bot-monitor' && adminToken && (
+          <BotMonitoringTab
+            adminToken={adminToken}
+            botsState={botsState}
+            onStateChange={setBotsState}
+            onFlash={flash}
+          />
+        )}
+
+        {/* TAB: MARKETPLACE BOT (SEPARATED PRICING, CATEGORIES & COMMANDS) */}
+        {tab === 'market-bot' && adminToken && (
+          <MarketBotTab
+            adminToken={adminToken}
+            botsState={botsState}
+            liveOffers={liveOffers}
+            onStateChange={setBotsState}
+            onFlash={flash}
+          />
+        )}
+
+        {/* TAB: MINIGAMES 5 BOTS (SEPARATED ROOM BOTS & STAKE MATCHING) */}
+        {tab === 'minigame-bots' && adminToken && (
+          <MiniGameBotsTab
+            adminToken={adminToken}
+            botsState={botsState}
+            onStateChange={setBotsState}
+            onFlash={flash}
+          />
+        )}
+      </div>
+
+      {/* EDIT PLAYER FULL MODAL */}
+      {editing && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+          <div className="w-full max-w-lg max-h-[92dvh] overflow-y-auto game-scroll bg-slate-900 border-2 border-amber-400 rounded-2xl p-4 sm:p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="font-display text-xl font-bold text-amber-300">Edit {editing.username}</h3>
+                <button
+                  type="button"
+                  onClick={() => copyPlayerIdToClipboard(editing.playerId, editing.username, flash)}
+                  className="px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-num text-xs font-bold cursor-pointer"
+                >
+                  {formatPlayerId(editing.playerId)} 📋
+                </button>
+              </div>
+              <button onClick={() => setEditing(null)} className="cursor-pointer"><X className="w-5 h-5" /></button>
+            </div>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="text-slate-400">Gold</label>
+                <input
+                  type="number"
+                  value={editing.gold}
+                  onChange={e => setEditing({ ...editing, gold: Number(e.target.value) })}
+                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400">Blue Coins</label>
+                <input
+                  type="number"
+                  value={editing.blue}
+                  onChange={e => setEditing({ ...editing, blue: Number(e.target.value) })}
+                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400">Best Score (m)</label>
+                <input
+                  type="number"
+                  value={editing.best}
+                  onChange={e => setEditing({ ...editing, best: Number(e.target.value) })}
+                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400">Level</label>
+                <input
+                  type="number"
+                  value={editing.level}
+                  onChange={e => setEditing({ ...editing, level: Number(e.target.value) })}
+                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400">Login Streak Days</label>
+                <input
+                  type="number"
+                  value={editing.loginStreak}
+                  onChange={e => setEditing({ ...editing, loginStreak: Number(e.target.value) })}
+                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400">Rank</label>
+                <select
+                  value={editing.rank}
+                  onChange={e => setEditing({ ...editing, rank: e.target.value as UserRank })}
+                  disabled={!isMasterSession && !isSuperStaffRank(staffRank) && isStaffRank(editing.rank)}
+                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white disabled:opacity-60"
+                >
+                  <option value="player">Player</option>
+                  <option value="vip">VIP</option>
+                  {(isMasterSession || isSuperStaffRank(staffRank) || editing.rank === 'admin') && (
+                    <option value="admin">Admin</option>
+                  )}
+                  {(isMasterSession || isSuperStaffRank(staffRank) || editing.rank === 'developer') && (
+                    <option value="developer">Developer</option>
+                  )}
+                  {(isMasterSession || isSuperStaffRank(staffRank) || editing.rank === 'owner') && (
+                    <option value="owner">Owner</option>
+                  )}
+                </select>
+              </div>
+              <div>
+                <label className="text-emerald-300">🛡️ Trust Points</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editing.trustPoints ?? 0}
+                  onChange={e => setEditing({ ...editing, trustPoints: Math.max(0, Number(e.target.value) || 0) })}
+                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-emerald-700/60 text-white"
+                />
+              </div>
+              <div>
+                <label className="text-rose-300">⚠️ Scam Points</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={editing.scamPoints ?? 0}
+                  onChange={e => setEditing({ ...editing, scamPoints: Math.max(0, Number(e.target.value) || 0) })}
+                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-rose-700/60 text-white"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400">Packs</label>
+                <input
+                  type="number"
+                  value={editing.packs}
+                  onChange={e => setEditing({ ...editing, packs: Number(e.target.value) })}
+                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400">Wheel Spins</label>
+                <input
+                  type="number"
+                  value={editing.wheelSpins}
+                  onChange={e => setEditing({ ...editing, wheelSpins: Number(e.target.value) })}
+                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
+                />
+              </div>
+            </div>
+
+            {editing.rank === 'admin' && (isMasterSession || isSuperStaffRank(staffRank)) && (
+              <div className="rounded-xl bg-slate-950 border border-indigo-400/50 p-3 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-display font-bold text-indigo-300">
+                    🛡️ Granular Admin Commands &amp; Panel Access
+                  </span>
+                  <div className="flex flex-wrap gap-1 text-[10px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditing({
+                          ...editing,
+                          adminPermissions: ['clear', 'alert', 'kick', 'mute', 'ban', 'trust', 'scam'],
+                        })
+                      }
+                      className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-600 font-bold cursor-pointer"
+                    >
+                      Mod Preset
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditing({
+                          ...editing,
+                          adminPermissions: ADMIN_COMMAND_PERMISSIONS.map(p => p.key),
+                        })
+                      }
+                      className="px-2 py-0.5 rounded bg-emerald-700 hover:bg-emerald-600 font-bold cursor-pointer"
+                    >
+                      All Perms
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditing({ ...editing, adminPermissions: [] })}
+                      className="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 font-bold cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-48 overflow-y-auto game-scroll pr-1">
+                  {ADMIN_COMMAND_PERMISSIONS.map(perm => {
+                    const checked = (editing.adminPermissions || []).includes(perm.key);
+                    return (
+                      <label
+                        key={perm.key}
+                        className={`flex items-start gap-2 p-2 rounded-lg border cursor-pointer ${
+                          checked
+                            ? 'bg-indigo-950/70 border-indigo-400/60 text-white'
+                            : 'bg-slate-900 border-white/10 text-slate-300'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={e => {
+                            const cur = new Set(editing.adminPermissions || []);
+                            if (e.target.checked) cur.add(perm.key);
+                            else cur.delete(perm.key);
+                            setEditing({ ...editing, adminPermissions: Array.from(cur) });
+                          }}
+                          className="mt-0.5 accent-amber-400"
+                        />
+                        <div className="min-w-0">
+                          <div className="font-bold text-[11px]">{perm.label}</div>
+                          <div className="text-[10px] text-slate-400 font-mono truncate">{perm.command}</div>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="flex gap-2 pt-2">
+              <button onClick={savePlayerEdit} className="flex-1 py-2 rounded-xl bg-emerald-600 font-bold cursor-pointer">
+                Save Changes
+              </button>
+              <button onClick={() => setEditing(null)} className="flex-1 py-2 rounded-xl bg-slate-700 font-bold cursor-pointer">
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* GRANT / REVOKE PLAYER ITEMS MODAL (VISUAL THUMBNAILS) */}
+      {grantTarget && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+          <div className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto game-scroll bg-slate-900 border-2 border-purple-400 rounded-2xl p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <SkinThumb skinId={grantTarget.skin} size={36} />
+                <h3 className="font-display text-xl font-bold text-amber-300">
+                  Manage Inventory: {grantTarget.username}
+                </h3>
+              </div>
+              <button onClick={() => setGrantTarget(null)} className="cursor-pointer"><X className="w-5 h-5" /></button>
+            </div>
+
+            {/* Category Tabs */}
+            <div className="flex flex-wrap gap-1.5 text-xs">
+              {(
+                [
+                  { id: 'skin', label: 'Skins' },
+                  { id: 'bg', label: 'Backgrounds' },
+                  { id: 'dog', label: 'Dogs' },
+                  { id: 'head', label: 'Headwear' },
+                  { id: 'eyes', label: 'Eyes' },
+                  { id: 'mouth', label: 'Mouth' },
+                  { id: 'neck', label: 'Neck' },
+                  { id: 'hands', label: 'Hands' },
+                  { id: 'shoes', label: 'Shoes' },
+                  { id: 'wings', label: 'Wings' },
+                ] as const
+              ).map(catOpt => (
+                <button
+                  key={catOpt.id}
+                  type="button"
+                  onClick={() => {
+                    const nk = catOpt.id;
+                    setGrantKind(nk);
+                    if (nk === 'skin') setGrantItemId(effectiveSkins[0]?.id || SKINS[0]?.id || 'ember');
+                    else if (nk === 'bg') setGrantItemId(effectiveBgs[0]?.id || 'default');
+                    else if (nk === 'dog') setGrantItemId(DOGS[1]?.id || DOGS[0]?.id || 'none');
+                    else setGrantItemId(effectiveItems[nk as OutfitCategory]?.[0]?.id || '');
+                  }}
+                  className={`px-2.5 py-1.5 rounded-lg font-bold cursor-pointer ${
+                    grantKind === catOpt.id
+                      ? 'bg-purple-500 text-white'
+                      : 'bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  {catOpt.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Visual Item Tile Grid */}
+            <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 max-h-56 overflow-y-auto game-scroll p-2 rounded-xl bg-slate-950/80 border border-slate-800">
+              {grantOptions.map(o => {
+                const selected = grantItemId === o.id;
+                const meta = getRarityMeta(o.rarity);
+                const ownedQty =
+                  grantTarget.itemCounts?.[`${grantKind}:${o.id}`] ??
+                  (grantKind === 'skin'
+                    ? grantTarget.ownedSkins.filter(x => x === o.id).length
+                    : grantKind === 'bg'
+                      ? grantTarget.ownedBgs.filter(x => x === o.id).length
+                      : grantKind === 'dog'
+                        ? grantTarget.dog.owned.filter(x => x === o.id).length
+                        : (grantTarget.ownedItems?.[grantKind as OutfitCategory] || []).filter(x => x === o.id).length);
+
+                return (
+                  <button
+                    key={o.id}
+                    type="button"
+                    onClick={() => setGrantItemId(o.id)}
+                    className={`relative flex flex-col items-center p-2 rounded-xl border-2 text-center cursor-pointer transition-all ${
+                      selected
+                        ? 'border-amber-300 bg-purple-600/35 ring-2 ring-amber-300'
+                        : `${meta.borderClass} bg-slate-900/80 hover:bg-slate-800`
+                    }`}
+                  >
+                    {ownedQty > 0 && (
+                      <span className="absolute top-1 right-1 px-1.5 py-0.5 rounded bg-emerald-600 text-[9px] font-num font-bold text-white">
+                        ×{ownedQty}
+                      </span>
+                    )}
+                    {renderCatalogThumb(grantKind as TradeItemRef['kind'], o.id, 38)}
+                    <span className="text-[11px] font-bold text-white truncate w-full mt-1.5">{o.name}</span>
+                    <span className={`text-[9px] uppercase font-bold ${meta.textClass}`}>{meta.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                onClick={() => grantOrRevoke(grantTarget.username, grantKind, grantItemId, false)}
+                disabled={!grantItemId}
+                className="flex-1 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 font-bold text-sm cursor-pointer"
+              >
+                + Grant Selected
+              </button>
+              <button
+                onClick={() => grantOrRevoke(grantTarget.username, grantKind, grantItemId, true)}
+                disabled={!grantItemId}
+                className="flex-1 py-2 rounded-xl bg-rose-700 hover:bg-rose-600 disabled:opacity-40 font-bold text-sm cursor-pointer"
+              >
+                − Revoke Selected
+              </button>
+            </div>
+
+            {/* Visual Owned Inventory Summary (click any owned tile to select it) */}
+            <div className="max-h-48 overflow-y-auto bg-slate-950 rounded-xl p-3 text-xs space-y-2.5 game-scroll border border-slate-800">
+              <div>
+                <div className="font-bold text-slate-400 mb-1">Owned Skins ({grantTarget.ownedSkins.length})</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {Array.from(new Set(grantTarget.ownedSkins)).map(sid => {
+                    const cnt = grantTarget.itemCounts?.[`skin:${sid}`] || grantTarget.ownedSkins.filter(x => x === sid).length;
+                    return (
+                      <button
+                        key={sid}
+                        type="button"
+                        onClick={() => {
+                          setGrantKind('skin');
+                          setGrantItemId(sid);
+                        }}
+                        className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-white/15 hover:border-amber-300 cursor-pointer"
+                      >
+                        <SkinThumb skinId={sid} size={24} />
+                        <span className="font-bold">{getEffectiveSkins().find(s => s.id === sid)?.name || sid}</span>
+                        {cnt > 1 && <span className="font-num text-amber-300">×{cnt}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <div className="font-bold text-slate-400 mb-1">Owned Backgrounds ({grantTarget.ownedBgs.length})</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {Array.from(new Set(grantTarget.ownedBgs)).map(bid => (
+                    <button
+                      key={bid}
+                      type="button"
+                      onClick={() => {
+                        setGrantKind('bg');
+                        setGrantItemId(bid);
+                      }}
+                      className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-white/15 hover:border-amber-300 cursor-pointer"
+                    >
+                      {renderCatalogThumb('bg', bid, 22)}
+                      <span className="font-bold">{effectiveBgs.find(b => b.id === bid)?.name || bid}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {OUTFIT_CATEGORIES.some(cat => (grantTarget.ownedItems?.[cat] || []).length > 0) && (
+                <div>
+                  <div className="font-bold text-slate-400 mb-1">Owned Accessories</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {OUTFIT_CATEGORIES.flatMap(cat =>
+                      Array.from(new Set(grantTarget.ownedItems?.[cat] || [])).map(iid => {
+                        const cnt =
+                          grantTarget.itemCounts?.[`${cat}:${iid}`] ||
+                          (grantTarget.ownedItems?.[cat] || []).filter(x => x === iid).length;
+                        return (
+                          <button
+                            key={`${cat}:${iid}`}
+                            type="button"
+                            onClick={() => {
+                              setGrantKind(cat);
+                              setGrantItemId(iid);
+                            }}
+                            className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-white/15 hover:border-amber-300 cursor-pointer"
+                          >
+                            <ItemThumb category={cat} itemId={iid} size={22} />
+                            <span className="font-bold">
+                              {effectiveItems[cat]?.find(i => i.id === iid)?.name || iid}
+                            </span>
+                            {cnt > 1 && <span className="font-num text-amber-300">×{cnt}</span>}
+                          </button>
+                        );
+                      }),
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <div className="font-bold text-slate-400 mb-1">Owned Dogs ({grantTarget.dog.owned.length})</div>
+                {grantTarget.dog.owned.length === 0 ? (
+                  <span className="text-slate-500">None</span>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {Array.from(new Set(grantTarget.dog.owned)).map(did => (
+                      <button
+                        key={did}
+                        type="button"
+                        onClick={() => {
+                          setGrantKind('dog');
+                          setGrantItemId(did);
+                        }}
+                        className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-white/15 hover:border-amber-300 cursor-pointer"
+                      >
+                        {renderCatalogThumb('dog', did, 22)}
+                        <span className="font-bold">{DOGS.find(d => d.id === did)?.name || did}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* EDIT ECONOMY ITEM PRICE MODAL */}
+      {priceEdit && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+          <div className="w-full max-w-sm max-h-[92dvh] overflow-y-auto bg-slate-900 border-2 border-amber-400 rounded-2xl p-4 sm:p-5 space-y-3">
+            <h3 className="font-display text-lg font-bold text-amber-300">Edit Price: {priceEdit.name}</h3>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Price</label>
+              <input
+                type="number"
+                min={0}
+                value={priceEdit.price}
+                onChange={e => setPriceEdit({ ...priceEdit, price: Number(e.target.value) })}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400 mb-1">Shop Currency</label>
+              <select
+                value={priceEdit.currency}
+                onChange={e => setPriceEdit({ ...priceEdit, currency: e.target.value === 'blue' ? 'blue' : 'gold' })}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm"
+              >
+                <option value="gold">Gold Coins (Coins Shop)</option>
+                <option value="blue">Blue Coins (Prem Shop)</option>
+              </select>
+            </div>
+            <div className="flex gap-2 pt-1">
+              <button onClick={saveItemPrice} className="flex-1 py-2 rounded-xl bg-emerald-600 font-bold text-sm cursor-pointer">
+                Save Price
+              </button>
+              <button onClick={() => setPriceEdit(null)} className="flex-1 py-2 rounded-xl bg-slate-700 font-bold text-sm cursor-pointer">
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ADMIN LIVE OFFER SPECTATE & PRIVATE OFFER CHAT MODAL */}
+      {spectateOffer && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+          <div className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto game-scroll rounded-2xl bg-slate-900 border-2 border-purple-400 p-4 text-white shadow-2xl space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-700 pb-2">
+              <div className="font-display text-lg font-bold text-purple-300 flex items-center gap-2">
+                <Eye className="w-5 h-5" />
+                <span>
+                  Spectating: {spectateOffer.makerUsername} vs {spectateOffer.buyerUsername || 'Open'}
+                </span>
+              </div>
+              <button
+                onClick={() => {
+                  adminSocketRef.current?.emit('admin:leave_spectate', { offerId: spectateOffer.offerId });
+                  setSpectateOffer(null);
+                }}
+                className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="bg-slate-950/70 rounded-xl p-3 border border-slate-800">
+                <div className="font-bold text-amber-300 mb-1">Maker ({spectateOffer.makerUsername})</div>
+                <div>Item: {spectateOffer.makerItem.name}</div>
+                <div className="font-num text-slate-300">
+                  +{spectateOffer.makerGold}🪙 · +{spectateOffer.makerBlue}💎
+                </div>
+              </div>
+              <div className="bg-slate-950/70 rounded-xl p-3 border border-slate-800">
+                <div className="font-bold text-sky-300 mb-1">
+                  Buyer ({spectateOffer.buyerUsername || 'None'}) {spectateOffer.buyerLocked ? '🔒 LOCKED' : ''}
+                </div>
+                <div>Items: {spectateOffer.buyerItems.map(i => i.name).join(', ') || 'None'}</div>
+                <div className="font-num text-slate-300">
+                  +{spectateOffer.buyerGold}🪙 · +{spectateOffer.buyerBlue}💎
+                </div>
+              </div>
+            </div>
+
+            <div className="h-52 overflow-y-auto game-scroll bg-slate-950 rounded-xl p-3 border border-slate-800 space-y-1.5 text-xs">
+              {(spectateOffer.chat || []).map(cm => (
+                <div
+                  key={cm.id}
+                  className={`rounded-lg px-2.5 py-1.5 ${
+                    cm.isSystem
+                      ? 'bg-amber-500/15 text-amber-200 font-bold'
+                      : cm.isAdmin
+                        ? 'bg-purple-600/30 border border-purple-400 text-purple-100 font-bold'
+                        : 'bg-slate-800 text-slate-100'
+                  }`}
+                >
+                  {!cm.isSystem && (
+                    <span className="font-bold mr-1 text-sky-300">
+                      {cm.isAdmin ? `[ADMIN] ${cm.username}:` : `${cm.username}:`}
+                    </span>
+                  )}
+                  <span>{cm.text}</span>
+                </div>
+              ))}
+            </div>
+
+            <form
+              onSubmit={e => {
+                e.preventDefault();
+                const clean = spectateChatInput.trim();
+                if (!clean || !adminSocketRef.current) return;
+                adminSocketRef.current.emit('admin:offer_chat', {
+                  offerId: spectateOffer.offerId,
+                  text: clean,
+                });
+                setSpectateChatInput('');
+              }}
+              className="flex gap-2"
+            >
+              <input
+                type="text"
+                value={spectateChatInput}
+                onChange={e => setSpectateChatInput(e.target.value)}
+                maxLength={180}
+                placeholder="Write a message directly into this deal's private chat as [ADMIN]..."
+                className="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-purple-500/50 text-xs text-white"
+              />
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 font-bold text-xs flex items-center gap-1 cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" /> Send
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ADMIN WHAT'S NEW CHANGELOG MODAL */}
+      {whatsNewOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-5">
+          <div className="w-full max-w-2xl max-h-[88dvh] overflow-y-auto game-scroll rounded-3xl bg-slate-900/95 border border-sky-400/40 p-5 text-white shadow-2xl space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-white/10">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-400 to-indigo-600 flex items-center justify-center">
+                  <Sparkles className="w-5 h-5 text-white" />
+                </div>
+                <div>
+                  <h2 className="font-display text-xl font-bold leading-tight">Admin Release Notes (What&apos;s New)</h2>
+                  <p className="text-[11px] text-sky-300 font-semibold">Recent Updates &amp; Latest Arena / Security Changelog</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setWhatsNewOpen(false)}
+                className="w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 border border-white/15 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs sm:text-sm">
+              <div className="rounded-2xl bg-gradient-to-br from-indigo-950/80 to-slate-800/80 border border-amber-400/35 p-3.5 space-y-1.5">
+                <div className="font-display font-bold text-amber-300">🚀 Latest Update (Current Build)</div>
+                <ul className="list-disc pl-5 space-y-1 text-slate-200 text-xs leading-relaxed">
+                  <li>
+                    <strong>Real Three.js 3D Open World Rooms:</strong> Market Rooms, Bank Vault, and Casino Lobbies upgraded to an interactive 3D spatial arena with third-person behind-character camera, WASD/Arrows + on-screen Virtual Joystick, articulated 3D players &amp; pets, and 3D Lucky Wheel, Rare Slots, CoinFlip, Roulette, Dice, Upgrader, and Ball Race stations.
+                  </li>
+                  <li>
+                    <strong>Player Profile &amp; Security Panel:</strong> Dedicated Profile screen with Avatar Frames, Favorite Pet, Bio editor, full read-only account overview, and Change Password flow requiring the current password.
+                  </li>
+                  <li>
+                    <strong>Last 10 Logins History:</strong> Each player&apos;s last 10 logins (timestamp, IP, client agent) are tracked and inspectable in Admin Player Logs.
+                  </li>
+                  <li>
+                    <strong>Admin Actor Audit Logs &amp; 10-Min Idle Session:</strong> Audit Log entries attribute the real signed-in admin (e.g. <code>admin kokich logged in / logged out / credited ...</code>), and Admin Panel stays unlocked across menu switches until Sign Out or 10 minutes of inactivity.
+                  </li>
+                  <li>
+                    <strong>Engine &amp; Socket Fixes:</strong> Fixed Open World loop resets when sitting, cold-start Supabase socket auth, stale socket locks, and Mini-Game wager draft overwrites during opponent updates.
+                  </li>
+                </ul>
+              </div>
+
+              <div className="rounded-2xl bg-slate-800/75 border border-white/10 p-3.5 space-y-1.5">
+                <div className="font-display font-bold text-sky-300">🛠️ Previous Update Highlights</div>
+                <ul className="list-disc pl-5 space-y-1 text-slate-300 text-xs leading-relaxed">
+                  <li>
+                    <strong>World Rooms &amp; RPS Fixes:</strong> Fixed Multiplayer room selection clicks and Rock-Paper-Scissors choice feedback.
+                  </li>
+                  <li>
+                    <strong>Quick Guest Toggle &amp; Economy Cleanup:</strong> Added Admin toggle for Quick Guest login on Auth Screen and removed unnecessary Economy Items bloat.
+                  </li>
+                  <li>
+                    <strong>Visual Item/Skin Thumbnails &amp; Zoom+Pan Fixer:</strong> Added real thumbnails across all item pickers and Zoom + Pan sprite offset editor in Items &amp; Skins.
+                  </li>
+                  <li>
+                    <strong>Compact Registrations, IP Bans &amp; Detailed Match Logs:</strong> Click-to-inspect registrations, IP Ban management, per-player Trade/Mini-Game co-play history, and full Race &amp; Mini-Game logs.
+                  </li>
+                  <li>
+                    <strong>Bots Studio, 6-Tier Rarity Borders &amp; Runner Upgrades:</strong> Marketplace &amp; Mini-Game bots with Profit Charts + Maintenance switch, Supabase-only Admin password, L/R steering, crouch/slide, and x2/x3 jump combos.
+                  </li>
+                </ul>
+              </div>
+            </div>
+
+            <button
+              onClick={() => setWhatsNewOpen(false)}
+              className="arcade-btn w-full py-2.5 rounded-2xl bg-gradient-to-b from-sky-400 to-blue-600 font-display text-sm font-bold text-white shadow-lg cursor-pointer"
+            >
+              Close Release Notes
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* RECENT REGISTRATION DETAIL & IP BAN MODAL */}
+      {inspectRecentPlayer && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto game-scroll rounded-2xl bg-slate-900 border-2 border-amber-400 p-5 text-white shadow-2xl space-y-3.5 text-xs">
+            <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
+              <div>
+                <h3 className="font-display text-xl font-bold text-amber-300 flex items-center gap-2 flex-wrap">
+                  <span>{inspectRecentPlayer.username}</span>
+                  {inspectRecentPlayer.playerId ? (
+                    <span className="text-[11px] font-num px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-200">
+                      #{inspectRecentPlayer.playerId}
+                    </span>
+                  ) : null}
+                  <StaffRankBadge rank={inspectRecentPlayer.rank as UserRank} />
+                </h3>
+                {inspectRecentPlayer.email && <div className="text-white/70">{inspectRecentPlayer.email}</div>}
+              </div>
+              <button onClick={() => setInspectRecentPlayer(null)} className="cursor-pointer p-1 rounded-lg bg-slate-800">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 bg-slate-950/80 rounded-xl p-3 border border-white/10">
+              <div>
+                <div className="text-white/55">Registered</div>
+                <div className="font-bold">{new Date(inspectRecentPlayer.created).toLocaleString()}</div>
+              </div>
+              <div>
+                <div className="text-white/55">Last Login</div>
+                <div className="font-bold">
+                  {inspectRecentPlayer.lastLogin ? new Date(inspectRecentPlayer.lastLogin).toLocaleString() : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-white/55">Registered IP</div>
+                <div className="font-mono font-bold text-sky-300">{inspectRecentPlayer.registeredIp || 'unknown'}</div>
+              </div>
+              <div>
+                <div className="text-white/55">Last IP</div>
+                <div className="font-mono font-bold text-emerald-300">{inspectRecentPlayer.lastIp || 'unknown'}</div>
+              </div>
+              <div>
+                <div className="text-white/55">Balance</div>
+                <div className="font-num font-bold text-amber-300">
+                  🪙 {inspectRecentPlayer.gold} · 💎 {inspectRecentPlayer.blue ?? 0}
+                </div>
+              </div>
+              <div>
+                <div className="text-white/55">Progress</div>
+                <div className="font-num font-bold">
+                  Best: {inspectRecentPlayer.best ?? 0}m · Lv.{inspectRecentPlayer.level ?? 1}
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-slate-950/75 rounded-xl p-3 border border-white/10 space-y-1.5">
+              <div className="font-bold text-sky-300 flex items-center justify-between">
+                <span>Last 10 Logins</span>
+                <span className="text-[10px] text-white/55 font-num">
+                  {(inspectRecentPlayer.loginHistory || []).length} recorded
+                </span>
+              </div>
+              {(!inspectRecentPlayer.loginHistory || inspectRecentPlayer.loginHistory.length === 0) ? (
+                <div className="text-white/55">No login timestamps recorded yet.</div>
+              ) : (
+                <div className="max-h-36 overflow-y-auto game-scroll space-y-1 pr-1">
+                  {inspectRecentPlayer.loginHistory.slice(0, 10).map((entry, idx) => (
+                    <div key={`${entry.ts}-${idx}`} className="flex items-center justify-between gap-2 bg-slate-900/90 px-2 py-1 rounded border border-white/5 text-[11px]">
+                      <span className="font-num text-white/90">{new Date(entry.ts).toLocaleString()}</span>
+                      <span className="font-mono text-emerald-300 truncate">{entry.ip || 'unknown IP'}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const targetName = inspectRecentPlayer.username;
+                  setInspectRecentPlayer(null);
+                  openPlayerActivity(targetName);
+                }}
+                className="flex-1 py-2 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <History className="w-3.5 h-3.5" /> View Full Logs
+              </button>
+              <button
+                type="button"
+                onClick={() => toggleBan(inspectRecentPlayer.username)}
+                className="py-2 px-3 rounded-xl bg-rose-600 hover:bg-rose-500 font-bold cursor-pointer"
+              >
+                {inspectRecentPlayer.banned ? 'Unban Acc' : 'Ban Acc'}
+              </button>
+              {(() => {
+                const ip = inspectRecentPlayer.lastIp || inspectRecentPlayer.registeredIp || '';
+                const isBanned = Boolean(ip && bannedIpSet.has(ip));
+                return isBanned ? (
+                  <button
+                    type="button"
+                    onClick={() => ipUnban(ip)}
+                    className="py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 font-bold cursor-pointer"
+                  >
+                    Unban IP
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      ipBanPlayer({
+                        ip: ip || undefined,
+                        username: inspectRecentPlayer.username,
+                        reason: `IP Banned (${inspectRecentPlayer.username})`,
+                      })
+                    }
+                    className="py-2 px-3 rounded-xl bg-rose-900 hover:bg-rose-800 border border-rose-400/50 font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <ShieldAlert className="w-3.5 h-3.5" /> IP Ban
+                  </button>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PER-PLAYER TRADES, MINI-GAMES & PARTNER CO-PLAY INSPECTOR MODAL */}
+      {playerActivity && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+          <div className="w-full max-w-4xl max-h-[92dvh] overflow-y-auto game-scroll rounded-2xl bg-slate-900 border-2 border-indigo-400 p-4 sm:p-5 text-white shadow-2xl space-y-4 text-xs">
+            <div className="flex items-center justify-between border-b border-white/10 pb-3">
+              <div className="flex items-center gap-3">
+                {playerActivity.data && <SkinThumb skinId={playerActivity.data.player.skin} size={44} />}
+                <div>
+                  <h3 className="font-display text-xl font-bold text-amber-300">
+                    Activity &amp; Partners: {playerActivity.username}
+                  </h3>
+                  {playerActivity.data && (
+                    <div className="text-white/75 flex flex-wrap gap-2">
+                      <span>{playerActivity.data.player.email}</span>
+                      <span>· Reg IP: <code className="text-sky-300">{playerActivity.data.player.registeredIp || 'unknown'}</code></span>
+                      <span>· Last IP: <code className="text-emerald-300">{playerActivity.data.player.lastIp || 'unknown'}</code></span>
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {playerActivity.data && (() => {
+                  const pIp = playerActivity.data.player.lastIp || playerActivity.data.player.registeredIp || '';
+                  const isBanned = Boolean(pIp && bannedIpSet.has(pIp));
+                  return isBanned ? (
+                    <button
+                      type="button"
+                      onClick={() => ipUnban(pIp)}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 font-bold cursor-pointer"
+                    >
+                      Unban IP ({pIp})
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        ipBanPlayer({
+                          ip: pIp || undefined,
+                          username: playerActivity.username,
+                          reason: `Admin activity review (${playerActivity.username})`,
+                        })
+                      }
+                      className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-600 font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <ShieldAlert className="w-3.5 h-3.5" /> IP Ban
+                    </button>
+                  );
+                })()}
+                <button
+                  type="button"
+                  onClick={() => setPlayerActivity(null)}
+                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {playerActivity.loading && (
+              <div className="py-10 text-center text-sky-300 font-bold">Loading player trade &amp; match history...</div>
+            )}
+            {playerActivity.error && (
+              <div className="p-3 rounded-xl bg-rose-950/70 border border-rose-400 text-rose-200 font-bold">
+                {playerActivity.error}
+              </div>
+            )}
+
+            {playerActivity.data && (
+              <>
+                {/* Last 10 Logins History */}
+                <div className="bg-slate-950/70 border border-white/15 rounded-xl p-3 space-y-2">
+                  <div className="font-display text-sm font-bold text-sky-300 flex items-center justify-between">
+                    <span>Last 10 Logins ({(playerActivity.data.player.loginHistory || []).length})</span>
+                    <span className="text-[11px] font-normal text-white/60">Newest first</span>
+                  </div>
+                  {(!playerActivity.data.player.loginHistory || playerActivity.data.player.loginHistory.length === 0) ? (
+                    <p className="text-white/60">No login history recorded yet for this account.</p>
+                  ) : (
+                    <div className="overflow-x-auto max-h-44 overflow-y-auto game-scroll">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-white/10 text-white/60 text-[11px]">
+                            <th className="py-1 pr-3">#</th>
+                            <th className="py-1 pr-3">Date &amp; Time</th>
+                            <th className="py-1 pr-3">IP Address</th>
+                            <th className="py-1">Client</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {playerActivity.data.player.loginHistory.slice(0, 10).map((entry, idx) => (
+                            <tr key={`${entry.ts}-${idx}`} className="border-b border-white/5">
+                              <td className="py-1 pr-3 font-num text-white/55">{idx + 1}</td>
+                              <td className="py-1 pr-3 font-num text-white">{new Date(entry.ts).toLocaleString()}</td>
+                              <td className="py-1 pr-3 font-mono text-emerald-300">{entry.ip || 'unknown'}</td>
+                              <td className="py-1 text-white/70 truncate max-w-[260px]" title={entry.userAgent || ''}>
+                                {entry.userAgent || '—'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Trade Partners & Mini-Game Co-Play Summary */}
+                <div className="bg-slate-950/70 border border-white/15 rounded-xl p-3 space-y-2">
+                  <div className="font-display text-sm font-bold text-amber-300">
+                    Trade Partners &amp; Mini-Game Co-Play Overlap ({playerActivity.data.partnerSummaries.length})
+                  </div>
+                  {playerActivity.data.partnerSummaries.length === 0 ? (
+                    <p className="text-white/60">No completed trades with any partner yet.</p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-white/10 text-white/60 text-[11px]">
+                            <th className="py-1.5 pr-3">Partner</th>
+                            <th className="py-1.5 pr-3">Trades</th>
+                            <th className="py-1.5 pr-3">Gave</th>
+                            <th className="py-1.5 pr-3">Received</th>
+                            <th className="py-1.5">Played Mini-Games / Races Together?</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/10">
+                          {playerActivity.data.partnerSummaries.map(ps => (
+                            <tr key={ps.partnerUsername}>
+                              <td className="py-2 pr-3 font-bold text-sky-300">{ps.partnerUsername}</td>
+                              <td className="py-2 pr-3 font-num">
+                                <strong>{ps.tradeCount}</strong>{' '}
+                                <span className="text-[10px] text-white/55">({ps.sources.join(', ')})</span>
+                              </td>
+                              <td className="py-2 pr-3 font-num text-rose-200">
+                                {ps.gaveItemsCount}📦 · {ps.gaveGold}🪙 · {ps.gaveBlue}💎
+                              </td>
+                              <td className="py-2 pr-3 font-num text-emerald-200">
+                                {ps.receivedItemsCount}📦 · {ps.receivedGold}🪙 · {ps.receivedBlue}💎
+                              </td>
+                              <td className="py-2">
+                                {ps.coPlayedGamesCount > 0 ? (
+                                  <span className="px-2 py-0.5 rounded bg-emerald-600/30 border border-emerald-400/50 text-emerald-200 font-bold">
+                                    Yes ({ps.coPlayedGamesCount}×: {ps.coPlayedGameTypes.join(', ')})
+                                  </span>
+                                ) : (
+                                  <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-400">No</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Detailed Trades & Mini-Games Columns */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                  <div className="bg-slate-950/70 border border-white/15 rounded-xl p-3 space-y-2">
+                    <div className="font-display text-sm font-bold text-sky-300">
+                      Trade History ({playerActivity.data.trades.length})
+                    </div>
+                    {playerActivity.data.trades.length === 0 ? (
+                      <p className="text-white/60">No trades recorded.</p>
+                    ) : (
+                      <div className="max-h-72 overflow-y-auto game-scroll space-y-2 pr-1">
+                        {playerActivity.data.trades.map(tr => (
+                          <div key={tr.id} className="rounded-lg bg-black/40 border border-white/10 p-2.5 space-y-1.5">
+                            <div className="flex items-center justify-between text-amber-300 font-bold">
+                              <span>
+                                [{tr.source.toUpperCase()}] {tr.sellerUsername} ↔ {tr.buyerUsername}
+                              </span>
+                              <span className="text-[10px] text-white/55 font-num">
+                                {new Date(tr.ts).toLocaleString()}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-white/85 flex flex-wrap gap-1.5 items-center">
+                              <span className="text-sky-300 font-bold">{tr.sellerUsername}:</span>
+                              {tr.sellerGaveItems.map((it, idx) => (
+                                <span
+                                  key={`${it.kind}-${it.id}-${idx}`}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900 border border-white/15"
+                                >
+                                  {renderCatalogThumb(it.kind, it.id, 18)}
+                                  <span>{it.name}</span>
+                                </span>
+                              ))}
+                              {tr.sellerGaveGold > 0 && <span className="font-num">+{tr.sellerGaveGold}🪙</span>}
+                              {tr.sellerGaveBlue > 0 && <span className="font-num">+{tr.sellerGaveBlue}💎</span>}
+                            </div>
+                            <div className="text-[11px] text-white/85 flex flex-wrap gap-1.5 items-center">
+                              <span className="text-emerald-300 font-bold">{tr.buyerUsername}:</span>
+                              {tr.buyerGaveItems.map((it, idx) => (
+                                <span
+                                  key={`${it.kind}-${it.id}-${idx}`}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900 border border-white/15"
+                                >
+                                  {renderCatalogThumb(it.kind, it.id, 18)}
+                                  <span>{it.name}</span>
+                                </span>
+                              ))}
+                              {tr.buyerGaveGold > 0 && <span className="font-num">+{tr.buyerGaveGold}🪙</span>}
+                              {tr.buyerGaveBlue > 0 && <span className="font-num">+{tr.buyerGaveBlue}💎</span>}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-slate-950/70 border border-white/15 rounded-xl p-3 space-y-2">
+                    <div className="font-display text-sm font-bold text-emerald-300">
+                      Mini-Games &amp; Races ({playerActivity.data.games.length})
+                    </div>
+                    {playerActivity.data.games.length === 0 ? (
+                      <p className="text-white/60">No races or mini-game matches recorded.</p>
+                    ) : (
+                      <div className="max-h-72 overflow-y-auto game-scroll space-y-2 pr-1">
+                        {playerActivity.data.games.map(gl => {
+                          const won = gl.winnerUsername?.toLowerCase() === playerActivity.username.toLowerCase();
+                          return (
+                            <div key={gl.id} className="rounded-lg bg-black/40 border border-white/10 p-2.5 space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-bold text-amber-300">
+                                  <span className="uppercase text-sky-300 mr-1.5">[{gl.gameType}]</span>
+                                  {gl.roomOrTable}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                    won
+                                      ? 'bg-emerald-600/35 text-emerald-200'
+                                      : gl.winnerUsername
+                                        ? 'bg-rose-600/30 text-rose-200'
+                                        : 'bg-slate-700 text-slate-200'
+                                  }`}
+                                >
+                                  {won ? 'WON' : gl.winnerUsername ? `LOST (🏆 ${gl.winnerUsername})` : 'DRAW'}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-white/85">{gl.summary}</div>
+                              <div className="text-[10px] text-white/60 flex flex-wrap justify-between gap-1">
+                                <span>Players: {(gl.players || []).join(', ')}</span>
+                                <span className="font-num">{new Date(gl.ts).toLocaleString()}</span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

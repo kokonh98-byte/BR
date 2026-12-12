@@ -1,0 +1,955 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Dices, ShieldAlert, Swords, X } from 'lucide-react';
+import { io, type Socket } from 'socket.io-client';
+import { AdminPanel } from './components/AdminPanel';
+import { AuthScreen } from './components/AuthScreen';
+import { SkinThumb } from './components/CharacterPreview';
+import { DailyQuestsModal } from './components/DailyQuestsModal';
+import { FeatureModals } from './components/FeatureModals';
+import { FriendsModal } from './components/FriendsModal';
+import { GameCanvas } from './components/GameCanvas';
+import { GlobalLeaderboardModal } from './components/GlobalLeaderboardModal';
+import { InventoryScreen } from './components/InventoryScreen';
+import { LevelBrowser } from './components/LevelBrowser';
+import { LevelEditor } from './components/LevelEditor';
+import { MainMenu, type ActiveModal } from './components/MainMenu';
+import { MarketplaceView } from './components/MarketplaceView';
+import { MiniGamesRoom } from './components/MiniGamesRoom';
+import { MultiplayerModal } from './components/MultiplayerModal';
+import { OpenWorld } from './components/OpenWorld';
+import { ProfileModal } from './components/ProfileModal';
+import { LandscapePromptBanner, OfflineIndicator } from './components/PWAControls';
+import { ShopModal } from './components/ShopModal';
+import { SingleplayerModal } from './components/SingleplayerModal';
+import { TradeModal } from './components/TradeModal';
+import { applyCatalogState, subscribeCatalog } from './data/catalog';
+import type {
+  ActiveTradeSession,
+  CatalogSyncPayload,
+  CustomLevelData,
+  FriendRequestEntry,
+  FriendStatusEntry,
+  MarketplaceSectorId,
+  MiniGameInvitePayload,
+  MiniGameKind,
+  OpenWorldRoomId,
+  PrivateRaceInvitePayload,
+  RaceLobbyId,
+  TradeItemRef,
+  UserProfile,
+} from './types/game';
+import { apiFetch, SERVER_BASE } from './utils/api';
+import { sound } from './utils/sound';
+
+type ScreenView =
+  | 'auth'
+  | 'menu'
+  | 'world'
+  | 'marketplace'
+  | 'minigames'
+  | 'inventory'
+  | 'single'
+  | 'multi'
+  | 'admin'
+  | 'browser'
+  | 'editor';
+
+export default function App() {
+  const [token, setToken] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem('ballrun_token');
+    } catch {
+      return null;
+    }
+  });
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [screen, setScreen] = useState<ScreenView>('auth');
+  const [activeModal, setActiveModal] = useState<ActiveModal>(null);
+  const [showSingleChooser, setShowSingleChooser] = useState(false);
+  const [showMultiChooser, setShowMultiChooser] = useState(false);
+  const [, setCatalogRev] = useState(0);
+
+  const [worldRoomId, setWorldRoomId] = useState<OpenWorldRoomId>('marketroom-a');
+  const [marketSectorId, setMarketSectorId] = useState<MarketplaceSectorId>('sector-a');
+  const [miniGameKind, setMiniGameKind] = useState<MiniGameKind>('coinflip');
+  const [raceLobbyId, setRaceLobbyId] = useState<RaceLobbyId>('fast-lane');
+  const [openWagerOnJoin, setOpenWagerOnJoin] = useState(false);
+
+  // Custom levels state (Browser + Level Editor test/verify flow)
+  const [activeCustomLevel, setActiveCustomLevel] = useState<CustomLevelData | undefined>(undefined);
+  const [verifyMode, setVerifyMode] = useState(false);
+  const [returnScreen, setReturnScreen] = useState<'menu' | 'browser' | 'editor'>('menu');
+  const [editorSlot, setEditorSlot] = useState(1);
+  const [verifiedOverride, setVerifiedOverride] = useState<CustomLevelData | null>(null);
+
+  const [socket, setSocket] = useState<Socket | null>(null);
+  const [onlineCount, setOnlineCount] = useState(1);
+  const [onlineFriendsCount, setOnlineFriendsCount] = useState(0);
+  const [pendingFriendRequests, setPendingFriendRequests] = useState(0);
+  const [toast, setToast] = useState('');
+  const [announcement, setAnnouncement] = useState('');
+  const [spamMuteAlert, setSpamMuteAlert] = useState<{ message: string; durationSec: number } | null>(null);
+  // Strictly in-memory Admin Studio session (never persisted in localStorage/sessionStorage), expires after 10 min inactivity
+  const [adminSession, setAdminSession] = useState<{
+    token: string;
+    actor: string;
+    lastActivity: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!adminSession) return;
+    const id = window.setInterval(() => {
+      setAdminSession(prev => {
+        if (!prev) return null;
+        if (Date.now() - prev.lastActivity > 10 * 60 * 1000) {
+          return null;
+        }
+        return prev;
+      });
+    }, 15000);
+    return () => window.clearInterval(id);
+  }, [Boolean(adminSession)]);
+
+  const showToast = useCallback((text: string) => {
+    setToast(text);
+    window.setTimeout(() => setToast(prev => (prev === text ? '' : prev)), 3200);
+  }, []);
+
+  // Global P2P Trade & Private Race / Mini-Game Invite state
+  const [incomingTrade, setIncomingTrade] = useState<{
+    tradeId: string;
+    fromUsername: string;
+    fromSkin: string;
+  } | null>(null);
+  const [activeTrade, setActiveTrade] = useState<ActiveTradeSession | null>(null);
+  const [incomingRaceInvite, setIncomingRaceInvite] = useState<PrivateRaceInvitePayload | null>(null);
+  const [incomingMiniInvite, setIncomingMiniInvite] = useState<MiniGameInvitePayload | null>(null);
+
+  const friendBadgeTimerRef = useRef<number | null>(null);
+  const lastFriendFetchAtRef = useRef(0);
+
+  const refreshFriendBadges = useCallback(async (tok: string, immediate = false) => {
+    if (!tok) return;
+    const now = Date.now();
+    const elapsed = now - lastFriendFetchAtRef.current;
+
+    const execute = async () => {
+      lastFriendFetchAtRef.current = Date.now();
+      try {
+        const res = await apiFetch<{ friends: FriendStatusEntry[]; requests: FriendRequestEntry[] }>('/api/friends', {
+          token: tok,
+        });
+        const nextOnline = (res?.friends || []).filter(f => f.online).length;
+        const nextPending = (res?.requests || []).length;
+        setOnlineFriendsCount(prev => (prev === nextOnline ? prev : nextOnline));
+        setPendingFriendRequests(prev => (prev === nextPending ? prev : nextPending));
+      } catch {
+        // ignore
+      }
+    };
+
+    if (immediate || elapsed >= 2500) {
+      if (friendBadgeTimerRef.current) {
+        window.clearTimeout(friendBadgeTimerRef.current);
+        friendBadgeTimerRef.current = null;
+      }
+      await execute();
+      return;
+    }
+
+    if (!friendBadgeTimerRef.current) {
+      friendBadgeTimerRef.current = window.setTimeout(() => {
+        friendBadgeTimerRef.current = null;
+        void execute();
+      }, 2500 - elapsed);
+    }
+  }, []);
+
+  // Sync dynamic catalog & restore per-tab session on mount
+  useEffect(() => {
+    const unsub = subscribeCatalog(() => setCatalogRev(v => v + 1));
+    apiFetch<Partial<CatalogSyncPayload>>('/api/catalog')
+      .then(cat => applyCatalogState(cat))
+      .catch(() => {});
+
+    let savedTok: string | null = null;
+    try {
+      savedTok = sessionStorage.getItem('ballrun_token');
+    } catch {
+      savedTok = null;
+    }
+    if (savedTok) {
+      apiFetch<{ user: UserProfile }>('/api/me', { token: savedTok })
+        .then(res => {
+          if (res?.user) {
+            setToken(savedTok);
+            setUser(res.user);
+            setScreen(prev => (prev === 'auth' ? 'menu' : prev));
+          }
+        })
+        .catch(() => {
+          try {
+            sessionStorage.removeItem('ballrun_token');
+          } catch {
+            // ignore
+          }
+          setToken(null);
+        });
+    }
+    return unsub;
+  }, []);
+
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+  const refreshFriendBadgesRef = useRef(refreshFriendBadges);
+  refreshFriendBadgesRef.current = refreshFriendBadges;
+
+  useEffect(() => {
+    if (!token) {
+      if (friendBadgeTimerRef.current) {
+        window.clearTimeout(friendBadgeTimerRef.current);
+        friendBadgeTimerRef.current = null;
+      }
+      setSocket(prev => {
+        if (prev) {
+          prev.removeAllListeners();
+          prev.disconnect();
+        }
+        return null;
+      });
+      return;
+    }
+
+    let disposed = false;
+    const s = io(SERVER_BASE || undefined, {
+      transports: ['websocket', 'polling'],
+      reconnectionDelay: 600,
+      reconnectionDelayMax: 4000,
+    });
+
+    s.on('connect', () => {
+      if (disposed) return;
+      s.emit('auth', token);
+      void refreshFriendBadgesRef.current(token, true);
+    });
+    s.on('catalog:sync', (data: Partial<CatalogSyncPayload>) => {
+      applyCatalogState(data);
+    });
+    s.on('system:force_reload', () => {
+      showToastRef.current('Admin updated assets — reloading game...');
+      window.setTimeout(() => {
+        window.location.reload();
+      }, 350);
+    });
+    s.on('online', (data: { count: number }) => {
+      const nextCount = Math.max(1, data?.count || 1);
+      setOnlineCount(prev => (prev === nextCount ? prev : nextCount));
+    });
+    s.on('friends:updated', () => {
+      void refreshFriendBadgesRef.current(token, false);
+    });
+    s.on('user:sync', (updated: UserProfile) => {
+      setUser(updated);
+    });
+    s.on('playtime:reward', (d: { gold?: number; message?: string }) => {
+      sound.buy();
+      showToastRef.current(d?.message || `+${d?.gold || 20} Gold · 10-Minute Loyalty Reward!`);
+    });
+    s.on('system:announcement', (d: { text: string }) => {
+      setAnnouncement(d.text);
+      window.setTimeout(() => setAnnouncement(prev => (prev === d.text ? '' : prev)), 7000);
+    });
+    s.on('chat:spam_alert', (d: { message: string; durationSec: number }) => {
+      sound.crash();
+      setSpamMuteAlert({
+        message: d?.message || 'Spamming is not allowed! You have been muted for 5 minutes.',
+        durationSec: d?.durationSec || 300,
+      });
+    });
+    s.on('room:locked_kick', (d: { roomId?: string }) => {
+      setScreen('menu');
+      showToastRef.current(`${d?.roomId || 'Room'} was locked or restricted by an Administrator.`);
+    });
+    s.on('system:kicked', (d: { reason: string }) => {
+      try {
+        sessionStorage.removeItem('ballrun_token');
+      } catch {
+        // ignore
+      }
+      setToken(null);
+      setUser(null);
+      setActiveTrade(null);
+      setIncomingTrade(null);
+      setIncomingRaceInvite(null);
+      setIncomingMiniInvite(null);
+      setScreen('auth');
+      showToastRef.current(d.reason || 'Disconnected by administrator');
+    });
+
+    // Private race & mini-game invite lifecycle listeners
+    s.on('race:private_created', (d: { roomId: RaceLobbyId }) => {
+      setActiveModal(null);
+      setShowSingleChooser(false);
+      setShowMultiChooser(false);
+      setOpenWagerOnJoin(false);
+      setRaceLobbyId(d.roomId);
+      setScreen('multi');
+      showToastRef.current('Entered Private Race Lobby!');
+    });
+    s.on('race:invite_incoming', (inv: PrivateRaceInvitePayload) => {
+      sound.powerup();
+      setIncomingRaceInvite(inv);
+    });
+    s.on('race:invite_sent', (d: { targetUsername: string }) => {
+      showToastRef.current(`Private race invite sent to ${d.targetUsername}!`);
+    });
+    s.on('race:invite_declined', (d: { byUsername: string }) => {
+      showToastRef.current(`${d.byUsername} declined your race invite.`);
+    });
+    s.on('minigame:invite_incoming', (inv: MiniGameInvitePayload) => {
+      sound.powerup();
+      setIncomingMiniInvite(inv);
+    });
+
+    // Trade lifecycle listeners
+    s.on('trade:incoming', (inv: { tradeId: string; fromUsername: string; fromSkin: string }) => {
+      sound.powerup();
+      setIncomingTrade(inv);
+    });
+    s.on('trade:sent', (d: { toUsername: string }) => {
+      showToastRef.current(`Trade request sent to ${d.toUsername}...`);
+    });
+    s.on('trade:state', (session: ActiveTradeSession) => {
+      setIncomingTrade(null);
+      setActiveTrade(session);
+    });
+    s.on('trade:completed', (d: { withUsername: string }) => {
+      sound.buy();
+      setActiveTrade(null);
+      setIncomingTrade(null);
+      showToastRef.current(`Trade completed with ${d.withUsername}!`);
+    });
+    s.on('trade:closed', (d: { reason: string }) => {
+      setActiveTrade(null);
+      setIncomingTrade(null);
+      showToastRef.current(d.reason || 'Trade closed');
+    });
+    s.on('trade:error', (d: { message: string }) => {
+      showToastRef.current(d.message || 'Trade error');
+    });
+
+    setSocket(s);
+
+    return () => {
+      disposed = true;
+      if (friendBadgeTimerRef.current) {
+        window.clearTimeout(friendBadgeTimerRef.current);
+        friendBadgeTimerRef.current = null;
+      }
+      s.removeAllListeners();
+      s.disconnect();
+    };
+  }, [token]);
+
+  // Marketplace 1-minute heartbeat for Daily Quest ("Spend 5 minutes in Marketplace")
+  useEffect(() => {
+    if (!token || screen !== 'marketplace') return;
+    const id = window.setInterval(() => {
+      apiFetch<{ user: UserProfile }>('/api/quests/heartbeat', {
+        method: 'POST',
+        token,
+      })
+        .then(res => {
+          if (res?.user) setUser(res.user);
+        })
+        .catch(() => {});
+    }, 60_000);
+    return () => clearInterval(id);
+  }, [token, screen]);
+
+  function handleAuthSuccess(newToken: string, newUser: UserProfile) {
+    try {
+      sessionStorage.setItem('ballrun_token', newToken);
+    } catch {
+      // ignore
+    }
+    setToken(newToken);
+    setUser(newUser);
+    setScreen('menu');
+    const todayKey = new Date().toISOString().slice(0, 10);
+    let alreadyPrompted = false;
+    try {
+      alreadyPrompted = sessionStorage.getItem('ballrun_streak_prompted') === todayKey;
+    } catch {
+      alreadyPrompted = false;
+    }
+    if (newUser.lastStreakClaimDate !== todayKey && !alreadyPrompted) {
+      try {
+        sessionStorage.setItem('ballrun_streak_prompted', todayKey);
+      } catch {
+        // ignore
+      }
+      setActiveModal('streak');
+    }
+  }
+
+  async function handleLogout() {
+    if (token) {
+      await apiFetch('/api/logout', { method: 'POST', token }).catch(() => {});
+    }
+    try {
+      sessionStorage.removeItem('ballrun_token');
+    } catch {
+      // ignore
+    }
+    setActiveModal(null);
+    setShowSingleChooser(false);
+    setShowMultiChooser(false);
+    setActiveTrade(null);
+    setIncomingTrade(null);
+    setIncomingRaceInvite(null);
+    setIncomingMiniInvite(null);
+    setSpamMuteAlert(null);
+    setAdminSession(null);
+    setToken(null);
+    setUser(null);
+    setScreen('auth');
+  }
+
+  const handleConsumedOpenWager = useCallback(() => {
+    setOpenWagerOnJoin(false);
+  }, []);
+
+  const handleCustomLevelVerified = useCallback(
+    (lvl: CustomLevelData) => {
+      setVerifiedOverride(lvl);
+      showToast(`Verified "${lvl.name}"! You can now publish it.`);
+    },
+    [showToast],
+  );
+
+  const handleExitGameCanvas = useCallback(() => {
+    const dest = screen === 'single' && activeCustomLevel ? returnScreen : 'menu';
+    setActiveCustomLevel(undefined);
+    setVerifyMode(false);
+    setOpenWagerOnJoin(false);
+    setScreen(dest);
+  }, [screen, activeCustomLevel, returnScreen]);
+
+  if (screen === 'admin') {
+    const activeAdminSession =
+      adminSession && Date.now() - adminSession.lastActivity <= 10 * 60 * 1000 ? adminSession : null;
+    return (
+      <AdminPanel
+        playerToken={token}
+        userRank={user?.rank}
+        adminSession={activeAdminSession}
+        onAdminSessionChange={next => setAdminSession(next)}
+        onAdminActivity={() =>
+          setAdminSession(prev => (prev ? { ...prev, lastActivity: Date.now() } : null))
+        }
+        onBack={() => {
+          setScreen(user ? 'menu' : 'auth');
+        }}
+      />
+    );
+  }
+
+  if (!token || !user || screen === 'auth') {
+    return (
+      <>
+        <OfflineIndicator />
+        <LandscapePromptBanner />
+        <AuthScreen onSuccess={handleAuthSuccess} />
+        {toast && (
+          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-full bg-slate-950/95 border-2 border-amber-400 text-amber-300 font-display text-sm font-bold shadow-2xl">
+            {toast}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  if (screen === 'single' || screen === 'multi') {
+    return (
+      <>
+        <GameCanvas
+          mode={screen}
+          user={user}
+          token={token}
+          socket={socket}
+          customLevel={screen === 'single' ? activeCustomLevel : undefined}
+          verifyMode={screen === 'single' && verifyMode}
+          raceRoomId={raceLobbyId}
+          openWagerOnJoin={screen === 'multi' && openWagerOnJoin}
+          onConsumedOpenWager={handleConsumedOpenWager}
+          onUserUpdate={setUser}
+          onCustomLevelVerified={handleCustomLevelVerified}
+          onExit={handleExitGameCanvas}
+        />
+        {incomingRaceInvite && (
+          <div className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="w-full max-w-sm rounded-2xl bg-slate-900 border-[3px] border-emerald-400 p-5 text-white text-center shadow-2xl space-y-3">
+              <div className="flex justify-center">
+                <SkinThumb skinId={incomingRaceInvite.hostSkin} size={52} />
+              </div>
+              <h3 className="font-display text-xl font-bold text-emerald-300 flex items-center justify-center gap-2">
+                <Swords className="w-5 h-5" />
+                <span>Private Race Invite!</span>
+              </h3>
+              <p className="text-sm text-slate-200">
+                <strong className="text-amber-300">{incomingRaceInvite.hostUsername}</strong> (Lv.
+                {incomingRaceInvite.hostLevel}) invited you to a Private Running Lobby!
+              </p>
+              <div className="flex gap-2.5 pt-1">
+                <button
+                  onClick={() => {
+                    socket?.emit('race:invite_decline', {
+                      roomId: incomingRaceInvite.roomId,
+                      hostUsername: incomingRaceInvite.hostUsername,
+                    });
+                    setIncomingRaceInvite(null);
+                  }}
+                  className="flex-1 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 font-display font-bold text-sm cursor-pointer"
+                >
+                  Decline
+                </button>
+                <button
+                  onClick={() => {
+                    const targetRoom = incomingRaceInvite.roomId;
+                    setIncomingRaceInvite(null);
+                    setOpenWagerOnJoin(false);
+                    setRaceLobbyId(targetRoom);
+                    setScreen('multi');
+                  }}
+                  className="arcade-btn flex-1 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 border-2 border-slate-950 text-slate-950 font-display font-extrabold text-sm cursor-pointer"
+                >
+                  Join Race
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+        {toast && (
+          <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-full bg-slate-950/95 border-2 border-amber-400 text-amber-300 font-display text-sm font-bold shadow-2xl">
+            {toast}
+          </div>
+        )}
+      </>
+    );
+  }
+
+  if (screen === 'browser') {
+    return (
+      <LevelBrowser
+        token={token}
+        onPlayLevel={lvl => {
+          setActiveCustomLevel(lvl);
+          setVerifyMode(false);
+          setReturnScreen('browser');
+          setScreen('single');
+        }}
+        onOpenEditor={() => {
+          setVerifiedOverride(null);
+          setScreen('editor');
+        }}
+        onBack={() => setScreen('menu')}
+      />
+    );
+  }
+
+  if (screen === 'editor') {
+    return (
+      <LevelEditor
+        token={token}
+        initialSlot={editorSlot}
+        verifiedLevelOverride={verifiedOverride}
+        onTestLevel={lvl => {
+          setEditorSlot(lvl.slot || 1);
+          setActiveCustomLevel(lvl);
+          setVerifyMode(true);
+          setReturnScreen('editor');
+          setVerifiedOverride(null);
+          setScreen('single');
+        }}
+        onBack={() => {
+          setVerifiedOverride(null);
+          setScreen('menu');
+        }}
+      />
+    );
+  }
+
+  if (screen === 'inventory') {
+    return (
+      <InventoryScreen
+        user={user}
+        token={token}
+        onUserUpdate={setUser}
+        onClose={() => setScreen('menu')}
+        onOpenShop={() => {
+          setScreen('menu');
+          setActiveModal('shop');
+        }}
+        onOpenPacks={() => {
+          setScreen('menu');
+          setActiveModal('packs');
+        }}
+      />
+    );
+  }
+
+  return (
+    <>
+      <OfflineIndicator />
+      <LandscapePromptBanner />
+      {screen === 'world' ? (
+        <OpenWorld
+          roomId={worldRoomId}
+          user={user}
+          token={token}
+          socket={socket}
+          onUserUpdate={setUser}
+          onLeave={() => setScreen('menu')}
+          onSwitchRoom={nextRoom => setWorldRoomId(nextRoom)}
+          onOpenShop={() => setActiveModal('shop')}
+          onOpenInventory={() => setScreen('inventory')}
+          onOpenStreak={() => setActiveModal('streak')}
+          onInitiateTrade={targetSocketId => socket?.emit('trade:request', { targetSocketId })}
+          onInviteFriendTrade={targetUsername => socket?.emit('trade:invite_friend', { targetUsername })}
+        />
+      ) : screen === 'marketplace' ? (
+        <MarketplaceView
+          sectorId={marketSectorId}
+          user={user}
+          token={token}
+          socket={socket}
+          onSwitchSector={nextSector => setMarketSectorId(nextSector)}
+          onUserUpdate={setUser}
+          onInviteRace={targetUsername => socket?.emit('race:private_invite', { targetUsername })}
+          onInviteCoinFlip={targetUsername => {
+            socket?.emit('minigame:invite', { targetUsername, gameKind: 'coinflip' });
+            showToast(`CoinFlip battle invite sent to ${targetUsername}!`);
+          }}
+          onDirectTrade={targetUsername => socket?.emit('trade:invite_friend', { targetUsername })}
+          onLeave={() => setScreen('menu')}
+        />
+      ) : screen === 'minigames' ? (
+        <MiniGamesRoom
+          user={user}
+          token={token}
+          socket={socket}
+          initialGameKind={miniGameKind}
+          onUserUpdate={setUser}
+          onInviteRace={targetUsername => socket?.emit('race:private_invite', { targetUsername })}
+          onInviteCoinFlip={targetUsername => {
+            socket?.emit('minigame:invite', { targetUsername, gameKind: 'coinflip' });
+            showToast(`CoinFlip battle invite sent to ${targetUsername}!`);
+          }}
+          onDirectTrade={targetUsername => socket?.emit('trade:invite_friend', { targetUsername })}
+          onLeave={() => setScreen('menu')}
+        />
+      ) : (
+        <MainMenu
+          user={user}
+          onlineCount={onlineCount}
+          onlineFriendsCount={onlineFriendsCount}
+          pendingFriendRequests={pendingFriendRequests}
+          onPlaySingle={() => setShowSingleChooser(true)}
+          onPlayMulti={() => setShowMultiChooser(true)}
+          onOpenInventory={() => setScreen('inventory')}
+          onOpenModal={setActiveModal}
+          onOpenAdminPanel={() => setScreen('admin')}
+        />
+      )}
+
+      {showSingleChooser && (
+        <SingleplayerModal
+          onSelectClassic={() => {
+            setShowSingleChooser(false);
+            setActiveCustomLevel(undefined);
+            setVerifyMode(false);
+            setReturnScreen('menu');
+            setScreen('single');
+          }}
+          onSelectBrowser={() => {
+            setShowSingleChooser(false);
+            setScreen('browser');
+          }}
+          onSelectEditor={() => {
+            setShowSingleChooser(false);
+            setVerifiedOverride(null);
+            setScreen('editor');
+          }}
+          onClose={() => setShowSingleChooser(false)}
+        />
+      )}
+
+      {showMultiChooser && (
+        <MultiplayerModal
+          socket={socket}
+          username={user.username}
+          userRank={user.rank}
+          onJoinWorldRoom={roomId => {
+            setShowMultiChooser(false);
+            setWorldRoomId(roomId);
+            setScreen('world');
+          }}
+          onJoinMarketplace={sectorId => {
+            setShowMultiChooser(false);
+            setMarketSectorId(sectorId);
+            setScreen('marketplace');
+          }}
+          onJoinRaceLobby={(lobbyId, openWagerPrompt) => {
+            setShowMultiChooser(false);
+            setOpenWagerOnJoin(Boolean(openWagerPrompt));
+            setRaceLobbyId(lobbyId);
+            setScreen('multi');
+          }}
+          onOpenMiniGames={kind => {
+            setShowMultiChooser(false);
+            setMiniGameKind(kind);
+            setScreen('minigames');
+          }}
+          onClose={() => setShowMultiChooser(false)}
+        />
+      )}
+
+      {activeModal === 'friends' && (
+        <FriendsModal
+          token={token}
+          socket={socket}
+          currentUsername={user.username}
+          onInviteToPrivateRace={targetUsername => {
+            socket?.emit('race:private_invite', { targetUsername });
+          }}
+          onCreatePrivateLobby={() => {
+            socket?.emit('race:private_create');
+          }}
+          onFriendsCountChange={(onCnt, reqCnt) => {
+            setOnlineFriendsCount(onCnt);
+            setPendingFriendRequests(reqCnt);
+          }}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === 'shop' && (
+        <ShopModal
+          user={user}
+          token={token}
+          onUserUpdate={setUser}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === 'leaderboard' && (
+        <GlobalLeaderboardModal
+          currentUsername={user.username}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === 'profile' && (
+        <ProfileModal
+          user={user}
+          token={token}
+          onUserUpdate={setUser}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === 'missions' && (
+        <DailyQuestsModal
+          token={token}
+          user={user}
+          onUserUpdate={setUser}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal &&
+        activeModal !== 'profile' &&
+        activeModal !== 'friends' &&
+        activeModal !== 'shop' &&
+        activeModal !== 'leaderboard' &&
+        activeModal !== 'missions' && (
+          <FeatureModals
+            modal={activeModal}
+            user={user}
+            token={token}
+            onUserUpdate={setUser}
+            onClose={() => setActiveModal(null)}
+            onLogout={handleLogout}
+            onOpenAdmin={() => {
+              setActiveModal(null);
+              setScreen('admin');
+            }}
+          />
+        )}
+
+      {(incomingTrade || activeTrade) && (
+        <TradeModal
+          user={user}
+          incomingInvite={incomingTrade}
+          activeTrade={activeTrade}
+          onRespondInvite={(tradeId, accept) => {
+            socket?.emit('trade:respond', { tradeId, accept });
+            if (!accept) setIncomingTrade(null);
+          }}
+          onUpdateOffer={(tradeId: string, items: TradeItemRef[], gold: number, blue: number) => {
+            socket?.emit('trade:update', { tradeId, items, gold, blue });
+          }}
+          onToggleLock={(tradeId, locked) => {
+            socket?.emit('trade:lock', { tradeId, locked });
+          }}
+          onAcceptTrade={tradeId => {
+            socket?.emit('trade:accept', { tradeId });
+          }}
+          onCancelTrade={tradeId => {
+            socket?.emit('trade:cancel', { tradeId });
+          }}
+        />
+      )}
+
+      {/* INCOMING PRIVATE RACE INVITE MODAL */}
+      {incomingRaceInvite && (
+        <div className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-slate-900 border-[3px] border-emerald-400 p-5 text-white text-center shadow-2xl space-y-3">
+            <div className="flex justify-end -mb-2">
+              <button
+                onClick={() => setIncomingRaceInvite(null)}
+                className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex justify-center">
+              <SkinThumb skinId={incomingRaceInvite.hostSkin} size={52} />
+            </div>
+            <h3 className="font-display text-xl font-bold text-emerald-300 flex items-center justify-center gap-2">
+              <Swords className="w-5 h-5" />
+              <span>Private Race Invite!</span>
+            </h3>
+            <p className="text-sm text-slate-200">
+              <strong className="text-amber-300">{incomingRaceInvite.hostUsername}</strong> (Lv.
+              {incomingRaceInvite.hostLevel}) invited you to a Private Running Lobby!
+            </p>
+            <div className="flex gap-2.5 pt-1">
+              <button
+                onClick={() => {
+                  socket?.emit('race:invite_decline', {
+                    roomId: incomingRaceInvite.roomId,
+                    hostUsername: incomingRaceInvite.hostUsername,
+                  });
+                  setIncomingRaceInvite(null);
+                }}
+                className="flex-1 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 font-display font-bold text-sm cursor-pointer"
+              >
+                Decline
+              </button>
+              <button
+                onClick={() => {
+                  const targetRoom = incomingRaceInvite.roomId;
+                  setIncomingRaceInvite(null);
+                  setShowSingleChooser(false);
+                  setShowMultiChooser(false);
+                  setActiveModal(null);
+                  setOpenWagerOnJoin(false);
+                  setRaceLobbyId(targetRoom);
+                  setScreen('multi');
+                }}
+                className="arcade-btn flex-1 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 border-2 border-slate-950 text-slate-950 font-display font-extrabold text-sm cursor-pointer"
+              >
+                Join Race
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* INCOMING MINI-GAME CHALLENGE INVITE MODAL */}
+      {incomingMiniInvite && (
+        <div className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-2xl bg-slate-900 border-[3px] border-amber-400 p-5 text-white text-center shadow-2xl space-y-3">
+            <div className="flex justify-end -mb-2">
+              <button
+                onClick={() => setIncomingMiniInvite(null)}
+                className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex justify-center">
+              <SkinThumb skinId={incomingMiniInvite.fromSkin} size={52} />
+            </div>
+            <h3 className="font-display text-xl font-bold text-amber-300 flex items-center justify-center gap-2">
+              <Dices className="w-5 h-5" />
+              <span>Mini-Game Challenge!</span>
+            </h3>
+            <p className="text-sm text-slate-200">
+              <strong className="text-amber-300">{incomingMiniInvite.fromUsername}</strong> challenged you to{' '}
+              <strong className="text-emerald-300 uppercase">{incomingMiniInvite.gameKind}</strong>!
+            </p>
+            <div className="flex gap-2.5 pt-1">
+              <button
+                onClick={() => setIncomingMiniInvite(null)}
+                className="flex-1 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 font-display font-bold text-sm cursor-pointer"
+              >
+                Decline
+              </button>
+              <button
+                onClick={() => {
+                  const inv = incomingMiniInvite;
+                  setIncomingMiniInvite(null);
+                  setShowSingleChooser(false);
+                  setShowMultiChooser(false);
+                  setActiveModal(null);
+                  setMiniGameKind(inv.gameKind);
+                  setScreen('minigames');
+                  if (inv.tableId) {
+                    window.setTimeout(() => {
+                      socket?.emit('minigame:join_table', { tableId: inv.tableId });
+                    }, 180);
+                  }
+                }}
+                className="arcade-btn flex-1 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 border-2 border-slate-950 text-slate-950 font-display font-extrabold text-sm cursor-pointer"
+              >
+                Accept &amp; Enter
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PRIVATE SPAM AUTO-MUTE POPUP ALERT (ONLY VISIBLE TO THE MUTED USER) */}
+      {spamMuteAlert && (
+        <div className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border-[3px] border-rose-500 p-6 text-white text-center shadow-2xl space-y-3">
+            <ShieldAlert className="w-12 h-12 text-rose-500 mx-auto" />
+            <h2 className="font-display text-2xl font-bold text-rose-400">Anti-Spam Auto-Mute</h2>
+            <p className="text-sm text-slate-200">{spamMuteAlert.message}</p>
+            <button
+              onClick={() => setSpamMuteAlert(null)}
+              className="arcade-btn px-6 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-display font-bold text-sm cursor-pointer"
+            >
+              Understood
+            </button>
+          </div>
+        </div>
+      )}
+
+      {announcement && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[60] px-6 py-2.5 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-600 border-2 border-white text-slate-950 font-display text-sm font-bold shadow-2xl">
+          📢 SERVER ANNOUNCEMENT: {announcement}
+        </div>
+      )}
+
+      {toast && (
+        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-full bg-slate-950/95 border-2 border-amber-400 text-amber-300 font-display text-sm font-bold shadow-2xl">
+          {toast}
+        </div>
+      )}
+    </>
+  );
+}

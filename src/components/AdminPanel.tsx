@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Ban,
+  Bell,
   Check,
   Coins,
   Database,
@@ -79,11 +80,13 @@ import {
   type RoomCountsResponse,
   type TradeItemRef,
   type TradeLogEntry,
+  type TradeReputationReview,
   type UserRank,
 } from '../types/game';
 import { OPEN_WORLD_STATION_LOCKS } from '../data/worldLayout';
 import { apiFetch, SERVER_BASE } from '../utils/api';
 import { getRarityMeta } from '../utils/rarity';
+import { sound } from '../utils/sound';
 import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
 import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
 import {
@@ -294,6 +297,9 @@ export function AdminPanel({
   const [players, setPlayers] = useState<AdminPlayerRow[]>([]);
   const [worldState, setWorldState] = useState<WorldState | null>(null);
   const [tradeLogs, setTradeLogs] = useState<TradeLogEntry[]>([]);
+  const [reputationReviews, setReputationReviews] = useState<TradeReputationReview[]>([]);
+  const [expandedReviewId, setExpandedReviewId] = useState<string | null>(null);
+  const [reviewBusyId, setReviewBusyId] = useState<string | null>(null);
   const [gameLogs, setGameLogs] = useState<GameLogEntry[]>([]);
   const [auditLogs, setAuditLogs] = useState<AdminAuditEntry[]>([]);
   const [botsState, setBotsState] = useState<AdminBotsStatePayload | null>(null);
@@ -408,6 +414,16 @@ export function AdminPanel({
   } | null>(null);
   const [matchLogFilterType, setMatchLogFilterType] = useState<'all' | 'race' | MiniGameKind>('all');
   const [matchLogSearch, setMatchLogSearch] = useState('');
+  const [rankPopup, setRankPopup] = useState<{
+    username: string;
+    playerId?: number;
+    previousRank: UserRank;
+    rank: UserRank;
+    adminPermissions: AdminCommandPermission[];
+    passcode: string;
+    busy?: boolean;
+    error?: string;
+  } | null>(null);
 
   const [settings, setSettings] = useState<ServerSettings>({
     maxPlayers: 100,
@@ -445,7 +461,7 @@ export function AdminPanel({
       const canAny = (ps: AdminCommandPermission[]) =>
         effectiveUnrestricted || ps.some(p => effectivePerms.includes(p));
 
-      const [st, pl, se, ws, tr, lv, mo, rm, gl, cat, dbs, aud, bots, bip] = await Promise.all([
+      const [st, pl, se, ws, tr, lv, mo, rm, gl, cat, dbs, aud, bots, bip, rep] = await Promise.all([
         canAny(['tab_dashboard', 'tab_players'])
           ? apiFetch<AdminStats>('/api/admin/stats', { token: tok }).catch(() => null)
           : Promise.resolve(null),
@@ -493,6 +509,9 @@ export function AdminPanel({
         can('tab_players')
           ? apiFetch<{ bannedIps: IpBanEntry[] }>('/api/admin/banned-ips', { token: tok }).catch(() => null)
           : Promise.resolve(null),
+        canAny(['tab_trades', 'tab_dashboard', 'trust', 'scam'])
+          ? apiFetch<{ reviews: TradeReputationReview[] }>('/api/admin/reputation-reviews', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (cat) applyCatalogState(cat);
       if (dbs) setDbStatus(dbs);
@@ -511,6 +530,7 @@ export function AdminPanel({
       if (aud) setAuditLogs(aud.logs || []);
       if (rm || ws) setRoomBans(rm?.roomBans || ws?.roomBans || {});
       if (bip || st) setBannedIps(bip?.bannedIps || st?.bannedIps || []);
+      if (rep) setReputationReviews(rep.reviews || []);
     },
     [onAdminActivity, isMasterSession, staffRank, staffPerms],
   );
@@ -628,6 +648,19 @@ export function AdminPanel({
         return { ...prev, logs: nextLogs };
       });
     });
+    sock.on('admin:reputation_review_new', (rev: TradeReputationReview) => {
+      if (!rev) return;
+      sound.challengeAlert();
+      setReputationReviews(prev => [rev, ...prev.filter(x => x.id !== rev.id)]);
+      flash(`🔔 New ${rev.vote.toUpperCase()} review: ${rev.reporterUsername} → ${rev.targetUsername}`);
+    });
+    sock.on('admin:reputation_reviews_updated', () => {
+      apiFetch<{ reviews: TradeReputationReview[] }>('/api/admin/reputation-reviews', { token: adminToken })
+        .then(res => {
+          if (res?.reviews) setReputationReviews(res.reviews);
+        })
+        .catch(() => {});
+    });
     adminSocketRef.current = sock;
 
     return () => {
@@ -722,31 +755,76 @@ export function AdminPanel({
     }
   }
 
+  function openRankAccessPopup(player: AdminPlayerRow, nextRankOverride?: UserRank) {
+    const targetRank = nextRankOverride ?? player.rank;
+    const isChangingRank = nextRankOverride !== undefined && nextRankOverride !== player.rank;
+    const initialPerms = isChangingRank
+      ? [...(DEFAULT_RANK_PERMISSION_PRESETS[targetRank] || [])]
+      : player.adminPermissions && player.adminPermissions.length > 0
+        ? [...player.adminPermissions]
+        : [...(DEFAULT_RANK_PERMISSION_PRESETS[targetRank] || [])];
+    setRankPopup({
+      username: player.username,
+      playerId: player.playerId,
+      previousRank: player.rank,
+      rank: targetRank,
+      adminPermissions: initialPerms,
+      passcode: '',
+      busy: false,
+      error: '',
+    });
+  }
+
+  async function submitRankAccessPopup(e: React.FormEvent) {
+    e.preventDefault();
+    if (!rankPopup || !adminToken || rankPopup.busy) return;
+    if (!rankPopup.passcode.trim()) {
+      setRankPopup(cur => (cur ? { ...cur, error: 'Please enter the Master Admin Panel password to confirm.' } : null));
+      return;
+    }
+    setRankPopup(cur => (cur ? { ...cur, busy: true, error: '' } : null));
+    try {
+      const res = await apiFetch<{ success: boolean; user: AdminPlayerRow }>('/api/admin/player/staff-permissions', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          username: rankPopup.username,
+          rank: rankPopup.rank,
+          adminPermissions: rankPopup.adminPermissions,
+          adminPasscode: rankPopup.passcode,
+        },
+      });
+      if (editing && editing.username.toLowerCase() === rankPopup.username.toLowerCase()) {
+        setEditing(cur =>
+          cur
+            ? {
+                ...cur,
+                rank: res.user?.rank ?? rankPopup.rank,
+                adminPermissions: res.user?.adminPermissions ?? rankPopup.adminPermissions,
+              }
+            : null,
+        );
+      }
+      const savedName = rankPopup.username;
+      const savedRank = res.user?.rank ?? rankPopup.rank;
+      setRankPopup(null);
+      flash(`Updated ${savedName} -> ${savedRank.toUpperCase()} (password verified)`);
+      await loadAll(adminToken);
+    } catch (errVal) {
+      const msg = errVal instanceof Error ? errVal.message : 'Failed to verify password or update access';
+      setRankPopup(cur => (cur ? { ...cur, busy: false, error: msg } : null));
+    }
+  }
+
   async function savePlayerEdit() {
     if (!editing || !adminToken) return;
     try {
-      const canManageStaff = isMasterSession || isSuperStaffRank(staffRank);
-      const { adminPermissions: editPerms, rank: editRank, ...restFields } = editing;
-      const updatePayload: Record<string, unknown> = {
-        ...restFields,
-        ...(canManageStaff ? { rank: editRank } : {}),
-      };
+      const { adminPermissions: _omitPerms, rank: _omitRank, ...restFields } = editing;
       await apiFetch('/api/admin/player/update', {
         method: 'POST',
         token: adminToken,
-        body: updatePayload,
+        body: restFields,
       });
-      if (canManageStaff) {
-        await apiFetch('/api/admin/player/staff-permissions', {
-          method: 'POST',
-          token: adminToken,
-          body: {
-            username: editing.username,
-            rank: editRank,
-            adminPermissions: editPerms || [],
-          },
-        });
-      }
       setEditing(null);
       flash(`Saved changes for ${editing.username}`);
       loadAll(adminToken);
@@ -1424,6 +1502,43 @@ export function AdminPanel({
     loadAll(adminToken);
   }
 
+  async function decideReputationReview(
+    reviewId: string,
+    action: 'approve_trust' | 'approve_scam' | 'penalize_reporter' | 'reject',
+  ) {
+    if (!adminToken) return;
+    setReviewBusyId(reviewId);
+    try {
+      const res = await apiFetch<{ reviews?: TradeReputationReview[] }>(
+        '/api/admin/reputation-reviews/decide',
+        {
+          method: 'POST',
+          token: adminToken,
+          body: { reviewId, action },
+        },
+      );
+      sound.buy();
+      if (res?.reviews) setReputationReviews(res.reviews);
+      flash(
+        action === 'approve_trust'
+          ? 'Approved +1 Trust Point!'
+          : action === 'approve_scam'
+            ? 'Approved +1 Scam Point on target!'
+            : action === 'penalize_reporter'
+              ? 'Penalized false reporter (+1 Scam Point)!'
+              : 'Review dismissed.',
+      );
+      loadAll(adminToken).catch(() => {});
+    } catch (e) {
+      sound.errorBuzz();
+      flash(e instanceof Error ? e.message : 'Failed to decide review');
+    } finally {
+      setReviewBusyId(null);
+    }
+  }
+
+  const pendingReviewsCount = reputationReviews.filter(r => r.status === 'pending').length;
+
   const effectiveSkins = getEffectiveSkins();
   const effectiveBgs = getEffectiveBgs();
   const effectiveItems = getEffectiveItems();
@@ -1668,13 +1783,18 @@ export function AdminPanel({
                   setTab(t.tabId as typeof tab);
                   if (adminToken) loadAll(adminToken).catch(() => {});
                 }}
-                className={`px-3 py-1.5 sm:py-2 rounded-xl font-display text-xs sm:text-sm font-bold cursor-pointer transition-all whitespace-nowrap ${
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 sm:py-2 rounded-xl font-display text-xs sm:text-sm font-bold cursor-pointer transition-all whitespace-nowrap ${
                   tab === t.tabId
                     ? 'bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 border-2 border-white shadow'
                     : 'bg-white/10 text-white hover:bg-white/20'
                 }`}
               >
-                {t.label}
+                <span>{t.label}</span>
+                {t.tabId === 'trades' && pendingReviewsCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[10px] font-extrabold animate-pulse">
+                    {pendingReviewsCount}
+                  </span>
+                )}
               </button>
             ))}
             {visibleTabs.length === 0 && (
@@ -1718,6 +1838,29 @@ export function AdminPanel({
             </button>
           </div>
         </div>
+
+        {pendingReviewsCount > 0 && hasAdminPerm('tab_trades') && (
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-2xl bg-gradient-to-r from-rose-950/90 via-amber-950/85 to-rose-950/90 border-2 border-amber-400 text-white shadow-lg">
+            <div className="flex items-center gap-2 text-xs font-bold">
+              <Bell className="w-4 h-4 text-amber-300 animate-bounce shrink-0" />
+              <span>
+                <strong className="text-amber-300">{pendingReviewsCount}</strong> post-trade Trust / Scam review(s) waiting for admin inspection (&gt;10 items/trades milestone).
+              </span>
+            </div>
+            {tab !== 'trades' && (
+              <button
+                type="button"
+                onClick={() => {
+                  sound.click();
+                  setTab('trades');
+                }}
+                className="px-3 py-1 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-display text-xs font-extrabold cursor-pointer"
+              >
+                Inspect &amp; Decide
+              </button>
+            )}
+          </div>
+        )}
 
         {toast && (
           <div className="px-4 py-2 rounded-xl bg-slate-950/85 border border-amber-400 text-amber-300 text-xs font-bold text-center">
@@ -2102,6 +2245,15 @@ export function AdminPanel({
                         >
                           <Edit3 className="w-3.5 h-3.5" /> Edit All
                         </button>
+                        {(isMasterSession || isSuperStaffRank(staffRank)) && (
+                          <button
+                            type="button"
+                            onClick={() => openRankAccessPopup(p)}
+                            className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                          >
+                            <Shield className="w-3.5 h-3.5" /> Rank &amp; Access
+                          </button>
+                        )}
                         {(hasAdminPerm('give') || hasAdminPerm('remove')) && (
                           <button
                             onClick={() => {
@@ -3200,6 +3352,208 @@ export function AdminPanel({
         {/* TAB 3: LIVE MARKETPLACE OFFERS & TRADE LOG */}
         {tab === 'trades' && hasAdminPerm('tab_trades') && (
           <div className="space-y-4">
+            {/* Post-Trade Trust / Scam Verification Queue */}
+            <div className="bg-white/15 backdrop-blur-sm border border-amber-400/50 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-display text-base font-bold text-amber-300 flex items-center gap-2">
+                  <Bell className="w-4 h-4 text-rose-400" />
+                  <span>TRUST &amp; SCAM VERIFICATION QUEUE ({pendingReviewsCount} Pending)</span>
+                </h3>
+                <button
+                  onClick={() => adminToken && loadAll(adminToken)}
+                  className="px-3 py-1 rounded-lg bg-black/30 hover:bg-black/50 text-xs font-bold cursor-pointer"
+                >
+                  Refresh
+                </button>
+              </div>
+              {reputationReviews.length === 0 ? (
+                <p className="text-xs text-white/75">
+                  No post-trade Trust/Scam reviews yet. Prompts automatically trigger after pairs exchange &gt;10 items or trades.
+                </p>
+              ) : (
+                <div className="space-y-2.5 max-h-[30rem] overflow-y-auto game-scroll pr-1">
+                  {reputationReviews.map(rev => {
+                    const isExpanded = expandedReviewId === rev.id;
+                    const pairTrades = rev.pairTrades || [];
+                    return (
+                      <div
+                        key={rev.id}
+                        className={`rounded-xl border p-3.5 text-xs space-y-2 ${
+                          rev.status === 'pending'
+                            ? 'bg-slate-950/85 border-amber-400/70'
+                            : 'bg-black/35 border-white/15 opacity-85'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={`px-2 py-0.5 rounded font-extrabold uppercase text-[10px] ${
+                                rev.vote === 'trust'
+                                  ? 'bg-emerald-500 text-slate-950'
+                                  : 'bg-rose-600 text-white'
+                              }`}
+                            >
+                              {rev.vote === 'trust' ? '🛡️ Give Trust' : '⚠️ Report Scam'}
+                            </span>
+                            <span className="font-bold text-white">
+                              <span className="text-sky-300">{rev.reporterUsername}</span> →{' '}
+                              <span className="text-amber-300">{rev.targetUsername}</span>
+                            </span>
+                            <span className="text-white/65">
+                              ({rev.totalTradesBetween} trades · {rev.totalItemsBetween} items)
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`px-2 py-0.5 rounded font-bold uppercase text-[10px] ${
+                                rev.status === 'pending'
+                                  ? 'bg-amber-400 text-slate-950'
+                                  : rev.status === 'approved_trust'
+                                    ? 'bg-emerald-600 text-white'
+                                    : rev.status === 'approved_scam'
+                                      ? 'bg-rose-600 text-white'
+                                      : rev.status === 'penalized_reporter'
+                                        ? 'bg-orange-600 text-white'
+                                        : 'bg-slate-700 text-slate-200'
+                              }`}
+                            >
+                              {rev.status.replace('_', ' ')}
+                            </span>
+                            <span className="text-white/55 font-num">{new Date(rev.createdAt).toLocaleString()}</span>
+                          </div>
+                        </div>
+
+                        {rev.reason && (
+                          <div className="px-2.5 py-1.5 rounded-lg bg-white/5 border border-white/10 text-slate-200">
+                            <strong className="text-amber-300">Note:</strong> {rev.reason}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedReviewId(isExpanded ? null : rev.id)}
+                            className="px-2.5 py-1 rounded-lg bg-sky-600/80 hover:bg-sky-500 text-white font-bold flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>
+                              {isExpanded ? 'Hide' : 'Inspect'} Pair Trade History ({pairTrades.length})
+                            </span>
+                          </button>
+
+                          {rev.status === 'pending' && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {hasAdminPerm('trust') && (
+                                <button
+                                  type="button"
+                                  disabled={reviewBusyId === rev.id}
+                                  onClick={() => decideReputationReview(rev.id, 'approve_trust')}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 font-extrabold cursor-pointer"
+                                >
+                                  ✓ Approve Trust (+1 {rev.targetUsername})
+                                </button>
+                              )}
+                              {hasAdminPerm('scam') && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={reviewBusyId === rev.id}
+                                    onClick={() => decideReputationReview(rev.id, 'approve_scam')}
+                                    className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-extrabold cursor-pointer"
+                                  >
+                                    ⚠ Approve Scam (+1 {rev.targetUsername})
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={reviewBusyId === rev.id}
+                                    onClick={() => decideReputationReview(rev.id, 'penalize_reporter')}
+                                    className="px-2.5 py-1 rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-50 text-white font-extrabold cursor-pointer"
+                                    title="Use if trade logs prove the reporter lied"
+                                  >
+                                    🤥 Penalize Reporter (+1 Scam {rev.reporterUsername})
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                disabled={reviewBusyId === rev.id}
+                                onClick={() => decideReputationReview(rev.id, 'reject')}
+                                className="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white font-bold cursor-pointer"
+                              >
+                                Dismiss
+                              </button>
+                            </div>
+                          )}
+                          {rev.status !== 'pending' && rev.reviewedBy && (
+                            <span className="text-[11px] text-white/60">
+                              Decided by {rev.reviewedBy}
+                            </span>
+                          )}
+                        </div>
+
+                        {isExpanded && (
+                          <div className="mt-2 rounded-xl bg-black/50 border border-white/15 p-2.5 space-y-2 max-h-64 overflow-y-auto game-scroll">
+                            {pairTrades.length === 0 ? (
+                              <div className="text-white/60 text-[11px]">No matching pair trade records in recent log.</div>
+                            ) : (
+                              pairTrades.map(pt => (
+                                <div key={pt.id} className="rounded-lg bg-slate-900/90 border border-white/10 p-2 space-y-1">
+                                  <div className="flex justify-between text-[10px] text-amber-300 font-bold">
+                                    <span>
+                                      [{pt.source.toUpperCase()} · {pt.sectorOrRoom}] {pt.sellerUsername} ↔ {pt.buyerUsername}
+                                    </span>
+                                    <span className="text-white/55 font-num">{new Date(pt.ts).toLocaleString()}</span>
+                                  </div>
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                                    <div className="bg-slate-950/70 rounded p-1.5">
+                                      <div className="text-sky-300 font-bold">
+                                        {pt.sellerUsername} gave:{' '}
+                                        {pt.sellerGaveGold > 0 ? `+${pt.sellerGaveGold}🪙 ` : ''}
+                                        {pt.sellerGaveBlue > 0 ? `+${pt.sellerGaveBlue}💎` : ''}
+                                      </div>
+                                      <div className="flex flex-wrap gap-1 mt-1">
+                                        {pt.sellerGaveItems.map((it, idx) => (
+                                          <span key={`${it.kind}-${it.id}-${idx}`} className="inline-flex items-center gap-1 px-1 py-0.5 rounded bg-black/50 border border-white/10">
+                                            {renderCatalogThumb(it.kind, it.id, 16)}
+                                            <span>{it.name}</span>
+                                          </span>
+                                        ))}
+                                        {pt.sellerGaveItems.length === 0 && !pt.sellerGaveGold && !pt.sellerGaveBlue && (
+                                          <span className="text-white/45">Nothing</span>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div className="bg-slate-950/70 rounded p-1.5">
+                                      <div className="text-emerald-300 font-bold">
+                                        {pt.buyerUsername} gave:{' '}
+                                        {pt.buyerGaveGold > 0 ? `+${pt.buyerGaveGold}🪙 ` : ''}
+                                        {pt.buyerGaveBlue > 0 ? `+${pt.buyerGaveBlue}💎` : ''}
+                                      </div>
+                                      <div className="flex flex-wrap gap-1 mt-1">
+                                        {pt.buyerGaveItems.map((it, idx) => (
+                                          <span key={`${it.kind}-${it.id}-${idx}`} className="inline-flex items-center gap-1 px-1 py-0.5 rounded bg-black/50 border border-white/10">
+                                            {renderCatalogThumb(it.kind, it.id, 16)}
+                                            <span>{it.name}</span>
+                                          </span>
+                                        ))}
+                                        {pt.buyerGaveItems.length === 0 && !pt.buyerGaveGold && !pt.buyerGaveBlue && (
+                                          <span className="text-white/45">Nothing</span>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             {/* Live Marketplace Offers + Spectate */}
             <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
               <div className="flex items-center justify-between">
@@ -4147,19 +4501,15 @@ export function AdminPanel({
                 />
               </div>
               <div>
-                <label className="text-slate-400">Rank</label>
+                <label className="text-slate-400">Rank (Password Popup)</label>
                 <select
                   value={editing.rank}
                   onChange={e => {
                     const nextRank = e.target.value as UserRank;
-                    setEditing({
-                      ...editing,
-                      rank: nextRank,
-                      adminPermissions: [...(DEFAULT_RANK_PERMISSION_PRESETS[nextRank] || [])],
-                    });
+                    openRankAccessPopup(editing, nextRank);
                   }}
                   disabled={!isMasterSession && !isSuperStaffRank(staffRank)}
-                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white disabled:opacity-60"
+                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-amber-500/50 text-white disabled:opacity-60"
                 >
                   {ALL_USER_RANKS.map(r => (
                     <option key={r.value} value={r.value}>
@@ -4208,61 +4558,165 @@ export function AdminPanel({
               </div>
             </div>
 
-            {editing.rank === 'owner' && (isMasterSession || isSuperStaffRank(staffRank)) && (
-              <div className="rounded-xl bg-amber-950/50 border border-amber-400/50 p-3 text-xs text-amber-200 font-bold">
-                👑 OWNER rank has full unrestricted access to every Admin Panel tab and all slash commands automatically.
+            {(isMasterSession || isSuperStaffRank(staffRank)) && (
+              <div className="rounded-xl bg-slate-950 border border-amber-400/50 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div>
+                  <div className="font-display font-bold text-amber-300 flex items-center gap-1.5">
+                    <Shield className="w-4 h-4" />
+                    <span>
+                      Current Access: {editing.rank.toUpperCase()} (
+                      {editing.rank === 'owner'
+                        ? 'Full Unrestricted Access'
+                        : `${(editing.adminPermissions || []).length} permission(s)`}
+                      )
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 mt-0.5">
+                    Changing rank or tabs/commands opens the protected popup and requires the Master Admin Password.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => openRankAccessPopup(editing)}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <KeyRound className="w-3.5 h-3.5" /> Customize Rank &amp; Access
+                </button>
               </div>
             )}
 
-            {editing.rank !== 'owner' && (isMasterSession || isSuperStaffRank(staffRank)) && (
-              <div className="rounded-xl bg-slate-950 border border-indigo-400/50 p-3 space-y-3 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-display font-bold text-indigo-300">
-                    🛡️ Custom Admin Panel Tabs &amp; Commands ({editing.rank.toUpperCase()})
-                  </span>
-                  <div className="flex flex-wrap gap-1 text-[10px]">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEditing({
-                          ...editing,
-                          adminPermissions: [...(DEFAULT_RANK_PERMISSION_PRESETS[editing.rank] || [])],
-                        })
-                      }
-                      className="px-2 py-0.5 rounded bg-sky-700 hover:bg-sky-600 font-bold cursor-pointer"
-                    >
-                      Preset ({editing.rank})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEditing({
-                          ...editing,
-                          adminPermissions: [...ALL_ADMIN_PERMISSION_KEYS],
-                        })
-                      }
-                      className="px-2 py-0.5 rounded bg-emerald-700 hover:bg-emerald-600 font-bold cursor-pointer"
-                    >
-                      All Perms
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setEditing({ ...editing, adminPermissions: [] })}
-                      className="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 font-bold cursor-pointer"
-                    >
-                      Clear
-                    </button>
-                  </div>
-                </div>
+            <div className="flex gap-2 pt-2">
+              <button onClick={savePlayerEdit} className="flex-1 py-2 rounded-xl bg-emerald-600 font-bold cursor-pointer">
+                Save Changes
+              </button>
+              <button onClick={() => setEditing(null)} className="flex-1 py-2 rounded-xl bg-slate-700 font-bold cursor-pointer">
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
+      {/* RANK & ADMIN ACCESS CONFIRMATION POPUP MODAL */}
+      {rankPopup && (
+        <div className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+          <form
+            onSubmit={submitRankAccessPopup}
+            className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto game-scroll bg-slate-900 border-2 border-amber-400 rounded-2xl p-4 sm:p-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Shield className="w-5 h-5 text-amber-400 shrink-0" />
+                  <h3 className="font-display text-xl font-bold text-amber-300">
+                    Rank &amp; Admin Access: {rankPopup.username}
+                  </h3>
+                  {typeof rankPopup.playerId === 'number' && (
+                    <span className="px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-num text-xs font-bold">
+                      {formatPlayerId(rankPopup.playerId)}
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs text-slate-300 mt-1 flex items-center gap-2 flex-wrap">
+                  <span>Changing rank / permissions:</span>
+                  <span className="px-2 py-0.5 rounded bg-slate-800 border border-slate-600 font-bold uppercase text-[11px]">
+                    {rankPopup.previousRank}
+                  </span>
+                  <span className="text-amber-300 font-bold">→</span>
+                  <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/60 font-bold uppercase text-[11px] text-amber-200">
+                    {rankPopup.rank}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRankPopup(null)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Target Rank Selector + Presets */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end bg-slate-950/80 border border-white/10 rounded-xl p-3 text-xs">
+              <div>
+                <label className="text-slate-300 font-bold block mb-1">Target Rank</label>
+                <select
+                  value={rankPopup.rank}
+                  onChange={e => {
+                    const nextRank = e.target.value as UserRank;
+                    setRankPopup(cur =>
+                      cur
+                        ? {
+                            ...cur,
+                            rank: nextRank,
+                            adminPermissions: [...(DEFAULT_RANK_PERMISSION_PRESETS[nextRank] || [])],
+                            error: '',
+                          }
+                        : null,
+                    );
+                  }}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-amber-500/50 text-white font-bold"
+                >
+                  {ALL_USER_RANKS.map(r => (
+                    <option key={r.value} value={r.value}>
+                      {r.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {rankPopup.rank !== 'owner' && (
+                <div className="flex flex-wrap gap-1.5 sm:justify-end">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRankPopup(cur =>
+                        cur
+                          ? {
+                              ...cur,
+                              adminPermissions: [...(DEFAULT_RANK_PERMISSION_PRESETS[cur.rank] || [])],
+                            }
+                          : null,
+                      )
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 font-bold cursor-pointer"
+                  >
+                    Preset ({rankPopup.rank})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRankPopup(cur => (cur ? { ...cur, adminPermissions: [...ALL_ADMIN_PERMISSION_KEYS] } : null))
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 font-bold cursor-pointer"
+                  >
+                    All Perms
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRankPopup(cur => (cur ? { ...cur, adminPermissions: [] } : null))}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 font-bold cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {rankPopup.rank === 'owner' ? (
+              <div className="rounded-xl bg-amber-950/60 border border-amber-400/60 p-3 text-xs text-amber-200 font-bold">
+                👑 OWNER rank grants full unrestricted access to every Admin Panel tab and all slash commands automatically.
+              </div>
+            ) : (
+              <div className="space-y-3 text-xs">
                 {/* 1. Admin Panel Tabs Access */}
-                <div className="space-y-1.5">
+                <div className="rounded-xl bg-slate-950/85 border border-amber-400/40 p-3 space-y-2">
                   <div className="text-[11px] font-display font-bold text-amber-300 uppercase tracking-wide">
-                    1. Admin Panel Tabs Access
+                    1. Admin Panel Tabs Access (choose what {rankPopup.username} can open)
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto game-scroll pr-1">
                     {ADMIN_PANEL_TAB_PERMISSIONS.map(tp => {
-                      const checked = (editing.adminPermissions || []).includes(tp.key);
+                      const checked = rankPopup.adminPermissions.includes(tp.key);
                       return (
                         <label
                           key={tp.key}
@@ -4276,16 +4730,19 @@ export function AdminPanel({
                             type="checkbox"
                             checked={checked}
                             onChange={e => {
-                              const cur = new Set(editing.adminPermissions || []);
-                              if (e.target.checked) {
-                                cur.add(tp.key);
-                                cur.add('admin_panel');
-                              } else {
-                                cur.delete(tp.key);
-                                const hasAnyTab = ADMIN_PANEL_TAB_PERMISSIONS.some(t => cur.has(t.key));
-                                if (!hasAnyTab) cur.delete('admin_panel');
-                              }
-                              setEditing({ ...editing, adminPermissions: Array.from(cur) });
+                              setRankPopup(cur => {
+                                if (!cur) return null;
+                                const next = new Set(cur.adminPermissions);
+                                if (e.target.checked) {
+                                  next.add(tp.key);
+                                  next.add('admin_panel');
+                                } else {
+                                  next.delete(tp.key);
+                                  const hasAnyTab = ADMIN_PANEL_TAB_PERMISSIONS.some(t => next.has(t.key));
+                                  if (!hasAnyTab) next.delete('admin_panel');
+                                }
+                                return { ...cur, adminPermissions: Array.from(next) };
+                              });
                             }}
                             className="mt-0.5 accent-amber-400"
                           />
@@ -4300,13 +4757,13 @@ export function AdminPanel({
                 </div>
 
                 {/* 2. Slash Commands & Moderation Powers */}
-                <div className="space-y-1.5">
+                <div className="rounded-xl bg-slate-950/85 border border-indigo-400/40 p-3 space-y-2">
                   <div className="text-[11px] font-display font-bold text-sky-300 uppercase tracking-wide">
                     2. Slash Commands &amp; Moderation Powers
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto game-scroll pr-1">
                     {ADMIN_COMMAND_PERMISSIONS.map(perm => {
-                      const checked = (editing.adminPermissions || []).includes(perm.key);
+                      const checked = rankPopup.adminPermissions.includes(perm.key);
                       return (
                         <label
                           key={perm.key}
@@ -4320,10 +4777,13 @@ export function AdminPanel({
                             type="checkbox"
                             checked={checked}
                             onChange={e => {
-                              const cur = new Set(editing.adminPermissions || []);
-                              if (e.target.checked) cur.add(perm.key);
-                              else cur.delete(perm.key);
-                              setEditing({ ...editing, adminPermissions: Array.from(cur) });
+                              setRankPopup(cur => {
+                                if (!cur) return null;
+                                const next = new Set(cur.adminPermissions);
+                                if (e.target.checked) next.add(perm.key);
+                                else next.delete(perm.key);
+                                return { ...cur, adminPermissions: Array.from(next) };
+                              });
                             }}
                             className="mt-0.5 accent-amber-400"
                           />
@@ -4339,15 +4799,52 @@ export function AdminPanel({
               </div>
             )}
 
-            <div className="flex gap-2 pt-2">
-              <button onClick={savePlayerEdit} className="flex-1 py-2 rounded-xl bg-emerald-600 font-bold cursor-pointer">
-                Save Changes
+            {/* Master Admin Panel Password Verification */}
+            <div className="rounded-xl bg-rose-950/35 border-2 border-rose-400/60 p-3.5 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-display font-bold text-rose-200">
+                <Lock className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>Master Admin Panel Password Required to Confirm</span>
+              </div>
+              <p className="text-[11px] text-slate-300">
+                Re-enter the Admin Panel login password to authorize this rank or access change.
+              </p>
+              <div className="relative">
+                <KeyRound className="w-4 h-4 text-amber-300 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="password"
+                  autoFocus
+                  autoComplete="current-password"
+                  value={rankPopup.passcode}
+                  onChange={e => setRankPopup(cur => (cur ? { ...cur, passcode: e.target.value, error: '' } : null))}
+                  placeholder="Enter Master Admin Panel password..."
+                  className="w-full pl-9 pr-3 py-2 rounded-lg bg-slate-950 border border-rose-400/50 text-white text-sm focus:outline-none focus:border-amber-400"
+                />
+              </div>
+              {rankPopup.error && (
+                <div className="text-xs font-bold text-rose-300 bg-rose-950/70 border border-rose-500/50 rounded-lg px-2.5 py-1.5">
+                  {rankPopup.error}
+                </div>
+              )}
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="submit"
+                disabled={Boolean(rankPopup.busy)}
+                className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-emerald-600 hover:from-amber-400 hover:to-emerald-500 text-slate-950 font-display font-extrabold text-sm cursor-pointer disabled:opacity-50"
+              >
+                {rankPopup.busy ? 'Verifying & Saving...' : 'Confirm & Save Rank Access'}
               </button>
-              <button onClick={() => setEditing(null)} className="flex-1 py-2 rounded-xl bg-slate-700 font-bold cursor-pointer">
+              <button
+                type="button"
+                onClick={() => setRankPopup(null)}
+                disabled={Boolean(rankPopup.busy)}
+                className="px-5 py-2.5 rounded-xl bg-slate-700 hover:bg-slate-600 font-bold text-sm cursor-pointer disabled:opacity-50"
+              >
                 Cancel
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
 

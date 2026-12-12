@@ -26,6 +26,7 @@ import {
   subscribeCatalog,
 } from '../data/catalog';
 import {
+  hasAnyCommandPermission,
   isStaffRank,
   type MarketplaceChatMessage,
   type MarketplaceOffer,
@@ -157,6 +158,7 @@ export function MarketplaceView({
   const [toast, setToast] = useState('');
   const [inspectTarget, setInspectTarget] = useState<string | null>(null);
   const [privacyBusy, setPrivacyBusy] = useState(false);
+  const canViewPlayerIds = isStaffRank(user.rank) || hasAnyCommandPermission(user);
 
   const [enabledCats, setEnabledCats] = useState<Record<OfferCategory, boolean>>({
     normal: true,
@@ -263,11 +265,12 @@ export function MarketplaceView({
       if (d?.reason) notify(d.reason);
     };
     const onOfferCompleted = (d: { withUsername?: string; itemName?: string }) => {
-      sound.buy();
+      sound.tradeComplete();
       setActiveOffer(null);
       notify(`Deal completed with ${d?.withUsername || 'trader'}! (${d?.itemName || 'Trade'})`);
     };
     const onMarketError = (d: { message?: string }) => {
+      sound.errorBuzz();
       notify(d?.message || 'Marketplace error');
     };
 
@@ -522,6 +525,7 @@ export function MarketplaceView({
                                 className="inline-flex items-center gap-1 hover:underline cursor-pointer"
                               >
                                 <SkinThumb skinId={offer.makerSkin} size={14} />
+                                <StaffRankBadge rank={offer.makerRank} compact />
                                 <span className="font-bold text-sky-300 truncate max-w-[90px]">{offer.makerUsername}</span>
                               </button>
                               {offer.makerGold > 0 && (
@@ -707,7 +711,7 @@ export function MarketplaceView({
                       <div className="min-w-0">
                         <div className="font-display font-bold text-sm truncate leading-tight flex items-center gap-1">
                           <span className="truncate">{tr.username}</span>
-                          {typeof tr.playerId === 'number' && (
+                          {canViewPlayerIds && typeof tr.playerId === 'number' && (
                             <span className="font-mono text-[10px] text-amber-300 shrink-0">
                               {formatPlayerId(tr.playerId)}
                             </span>
@@ -757,13 +761,7 @@ export function MarketplaceView({
                         </>
                       )}
 
-                      {tr.rank !== 'player' ? (
-                        <StaffRankBadge rank={tr.rank} compact />
-                      ) : (
-                        <span className="px-2 py-0.5 rounded border text-[10px] font-display font-extrabold uppercase shrink-0 bg-sky-500 border-slate-950 text-white">
-                          {skinTheme.badgeText}
-                        </span>
-                      )}
+                      <StaffRankBadge rank={tr.rank} compact />
                     </div>
                   </div>
                 );
@@ -787,20 +785,19 @@ export function MarketplaceView({
                     <button
                       type="button"
                       onClick={() => {
-                        copyPlayerIdToClipboard(m.playerId, m.username, msg => {
-                          setToast(msg);
-                          window.setTimeout(() => setToast(''), 2500);
-                        });
+                        if (canViewPlayerIds) {
+                          copyPlayerIdToClipboard(m.playerId, m.username, msg => {
+                            setToast(msg);
+                            window.setTimeout(() => setToast(''), 2500);
+                          });
+                        }
                         setInspectTarget(m.username);
                       }}
-                      title="Click to copy Player ID & Inspect"
+                      title={canViewPlayerIds ? 'Click to copy Player ID & Inspect' : `Inspect ${m.username}`}
                       className="inline-flex items-center gap-1 text-emerald-300 font-bold mr-1.5 hover:underline cursor-pointer"
                     >
                       <StaffRankBadge rank={m.rank} compact />
                       <span>{m.username}</span>
-                      {typeof m.playerId === 'number' && (
-                        <span className="text-[10px] text-slate-400">{formatPlayerId(m.playerId)}</span>
-                      )}
                       <span>:</span>
                     </button>
                     <span className="text-slate-100">{m.text}</span>
@@ -1401,17 +1398,19 @@ export function MarketplaceView({
                         <button
                           type="button"
                           onClick={() => {
-                            copyPlayerIdToClipboard(cm.playerId, cm.username, msg => {
-                              setToast(msg);
-                              window.setTimeout(() => setToast(''), 2500);
-                            });
+                            if (canViewPlayerIds || isSpectatingAdmin) {
+                              copyPlayerIdToClipboard(cm.playerId, cm.username, msg => {
+                                setToast(msg);
+                                window.setTimeout(() => setToast(''), 2500);
+                              });
+                            }
                             setInspectTarget(cm.username);
                           }}
-                          title="Click to copy Player ID & Inspect"
-                          className={`font-bold mr-1.5 hover:underline cursor-pointer ${cm.isAdmin ? 'text-rose-300' : 'text-sky-300'}`}
+                          title={canViewPlayerIds || isSpectatingAdmin ? 'Click to copy Player ID & Inspect' : `Inspect ${cm.username}`}
+                          className={`inline-flex items-center gap-1 font-bold mr-1.5 hover:underline cursor-pointer ${cm.isAdmin ? 'text-rose-300' : 'text-sky-300'}`}
                         >
-                          {cm.isAdmin ? `[STAFF] ${cm.username}` : cm.username}
-                          {typeof cm.playerId === 'number' ? ` ${formatPlayerId(cm.playerId)}` : ''}:
+                          <StaffRankBadge rank={cm.rank || (cm.isAdmin ? 'admin' : 'player')} compact />
+                          <span>{cm.username}:</span>
                         </button>
                       )}
                       <span>{cm.text}</span>

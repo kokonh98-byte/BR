@@ -46,7 +46,7 @@ export interface ServerMiniGameTableLike extends MiniGameTableState {
 
 export interface BotsStoreAdapter {
   ensureBotAccount(username: string, skin: string, defaultGold: number, defaultBlue: number): UserProfile;
-  userByUsername(username: string): { username: string; gold: number; blue: number; skin: string; equipped: UserProfile['equipped']; dog: UserProfile['dog']; rank: UserRank; level: number; isBot?: boolean } | null | undefined;
+  userByUsername(username: string): { playerId?: number; username: string; gold: number; blue: number; skin: string; equipped: UserProfile['equipped']; dog: UserProfile['dog']; rank: UserRank; level: number; isBot?: boolean } | null | undefined;
   getBotInventorySummary(username: string): {
     gold: number;
     blue: number;
@@ -943,7 +943,9 @@ export function createBotsEngine(deps: BotsEngineDeps) {
 
     const sideData: MiniGameSideState = {
       socketId: sid,
+      playerId: fresh?.playerId ?? botPub.playerId ?? null,
       username: botPub.username,
+      rank: fresh?.rank || 'player',
       skin: fresh?.skin || botPub.skin,
       equipped: fresh?.equipped || botPub.equipped,
       dog: fresh?.dog?.equipped || 'none',

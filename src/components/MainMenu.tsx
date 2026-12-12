@@ -334,13 +334,7 @@ export function MainMenu({
                   </div>
                 </div>
 
-                {user.rank !== 'player' ? (
-                  <StaffRankBadge rank={user.rank} />
-                ) : (
-                  <div className="px-2 py-1 rounded-lg bg-gradient-to-b from-amber-300 to-orange-500 border-2 border-slate-900 text-[10px] font-display font-bold text-white text-center leading-tight shadow uppercase shrink-0">
-                    {theme.badgeText}
-                  </div>
-                )}
+                <StaffRankBadge rank={user.rank} />
               </div>
 
               {user.bio && (

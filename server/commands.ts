@@ -12,14 +12,6 @@ import {
 } from '../src/types/game.ts';
 import { store } from './db.ts';
 
-export interface ActiveGiveawayDrop {
-  id: string;
-  item: { kind: string; id: string; name: string };
-  createdBy: string;
-  createdAt: number;
-  claimedBy?: string;
-}
-
 export interface CommandActor {
   username: string;
   rank: UserRank;
@@ -31,6 +23,7 @@ export interface CommandContext {
   actor: CommandActor;
   source: 'world' | 'market' | 'race' | 'minigame_public' | 'minigame_table' | 'admin_panel';
   worldRoomId?: string;
+  marketSectorId?: string;
   raceLobbyId?: string;
   miniGameTableId?: string;
   miniGameKind?: string;
@@ -43,6 +36,10 @@ export interface CommandActions {
   pushUserSync: (username: string, pubUser: UserProfile) => void;
   syncLiveWorld: (username: string) => void;
   forcePlayContext: (ctx: CommandContext) => { ok: boolean; message: string };
+  startRoomGiveawayChallenge: (
+    ctx: CommandContext,
+    item: { kind: string; id: string; name: string },
+  ) => { ok: boolean; message: string };
 }
 
 export interface CommandResult {
@@ -50,8 +47,6 @@ export interface CommandResult {
   ok: boolean;
   feedback: string;
 }
-
-let activeGiveawayDrop: ActiveGiveawayDrop | null = null;
 
 function tokenizeArgs(rest: string): string[] {
   const trimmed = rest.trim();
@@ -122,32 +117,11 @@ export function executeSlashCommand(
 
   const { cmd, rest } = parsed;
 
-  // Player-accessible giveaway claim command
   if (cmd === 'claim') {
-    if (!activeGiveawayDrop || activeGiveawayDrop.claimedBy) {
-      return {
-        handled: true,
-        ok: false,
-        feedback: 'No active giveaway drop right now. Wait for a Staff /gc drop!',
-      };
-    }
-    const drop = activeGiveawayDrop;
-    const res = store.grantItemToPlayer(ctx.actor.username, drop.item.kind, drop.item.id, 1);
-    if ('error' in res) {
-      return { handled: true, ok: false, feedback: res.error || 'Failed to claim giveaway.' };
-    }
-    drop.claimedBy = ctx.actor.username;
-    activeGiveawayDrop = null;
-    actions.pushUserSync(res.user.username, res.user);
-    actions.syncLiveWorld(res.user.username);
-    actions.broadcastAlert(
-      `🎁 ${res.user.username} (#${res.user.playerId}) claimed the /gc giveaway drop: ${drop.item.name}!`,
-      drop.createdBy,
-    );
     return {
       handled: true,
-      ok: true,
-      feedback: `🎉 You claimed ${drop.item.name}!`,
+      ok: false,
+      feedback: 'No /claim needed — solve the center-screen Math/English challenge popup and press Confirm!',
     };
   }
 
@@ -210,29 +184,23 @@ export function executeSlashCommand(
     if (!actorHasPerm(actor, 'gc')) {
       return { handled: true, ok: false, feedback: 'Permission denied: you do not have /gc permission.' };
     }
-    const query = rest.trim();
-    if (!query) {
-      return { handled: true, ok: false, feedback: 'Usage: /gc-<itemname> (e.g. /gc-crown or /gc-ember)' };
+    const rawQuery = rest.trim();
+    const cleanedQuery = rawQuery.replace(/^item[\s-]+/i, '').trim();
+    if (!rawQuery || /^item$/i.test(rawQuery) || !cleanedQuery) {
+      return { handled: true, ok: false, feedback: 'Usage: /gc-<itemname> or /gc-item-<itemname> (e.g. /gc-crown)' };
     }
-    const found = store.findCatalogItemByQuery(query);
+    const found = store.findCatalogItemByQuery(cleanedQuery) || store.findCatalogItemByQuery(rawQuery);
     if (!found) {
-      return { handled: true, ok: false, feedback: `Catalog item "${query}" not found.` };
+      return { handled: true, ok: false, feedback: `Catalog item "${cleanedQuery}" not found.` };
     }
-    activeGiveawayDrop = {
-      id: crypto.randomBytes(5).toString('hex'),
-      item: found,
-      createdBy: actor.username,
-      createdAt: Date.now(),
-    };
-    actions.broadcastAlert(
-      `🎁 GIFT DROP by ${actor.username}: Item "${found.name}"! Type /claim in chat first to win it!`,
-      actor.username,
-    );
-    store.recordAdminAudit('cmd.gc', actor.username, `Started /gc giveaway for ${found.kind}:${found.id}`);
+    const started = actions.startRoomGiveawayChallenge(ctx, found);
+    if (started.ok) {
+      store.recordAdminAudit('cmd.gc', actor.username, `Started room /gc challenge for ${found.kind}:${found.id} (${ctx.source})`);
+    }
     return {
       handled: true,
-      ok: true,
-      feedback: `🎁 Live giveaway started for "${found.name}" — players can type /claim to win!`,
+      ok: started.ok,
+      feedback: started.message,
     };
   }
 

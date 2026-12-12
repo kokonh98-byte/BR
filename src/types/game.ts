@@ -534,6 +534,7 @@ export interface TradeItemRef {
 
 export interface TradeSideOffer {
   username: string;
+  rank?: UserRank;
   items: TradeItemRef[];
   gold: number;
   blue: number;
@@ -1234,3 +1235,42 @@ export interface BallRaceLiveState {
   finishedAt?: number;
 }
 
+export interface GiveawayChallengePayload {
+  id: string;
+  roomKey: string;
+  roomLabel: string;
+  category: 'math' | 'english';
+  categoryLabel: string;
+  prompt: string;
+  hint?: string;
+  item: { kind: string; id: string; name: string };
+  createdBy: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface TradeReputationPromptPayload {
+  promptId: string;
+  partnerUsername: string;
+  partnerSkin: string;
+  partnerRank: UserRank;
+  totalTrades: number;
+  totalItemsTraded: number;
+  expiresAt: number;
+}
+
+export interface TradeReputationReview {
+  id: string;
+  reporterUsername: string;
+  targetUsername: string;
+  vote: 'trust' | 'scam';
+  reason: string;
+  totalTradesBetween: number;
+  totalItemsBetween: number;
+  status: 'pending' | 'approved_trust' | 'approved_scam' | 'penalized_reporter' | 'rejected';
+  createdAt: number;
+  reviewedBy?: string;
+  reviewedAt?: number;
+  adminNote?: string;
+  pairTrades?: TradeLogEntry[];
+}

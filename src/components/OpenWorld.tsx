@@ -188,6 +188,7 @@ export function OpenWorld({
   const roomMeta = useMemo(() => getRoomMeta(roomId), [roomId]);
   const dims = useMemo(() => getRoomDimensions(roomId), [roomId]);
   const activeSeats = roomMeta.theme === 'casino' ? CASINO_SEATS : MARKET_SEATS;
+  const canViewPlayerIds = isStaffRank(user.rank) || hasAnyCommandPermission(user);
 
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [players, setPlayers] = useState<Record<string, WorldPlayerState>>({});
@@ -770,6 +771,7 @@ export function OpenWorld({
     };
 
     const onWheelSpin = (d: WheelSpinBroadcast) => {
+      sound.wheelSpin();
       const now = Date.now();
       setLiveWheel(d);
       setCasinoBanner({
@@ -795,6 +797,10 @@ export function OpenWorld({
     };
 
     const onSlotsSpin = (d: SlotsSpinBroadcast) => {
+      sound.diceRoll();
+      if (d.wonItem || d.winBlue > 0 || d.winGold > 0) {
+        window.setTimeout(() => sound.coin(d.winBlue > 0 || Boolean(d.wonItem)), d.durationMs || 1200);
+      }
       const now = Date.now();
       setLiveSlots(d);
       const winText = d.wonItem
@@ -815,14 +821,28 @@ export function OpenWorld({
     };
 
     const onDiceRoll = (d: DiceRollBroadcast) => {
+      sound.diceRoll();
+      if (d.won) {
+        window.setTimeout(() => sound.coin(d.currency === 'blue'), Math.min(950, d.durationMs || 950));
+      }
       diceAnimRef.current = { startedAt: Date.now(), durationMs: d.durationMs || 1100 };
     };
 
     const onRouletteSpin = (d: RouletteSpinBroadcast) => {
+      sound.wheelSpin();
+      if (d.won) {
+        window.setTimeout(() => sound.coin(true), Math.min(1150, d.durationMs || 1150));
+      }
       rouletteAnimRef.current = { startedAt: Date.now(), durationMs: d.durationMs || 1300 };
     };
 
     const onMiniRaceSync = (d: BallRaceLiveState) => {
+      const prevStatus = ballRaceRef.current?.status;
+      if (d.status === 'racing' && prevStatus !== 'racing') {
+        sound.ballRaceStart();
+      } else if (d.status === 'finished' && prevStatus === 'racing') {
+        sound.roundEnd();
+      }
       ballRaceRef.current = d;
       setBallRaceState(d);
     };
@@ -2042,20 +2062,21 @@ export function OpenWorld({
                     <button
                       type="button"
                       onClick={() => {
-                        copyPlayerIdToClipboard(targetId, m.username, flash);
+                        if (canViewPlayerIds) {
+                          copyPlayerIdToClipboard(targetId, m.username, flash);
+                        }
                         if (matchedPlayer && matchedPlayer.id !== socket?.id) {
                           setSelectedPlayer(matchedPlayer);
                         }
                       }}
-                      title="Click to copy ID / open player actions"
+                      title={canViewPlayerIds ? 'Click to copy ID / open player actions' : 'Open player actions'}
                       className={`inline-flex items-center gap-1 font-bold hover:underline cursor-pointer ${
                         m.channel === 'table' ? 'text-sky-300' : 'text-amber-200'
                       }`}
                     >
                       <span>[{m.channel === 'table' ? 'Table' : 'Plaza'}]</span>
-                      <StaffRankBadge rank={m.rank} />
+                      <StaffRankBadge rank={m.rank} compact />
                       <span>{m.username}</span>
-                      {targetId ? <span className="text-sky-300 font-num text-[10px]">#{targetId}</span> : null}
                       <span>:</span>
                     </button>{' '}
                     <span className="text-slate-100">{m.text}</span>
@@ -2257,14 +2278,16 @@ export function OpenWorld({
                   <StaffRankBadge rank={selectedPlayer.rank} />
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap mt-0.5 text-[10px] font-bold">
-                  <button
-                    type="button"
-                    onClick={() => copyPlayerIdToClipboard(selectedPlayer.playerId, selectedPlayer.username, flash)}
-                    className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-num cursor-pointer"
-                    title="Click to copy Player ID"
-                  >
-                    ID: {formatPlayerId(selectedPlayer.playerId)} 📋
-                  </button>
+                  {(canViewPlayerIds || selectedPlayer.username === user.username) && (
+                    <button
+                      type="button"
+                      onClick={() => copyPlayerIdToClipboard(selectedPlayer.playerId, selectedPlayer.username, flash)}
+                      className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-num cursor-pointer"
+                      title="Click to copy Player ID"
+                    >
+                      ID: {formatPlayerId(selectedPlayer.playerId)} 📋
+                    </button>
+                  )}
                   <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 font-num">
                     🛡️ {selectedPlayer.trustPoints ?? 0}
                   </span>
@@ -2306,7 +2329,14 @@ export function OpenWorld({
             <div className="pt-2 border-t border-white/15 space-y-2 text-[11px]">
               <div className="flex items-center justify-between text-amber-300 font-display font-bold uppercase tracking-wide">
                 <span>⚡ Staff Controls</span>
-                <span className="text-[10px] text-slate-400 normal-case">#{selectedPlayer.playerId || '?'}</span>
+                <button
+                  type="button"
+                  onClick={() => copyPlayerIdToClipboard(selectedPlayer.playerId, selectedPlayer.username, flash)}
+                  className="text-[10px] text-sky-300 hover:underline normal-case cursor-pointer"
+                  title="Click to copy Player ID"
+                >
+                  #{selectedPlayer.playerId || '?'} 📋
+                </button>
               </div>
 
               <div className="grid grid-cols-4 gap-1">
@@ -2765,16 +2795,18 @@ export function OpenWorld({
             <div className="flex items-center gap-3 mb-3">
               <SkinThumb skinId={inspectPlayer.skin} size={56} />
               <div className="text-xs space-y-1">
-                <div>
-                  Player ID:{' '}
-                  <button
-                    type="button"
-                    onClick={() => copyPlayerIdToClipboard(inspectPlayer.playerId, inspectPlayer.username, flash)}
-                    className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-num font-bold cursor-pointer"
-                  >
-                    {formatPlayerId(inspectPlayer.playerId)} 📋
-                  </button>
-                </div>
+                {(canViewPlayerIds || inspectPlayer.username === user.username) && (
+                  <div>
+                    Player ID:{' '}
+                    <button
+                      type="button"
+                      onClick={() => copyPlayerIdToClipboard(inspectPlayer.playerId, inspectPlayer.username, flash)}
+                      className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-num font-bold cursor-pointer"
+                    >
+                      {formatPlayerId(inspectPlayer.playerId)} 📋
+                    </button>
+                  </div>
+                )}
                 <div>
                   Skin: <span className="text-sky-300 font-bold">{inspectPlayer.skin}</span>
                 </div>

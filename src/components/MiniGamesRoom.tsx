@@ -28,6 +28,7 @@ import {
   getUserOwnedTradeableItems,
 } from '../data/catalog';
 import {
+  hasAnyCommandPermission,
   isStaffRank,
   isVipOrAboveRank,
   type MiniGameChatMessage,
@@ -52,7 +53,7 @@ import {
   TicTacToeBoard,
 } from './MiniGameBoards';
 import { PlayerInspectorModal } from './PlayerInspectorModal';
-import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
+import { StaffRankBadge, copyPlayerIdToClipboard } from './RankBadge';
 
 interface MiniGamesRoomProps {
   user: UserProfile;
@@ -119,6 +120,7 @@ export function MiniGamesRoom({
 }: MiniGamesRoomProps) {
   const [gameKind, setGameKind] = useState<MiniGameKind>(initialGameKind);
   const [tables, setTables] = useState<MiniGameTableSummary[]>([]);
+  const canViewPlayerIds = isStaffRank(user.rank) || hasAnyCommandPermission(user);
   const [plazaPlayers, setPlazaPlayers] = useState<MiniGamePlazaPlayer[]>([]);
   const [roomChat, setRoomChat] = useState<MiniGameChatMessage[]>([]);
   const [roomChatInput, setRoomChatInput] = useState('');
@@ -227,7 +229,12 @@ export function MiniGamesRoom({
       setRoomChat(prev => [...prev.slice(-49), msg]);
     };
     const onTableSync = (tbl: MiniGameTableState) => {
-      setActiveTable(tbl);
+      setActiveTable(prev => {
+        if (prev && prev.tableId === tbl.tableId && prev.status !== 'playing' && tbl.status === 'playing' && !tbl.flipping) {
+          sound.countdown(true);
+        }
+        return tbl;
+      });
       if (tbl.flipping && !wasFlippingRef.current) {
         sound.coinFlip();
       }
@@ -279,6 +286,7 @@ export function MiniGamesRoom({
       window.setTimeout(() => setBannerMsg(cur => (cur === txt ? '' : cur)), 5500);
     };
     const onErr = (d: { message?: string }) => {
+      sound.errorBuzz();
       if (d?.message) flashError(d.message);
     };
 
@@ -595,7 +603,7 @@ export function MiniGamesRoom({
             vip: '#fbbf24',
           };
           const prefix = rankLabelMap[pl.rank || 'player'] || '[STAFF]';
-          const tag = `${prefix} ${pl.username}${pl.playerId ? ` #${pl.playerId}` : ''}`;
+          const tag = `${prefix} ${pl.username}`;
           flyCtx.font = 'bold 11px sans-serif';
           const tw = flyCtx.measureText(tag).width + 12;
           const tagY = sy - 80;
@@ -658,7 +666,7 @@ export function MiniGamesRoom({
             vip: '#fbbf24',
           };
           const staffLabel = rankLabelMap[pl.rank || 'player'] || '';
-          const tag = `${staffLabel}${pl.username}${pl.playerId ? ` #${pl.playerId}` : ''}`;
+          const tag = `${staffLabel}${pl.username}`;
           ctx.font = 'bold 11px sans-serif';
           const tw = ctx.measureText(tag).width + 12;
           const tagY = footY - 80;
@@ -763,7 +771,7 @@ export function MiniGamesRoom({
       if (lx >= hb.x1 && lx <= hb.x2 && ly >= hb.y1 && ly <= hb.y2) {
         sound.click();
         const found = plazaPlayersRef.current.find(p => p.username === hb.username);
-        if (found?.playerId) {
+        if (canViewPlayerIds && found?.playerId) {
           copyPlayerIdToClipboard(found.playerId, found.username, msg => {
             setBannerMsg(msg);
             window.setTimeout(() => setBannerMsg(''), 2400);
@@ -854,12 +862,8 @@ export function MiniGamesRoom({
               )}
             </div>
             <div className="font-display text-sm font-bold text-white truncate max-w-full flex items-center justify-center gap-1">
+              <StaffRankBadge rank={side.rank} compact />
               <span className="truncate">{side.username}</span>
-              {typeof side.playerId === 'number' && (
-                <span className="font-mono text-[10px] text-amber-300 bg-slate-950/75 px-1 py-0.5 rounded border border-white/10">
-                  {formatPlayerId(side.playerId)}
-                </span>
-              )}
               {isMe && <span className="text-[11px] text-amber-300">(You)</span>}
             </div>
           </button>
@@ -1225,20 +1229,19 @@ export function MiniGamesRoom({
                         <button
                           type="button"
                           onClick={() => {
-                            copyPlayerIdToClipboard(m.playerId, m.username, msg => {
-                              setBannerMsg(msg);
-                              window.setTimeout(() => setBannerMsg(''), 2400);
-                            });
+                            if (canViewPlayerIds) {
+                              copyPlayerIdToClipboard(m.playerId, m.username, msg => {
+                                setBannerMsg(msg);
+                                window.setTimeout(() => setBannerMsg(''), 2400);
+                              });
+                            }
                             setInspectTarget(m.username);
                           }}
-                          title="Click to copy Player ID & Inspect"
+                          title={canViewPlayerIds ? 'Click to copy Player ID & Inspect' : `Inspect ${m.username}`}
                           className="inline-flex items-center gap-1 font-bold text-amber-300 mr-1.5 hover:underline cursor-pointer"
                         >
                           <StaffRankBadge rank={m.rank} compact />
                           <span>{m.username}</span>
-                          {typeof m.playerId === 'number' && (
-                            <span className="font-mono text-[10px] text-slate-300">{formatPlayerId(m.playerId)}</span>
-                          )}
                           <span>:</span>
                         </button>
                       )}
@@ -1730,20 +1733,19 @@ export function MiniGamesRoom({
                       <button
                         type="button"
                         onClick={() => {
-                          copyPlayerIdToClipboard(m.playerId, m.username, msg => {
-                            setBannerMsg(msg);
-                            window.setTimeout(() => setBannerMsg(''), 2400);
-                          });
+                          if (canViewPlayerIds) {
+                            copyPlayerIdToClipboard(m.playerId, m.username, msg => {
+                              setBannerMsg(msg);
+                              window.setTimeout(() => setBannerMsg(''), 2400);
+                            });
+                          }
                           setInspectTarget(m.username);
                         }}
-                        title="Click to copy Player ID & Inspect"
+                        title={canViewPlayerIds ? 'Click to copy Player ID & Inspect' : `Inspect ${m.username}`}
                         className="inline-flex items-center gap-1 font-bold text-amber-300 mr-1.5 hover:underline cursor-pointer"
                       >
                         <StaffRankBadge rank={m.rank} compact />
                         <span>{m.username}</span>
-                        {typeof m.playerId === 'number' && (
-                          <span className="font-mono text-[10px] text-slate-300">{formatPlayerId(m.playerId)}</span>
-                        )}
                         <span>:</span>
                       </button>
                     )}

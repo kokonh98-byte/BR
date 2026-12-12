@@ -22,17 +22,19 @@ import {
 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import { POWERUP_INFO, getEquippedBonuses, getItemCount, getUserOwnedTradeableItems } from '../data/catalog';
-import type {
-  CustomLevelData,
-  EquippedOutfit,
-  FriendStatusEntry,
-  OpponentRunner,
-  PowerUpKey,
-  RaceChatMessage,
-  RaceLobbyId,
-  RaceWagerState,
-  TradeItemRef,
-  UserProfile,
+import {
+  hasAnyCommandPermission,
+  isStaffRank,
+  type CustomLevelData,
+  type EquippedOutfit,
+  type FriendStatusEntry,
+  type OpponentRunner,
+  type PowerUpKey,
+  type RaceChatMessage,
+  type RaceLobbyId,
+  type RaceWagerState,
+  type TradeItemRef,
+  type UserProfile,
 } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { drawRunnerCharacter } from '../utils/drawCharacter';
@@ -40,7 +42,7 @@ import { drawScenery } from '../utils/drawScenery';
 import { sound } from '../utils/sound';
 import { CharacterPreview } from './CharacterPreview';
 import { ItemVisualTile } from './ItemVisualTile';
-import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
+import { StaffRankBadge, copyPlayerIdToClipboard } from './RankBadge';
 
 interface GameCanvasProps {
   mode: 'single' | 'multi';
@@ -352,6 +354,7 @@ export function GameCanvas({
   onExit,
 }: GameCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canViewPlayerIds = isStaffRank(user.rank) || hasAnyCommandPermission(user);
   const [phase, setPhase] = useState<GamePhase>(mode === 'multi' ? 'lobby' : 'countdown');
   const [countdownNum, setCountdownNum] = useState(3);
   const [hud, setHud] = useState({ score: 0, coins: 0, speedPct: 12, jumps: 0, boxjumps: 0, combo: 0 });
@@ -2552,21 +2555,20 @@ export function GameCanvas({
                               <button
                                 type="button"
                                 onClick={() => {
+                                  if (!canViewPlayerIds) return;
                                   sound.click();
                                   copyPlayerIdToClipboard(p.playerId, p.username, msg => {
                                     setCopyToast(msg);
                                     window.setTimeout(() => setCopyToast(''), 2200);
                                   });
                                 }}
-                                title="Click to copy Player ID"
-                                className="font-display font-bold text-sm truncate flex items-center gap-1 text-left hover:underline cursor-pointer"
+                                title={canViewPlayerIds ? 'Click to copy Player ID' : p.username}
+                                className={`font-display font-bold text-sm truncate flex items-center gap-1 text-left ${
+                                  canViewPlayerIds ? 'hover:underline cursor-pointer' : 'cursor-default'
+                                }`}
                               >
+                                <StaffRankBadge rank={p.rank} compact />
                                 <span className="truncate">{p.username}</span>
-                                {typeof p.playerId === 'number' && (
-                                  <span className="font-mono text-[10px] text-amber-300 shrink-0">
-                                    {formatPlayerId(p.playerId)}
-                                  </span>
-                                )}
                                 {isMe && <span className="text-[10px] text-sky-300">(You)</span>}
                               </button>
                               <div className="flex items-center gap-1 text-[10px]">
@@ -2739,22 +2741,20 @@ export function GameCanvas({
                             <button
                               type="button"
                               onClick={() => {
+                                if (!canViewPlayerIds) return;
                                 sound.click();
                                 copyPlayerIdToClipboard(m.playerId, m.username, msg => {
                                   setCopyToast(msg);
                                   window.setTimeout(() => setCopyToast(''), 2200);
                                 });
                               }}
-                              title="Click to copy Player ID"
-                              className="inline-flex items-center gap-1 font-bold text-sky-300 mr-1.5 hover:underline cursor-pointer"
+                              title={canViewPlayerIds ? 'Click to copy Player ID' : m.username}
+                              className={`inline-flex items-center gap-1 font-bold text-sky-300 mr-1.5 ${
+                                canViewPlayerIds ? 'hover:underline cursor-pointer' : 'cursor-default'
+                              }`}
                             >
                               <StaffRankBadge rank={m.rank} compact />
                               <span>{m.username}</span>
-                              {typeof m.playerId === 'number' && (
-                                <span className="font-mono text-[10px] text-slate-400">
-                                  {formatPlayerId(m.playerId)}
-                                </span>
-                              )}
                               <span>:</span>
                             </button>
                           )}

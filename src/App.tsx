@@ -8,6 +8,7 @@ import { DailyQuestsModal } from './components/DailyQuestsModal';
 import { FeatureModals } from './components/FeatureModals';
 import { FriendsModal } from './components/FriendsModal';
 import { GameCanvas } from './components/GameCanvas';
+import { GiveawayChallengeModal } from './components/GiveawayChallengeModal';
 import { GlobalLeaderboardModal } from './components/GlobalLeaderboardModal';
 import { InventoryScreen } from './components/InventoryScreen';
 import { LevelBrowser } from './components/LevelBrowser';
@@ -22,21 +23,26 @@ import { LandscapePromptBanner, OfflineIndicator } from './components/PWAControl
 import { ShopModal } from './components/ShopModal';
 import { SingleplayerModal } from './components/SingleplayerModal';
 import { TradeModal } from './components/TradeModal';
+import { TradeReputationPromptModal } from './components/TradeReputationPromptModal';
 import { applyCatalogState, subscribeCatalog } from './data/catalog';
-import type {
-  ActiveTradeSession,
-  CatalogSyncPayload,
-  CustomLevelData,
-  FriendRequestEntry,
-  FriendStatusEntry,
-  MarketplaceSectorId,
-  MiniGameInvitePayload,
-  MiniGameKind,
-  OpenWorldRoomId,
-  PrivateRaceInvitePayload,
-  RaceLobbyId,
-  TradeItemRef,
-  UserProfile,
+import {
+  hasAnyCommandPermission,
+  isStaffRank,
+  type ActiveTradeSession,
+  type CatalogSyncPayload,
+  type CustomLevelData,
+  type FriendRequestEntry,
+  type FriendStatusEntry,
+  type GiveawayChallengePayload,
+  type MarketplaceSectorId,
+  type MiniGameInvitePayload,
+  type MiniGameKind,
+  type OpenWorldRoomId,
+  type PrivateRaceInvitePayload,
+  type RaceLobbyId,
+  type TradeItemRef,
+  type TradeReputationPromptPayload,
+  type UserProfile,
 } from './types/game';
 import { apiFetch, SERVER_BASE } from './utils/api';
 import { sound } from './utils/sound';
@@ -125,6 +131,15 @@ export default function App() {
   const [incomingRaceInvite, setIncomingRaceInvite] = useState<PrivateRaceInvitePayload | null>(null);
   const [incomingMiniInvite, setIncomingMiniInvite] = useState<MiniGameInvitePayload | null>(null);
 
+  // Room-scoped /gc-item challenge modal & post-trade Trust/Scam prompt modal
+  const [activeGiveaway, setActiveGiveaway] = useState<GiveawayChallengePayload | null>(null);
+  const [giveawayError, setGiveawayError] = useState('');
+  const [giveawaySubmitting, setGiveawaySubmitting] = useState(false);
+
+  const [activeRepPrompt, setActiveRepPrompt] = useState<TradeReputationPromptPayload | null>(null);
+  const [repSubmitting, setRepSubmitting] = useState(false);
+  const [repError, setRepError] = useState('');
+
   const friendBadgeTimerRef = useRef<number | null>(null);
   const lastFriendFetchAtRef = useRef(0);
 
@@ -203,6 +218,29 @@ export default function App() {
   showToastRef.current = showToast;
   const refreshFriendBadgesRef = useRef(refreshFriendBadges);
   refreshFriendBadgesRef.current = refreshFriendBadges;
+  const userRef = useRef(user);
+  userRef.current = user;
+
+  // Dismiss room-scoped giveaway modal whenever player switches room or leaves room screen
+  useEffect(() => {
+    const activeRoomKey =
+      screen === 'world'
+        ? `world:${worldRoomId}`
+        : screen === 'marketplace'
+          ? `market:${marketSectorId}`
+          : screen === 'multi'
+            ? `race:${raceLobbyId}`
+            : screen === 'minigames'
+              ? `minigame:room:${miniGameKind}`
+              : 'menu';
+    setActiveGiveaway(prev => {
+      if (!prev) return null;
+      if (prev.roomKey === 'global') return prev;
+      return prev.roomKey === activeRoomKey ? prev : null;
+    });
+    setGiveawayError('');
+    setGiveawaySubmitting(false);
+  }, [screen, worldRoomId, marketSectorId, raceLobbyId, miniGameKind]);
 
   useEffect(() => {
     if (!token) {
@@ -324,7 +362,7 @@ export default function App() {
       setActiveTrade(session);
     });
     s.on('trade:completed', (d: { withUsername: string }) => {
-      sound.buy();
+      sound.tradeComplete();
       setActiveTrade(null);
       setIncomingTrade(null);
       showToastRef.current(`Trade completed with ${d.withUsername}!`);
@@ -336,6 +374,41 @@ export default function App() {
     });
     s.on('trade:error', (d: { message: string }) => {
       showToastRef.current(d.message || 'Trade error');
+    });
+
+    // Room-scoped /gc giveaway challenge & post-trade reputation review prompts
+    s.on('giveaway:challenge', (payload: GiveawayChallengePayload) => {
+      setGiveawayError('');
+      setGiveawaySubmitting(false);
+      setActiveGiveaway(payload);
+    });
+    s.on('giveaway:wrong', (d: { challengeId?: string; message?: string }) => {
+      sound.errorBuzz();
+      setGiveawaySubmitting(false);
+      setGiveawayError(d?.message || 'Incorrect answer — try again!');
+    });
+    s.on(
+      'giveaway:closed',
+      (d: { challengeId?: string; winnerUsername?: string; itemName?: string; expired?: boolean }) => {
+        setGiveawaySubmitting(false);
+        setGiveawayError('');
+        setActiveGiveaway(prev => (!prev || !d?.challengeId || prev.id === d.challengeId ? null : prev));
+        if (!d?.expired && d?.winnerUsername) {
+          const isMe = d.winnerUsername.toLowerCase() === (userRef.current?.username || '').toLowerCase();
+          if (isMe) {
+            sound.victory();
+            showToastRef.current(`🎉 You solved it first and won "${d.itemName || 'Reward'}"!`);
+          } else {
+            showToastRef.current(`🎁 ${d.winnerUsername} solved the challenge & won "${d.itemName || 'Reward'}"!`);
+          }
+        }
+      },
+    );
+    s.on('trade:reputation_prompt', (payload: TradeReputationPromptPayload) => {
+      sound.challengeAlert();
+      setRepError('');
+      setRepSubmitting(false);
+      setActiveRepPrompt(payload);
     });
 
     setSocket(s);
@@ -409,11 +482,34 @@ export default function App() {
     setIncomingTrade(null);
     setIncomingRaceInvite(null);
     setIncomingMiniInvite(null);
+    setActiveGiveaway(null);
+    setActiveRepPrompt(null);
     setSpamMuteAlert(null);
     setAdminSession(null);
     setToken(null);
     setUser(null);
     setScreen('auth');
+  }
+
+  async function handleSubmitReputationVote(promptId: string, vote: 'trust' | 'scam', reason: string) {
+    if (!token) return;
+    setRepSubmitting(true);
+    setRepError('');
+    try {
+      await apiFetch('/api/trade/reputation-vote', {
+        method: 'POST',
+        token,
+        body: { promptId, vote, reason },
+      });
+      sound.buy();
+      setActiveRepPrompt(null);
+      showToast('Submitted to Admin Panel for trade review!');
+    } catch (e) {
+      sound.errorBuzz();
+      setRepError(e instanceof Error ? e.message : 'Failed to submit review');
+    } finally {
+      setRepSubmitting(false);
+    }
   }
 
   const handleConsumedOpenWager = useCallback(() => {
@@ -721,6 +817,7 @@ export default function App() {
           token={token}
           socket={socket}
           currentUsername={user.username}
+          canViewPlayerIds={isStaffRank(user.rank) || hasAnyCommandPermission(user)}
           onInviteToPrivateRace={targetUsername => {
             socket?.emit('race:private_invite', { targetUsername });
           }}
@@ -938,6 +1035,42 @@ export default function App() {
             </button>
           </div>
         </div>
+      )}
+
+      {/* ROOM-SCOPED /GC CHALLENGE MODAL */}
+      {activeGiveaway && (
+        <GiveawayChallengeModal
+          challenge={activeGiveaway}
+          errorText={giveawayError}
+          submitting={giveawaySubmitting}
+          onSubmitAnswer={(challengeId, answer) => {
+            if (!socket) return;
+            setGiveawayError('');
+            setGiveawaySubmitting(true);
+            socket.emit('giveaway:submit_answer', { challengeId, answer });
+          }}
+          onDismiss={() => {
+            setActiveGiveaway(null);
+            setGiveawayError('');
+            setGiveawaySubmitting(false);
+          }}
+        />
+      )}
+
+      {/* POST-TRADE TRUST / SCAM PROMPT (>10 ITEMS OR TRADES) */}
+      {activeRepPrompt && (
+        <TradeReputationPromptModal
+          prompt={activeRepPrompt}
+          submitting={repSubmitting}
+          errorText={repError}
+          onSubmitVote={(promptId, vote, reason) => {
+            void handleSubmitReputationVote(promptId, vote, reason);
+          }}
+          onDismiss={() => {
+            setActiveRepPrompt(null);
+            setRepError('');
+          }}
+        />
       )}
 
       {announcement && (

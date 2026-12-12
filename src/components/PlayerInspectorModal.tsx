@@ -214,20 +214,23 @@ export function PlayerInspectorModal({
                   <div>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-display text-xl font-bold truncate">{profile.username}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          sound.click();
-                          copyPlayerIdToClipboard(profile.playerId, profile.username);
-                          setCopiedId(true);
-                          window.setTimeout(() => setCopiedId(false), 1800);
-                        }}
-                        title="Copy Player ID"
-                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900 border border-amber-400/45 text-amber-300 font-mono text-[10px] font-bold hover:bg-slate-800 cursor-pointer"
-                      >
-                        <span>{formatPlayerId(profile.playerId)}</span>
-                        {copiedId ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                      </button>
+                      {(profile.username === currentUsername ||
+                        (currentUser && (isStaffRank(currentUser.rank) || hasAnyCommandPermission(currentUser)))) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            sound.click();
+                            copyPlayerIdToClipboard(profile.playerId, profile.username);
+                            setCopiedId(true);
+                            window.setTimeout(() => setCopiedId(false), 1800);
+                          }}
+                          title="Copy Player ID"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-900 border border-amber-400/45 text-amber-300 font-mono text-[10px] font-bold hover:bg-slate-800 cursor-pointer"
+                        >
+                          <span>{formatPlayerId(profile.playerId)}</span>
+                          {copiedId ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                        </button>
+                      )}
                       <StaffRankBadge rank={profile.rank} />
                       <span
                         className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${

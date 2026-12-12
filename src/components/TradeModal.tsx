@@ -19,6 +19,7 @@ import type {
 import { getRarityMeta } from '../utils/rarity';
 import { sound } from '../utils/sound';
 import { ItemThumb, SkinThumb } from './CharacterPreview';
+import { StaffRankBadge } from './RankBadge';
 
 interface TradeModalProps {
   user: UserProfile;
@@ -214,8 +215,9 @@ export function TradeModal({
               }`}
             >
               <div className="flex items-center justify-between mb-2.5">
-                <div className="font-display text-base font-bold text-sky-300">
-                  Your Offer ({myOffer.username})
+                <div className="font-display text-base font-bold text-sky-300 flex items-center gap-1.5 flex-wrap">
+                  <span>Your Offer ({myOffer.username})</span>
+                  <StaffRankBadge rank={myOffer.rank || user.rank} compact />
                 </div>
                 <span
                   className={`text-xs font-bold px-2.5 py-0.5 rounded-md ${
@@ -315,8 +317,9 @@ export function TradeModal({
               }`}
             >
               <div className="flex items-center justify-between mb-2.5">
-                <div className="font-display text-base font-bold text-amber-300">
-                  {partnerOffer.username}’s Offer
+                <div className="font-display text-base font-bold text-amber-300 flex items-center gap-1.5 flex-wrap">
+                  <span>{partnerOffer.username}’s Offer</span>
+                  <StaffRankBadge rank={partnerOffer.rank} compact />
                 </div>
                 <span
                   className={`text-xs font-bold px-2.5 py-0.5 rounded-md ${

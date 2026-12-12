@@ -35,6 +35,7 @@ interface FriendsModalProps {
   token: string;
   socket: Socket | null;
   currentUsername: string;
+  canViewPlayerIds?: boolean;
   onInviteToPrivateRace: (username: string) => void;
   onCreatePrivateLobby: () => void;
   onFriendsCountChange?: (onlineCount: number, reqCount: number) => void;
@@ -57,6 +58,7 @@ export function FriendsModal({
   token,
   socket,
   currentUsername,
+  canViewPlayerIds = false,
   onInviteToPrivateRace,
   onCreatePrivateLobby,
   onFriendsCountChange,
@@ -405,7 +407,7 @@ export function FriendsModal({
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5">
                           <span className="font-display font-bold text-sm truncate">{f.username}</span>
-                          {typeof f.playerId === 'number' && (
+                          {canViewPlayerIds && typeof f.playerId === 'number' && (
                             <span className="font-mono text-[10px] text-amber-300 shrink-0">
                               {formatPlayerId(f.playerId)}
                             </span>

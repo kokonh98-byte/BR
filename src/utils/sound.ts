@@ -149,6 +149,57 @@ class ArcadeAudio {
     setTimeout(() => this.tone(659, 784, 0.14, 'triangle', 0.12), 80);
   }
 
+  boardPlace() {
+    this.tone(440, 660, 0.065, 'triangle', 0.1);
+  }
+
+  boxCapture() {
+    this.tone(660, 880, 0.09, 'triangle', 0.12);
+    setTimeout(() => this.tone(990, 1320, 0.12, 'sine', 0.12), 65);
+  }
+
+  millRemove() {
+    this.tone(360, 160, 0.14, 'sawtooth', 0.09);
+    setTimeout(() => this.tone(520, 780, 0.12, 'triangle', 0.1), 70);
+  }
+
+  rpsThrow() {
+    this.tone(320, 600, 0.09, 'triangle', 0.11);
+  }
+
+  diceRoll() {
+    this.tone(480, 260, 0.06, 'square', 0.07);
+    setTimeout(() => this.tone(560, 320, 0.07, 'triangle', 0.08), 75);
+    setTimeout(() => this.tone(640, 380, 0.07, 'triangle', 0.08), 150);
+  }
+
+  wheelSpin() {
+    this.tone(720, 880, 0.045, 'triangle', 0.075);
+  }
+
+  ballRaceStart() {
+    this.tone(440, 440, 0.1, 'triangle', 0.1);
+    setTimeout(() => this.tone(880, 980, 0.24, 'triangle', 0.14), 150);
+  }
+
+  challengeAlert() {
+    const notes = [587.33, 783.99, 1046.5];
+    notes.forEach((f, idx) => {
+      setTimeout(() => this.tone(f, f * 1.04, 0.15, 'triangle', 0.13), idx * 95);
+    });
+  }
+
+  errorBuzz() {
+    this.tone(210, 130, 0.18, 'sawtooth', 0.09);
+  }
+
+  tradeComplete() {
+    const notes = [659.25, 880, 1174.66];
+    notes.forEach((f, idx) => {
+      setTimeout(() => this.tone(f, f * 1.02, 0.18, 'triangle', 0.13), idx * 80);
+    });
+  }
+
   setMusic(enabled: boolean) {
     this.musicEnabled = enabled;
     if (this.musicTimer !== null) {

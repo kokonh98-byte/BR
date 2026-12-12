@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type {
   DotsAndBoxesBoardState,
   MillsBoardState,
@@ -24,6 +24,14 @@ export function TicTacToeBoard({
 }) {
   const isMyTurn = myRole === board.turn && !board.winLine && !board.draw;
   const winSet = new Set(board.winLine || []);
+  const filledCount = board.cells.filter(Boolean).length;
+  const prevFilledRef = useRef(filledCount);
+  useEffect(() => {
+    if (filledCount > prevFilledRef.current) {
+      sound.boardPlace();
+    }
+    prevFilledRef.current = filledCount;
+  }, [filledCount]);
 
   return (
     <div className="flex flex-col items-center gap-2.5 py-1">
@@ -114,6 +122,18 @@ export function DotsAndBoxesBoard({
 }) {
   const finished = board.scores.heads + board.scores.tails >= 9;
   const isMyTurn = myRole === board.turn && !finished;
+  const edgeCount =
+    board.hEdges.filter(Boolean).length + board.vEdges.filter(Boolean).length;
+  const boxTotal = board.scores.heads + board.scores.tails;
+  const prevStateRef = useRef({ edgeCount, boxTotal });
+  useEffect(() => {
+    if (boxTotal > prevStateRef.current.boxTotal) {
+      sound.boxCapture();
+    } else if (edgeCount > prevStateRef.current.edgeCount) {
+      sound.boardPlace();
+    }
+    prevStateRef.current = { edgeCount, boxTotal };
+  }, [edgeCount, boxTotal]);
   const pad = 26;
   const step = 62;
   const svgSize = pad * 2 + step * 3; // 238
@@ -346,6 +366,20 @@ export function MillsBoard({
   const oppHasNonMill = Boolean(
     oppRole && board.nodes.some((n, i) => n === oppRole && !isNodeInMillClient(board.nodes, i, oppRole)),
   );
+  const placedSig = board.nodes.map(n => (n ? n[0] : '.')).join('');
+  const nodeCount = board.nodes.filter(Boolean).length;
+  const prevMillsRef = useRef({ placedSig, nodeCount, mustCapture: board.mustCapture });
+  useEffect(() => {
+    const prev = prevMillsRef.current;
+    if (board.mustCapture && !prev.mustCapture) {
+      sound.millRemove();
+    } else if (nodeCount < prev.nodeCount) {
+      sound.millRemove();
+    } else if (placedSig !== prev.placedSig) {
+      sound.boardPlace();
+    }
+    prevMillsRef.current = { placedSig, nodeCount, mustCapture: board.mustCapture };
+  }, [placedSig, nodeCount, board.mustCapture]);
 
   return (
     <div className="flex flex-col items-center gap-2 py-1">
@@ -505,9 +539,23 @@ export function RockPaperScissorsBoard({
 }) {
   const [pendingPick, setPendingPick] = useState<RpsChoice | null>(null);
 
+  const prevHistRef = useRef(board.history.length);
   useEffect(() => {
     setPendingPick(null);
-  }, [board.round, board.history.length, board.scores.heads, board.scores.tails, finished]);
+    if (board.history.length > prevHistRef.current) {
+      const newest = board.history[board.history.length - 1];
+      if (!newest || newest.winner === 'draw') {
+        sound.rpsThrow();
+      } else if (myRole && newest.winner === myRole) {
+        sound.coin(true);
+      } else if (myRole) {
+        sound.errorBuzz();
+      } else {
+        sound.rpsThrow();
+      }
+    }
+    prevHistRef.current = board.history.length;
+  }, [board.round, board.history.length, board.scores.heads, board.scores.tails, finished, myRole, board.history]);
 
   const serverPick = myRole ? board.picks[myRole] : null;
   const effectiveMyPick = serverPick ?? pendingPick;
@@ -586,7 +634,7 @@ export function RockPaperScissorsBoard({
                 e.currentTarget.blur();
                 if (!canPick) return;
                 setPendingPick(ch.id);
-                sound.click();
+                sound.rpsThrow();
                 onPick(ch.id);
               }}
               className={`rounded-2xl border-2 p-3 flex flex-col items-center justify-center gap-1 transition-all ${

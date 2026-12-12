@@ -88,6 +88,7 @@ import {
   type Rarity,
   type TradeItemRef,
   type TradeLogEntry,
+  type TradeReputationReview,
   type TradeSideOffer,
   type UserProfile,
   type UserRank,
@@ -375,6 +376,11 @@ interface DatabaseSchema {
   bannedIps: IpBanEntry[];
   botConfig: BotsSystemConfig;
   botLogs: BotLogEntry[];
+  pairTradeStats: Record<
+    string,
+    { tradeCount: number; itemCount: number; lastPromptTrades: number; lastPromptItems: number }
+  >;
+  tradeReputationReviews: TradeReputationReview[];
 }
 
 const DEFAULT_SETTINGS: ServerSettings = {
@@ -416,6 +422,8 @@ let db: DatabaseSchema = {
   bannedIps: [],
   botConfig: createDefaultBotsConfig(),
   botLogs: [],
+  pairTradeStats: {},
+  tradeReputationReviews: [],
 };
 
 function syncCatalogRegistry() {
@@ -529,6 +537,8 @@ const KV_KEYS = [
   'bannedIps',
   'botConfig',
   'botLogs',
+  'pairTradeStats',
+  'tradeReputationReviews',
 ] as const;
 
 const streakMetaMap = new Map<string, StreakMetaRecord>();
@@ -830,6 +840,11 @@ function hydrateMemoryFromCloudRows(payload: {
     bannedIps: Array.isArray(kvMap.get('bannedIps')) ? (kvMap.get('bannedIps') as IpBanEntry[]) : [],
     botConfig: mergeBotsConfig((kvMap.get('botConfig') as Partial<BotsSystemConfig>) || null),
     botLogs: Array.isArray(kvMap.get('botLogs')) ? (kvMap.get('botLogs') as BotLogEntry[]) : [],
+    pairTradeStats:
+      (kvMap.get('pairTradeStats') as DatabaseSchema['pairTradeStats']) || {},
+    tradeReputationReviews: Array.isArray(kvMap.get('tradeReputationReviews'))
+      ? (kvMap.get('tradeReputationReviews') as TradeReputationReview[])
+      : [],
   };
 
   if (payload.uploadRows.length > 0) {
@@ -2980,12 +2995,111 @@ export const store = {
       ts: Date.now(),
     };
     db.tradeLogs.unshift(log);
-    if (db.tradeLogs.length > 300) db.tradeLogs.length = 300;
+    if (db.tradeLogs.length > 1500) db.tradeLogs.length = 1500;
     return log;
   },
 
   getTradeLogs() {
-    return (db.tradeLogs || []).slice(0, 150);
+    return (db.tradeLogs || []).slice(0, 200);
+  },
+
+  getPairTrades(userA: string, userB: string, limit = 50): TradeLogEntry[] {
+    const a = (userA || '').toLowerCase();
+    const b = (userB || '').toLowerCase();
+    if (!a || !b) return [];
+    return (db.tradeLogs || [])
+      .filter(t => {
+        const s = (t.sellerUsername || '').toLowerCase();
+        const r = (t.buyerUsername || '').toLowerCase();
+        return (s === a && r === b) || (s === b && r === a);
+      })
+      .slice(0, limit);
+  },
+
+  createTradeReputationReview(params: {
+    reporterUsername: string;
+    targetUsername: string;
+    vote: 'trust' | 'scam';
+    reason: string;
+    totalTradesBetween: number;
+    totalItemsBetween: number;
+  }): TradeReputationReview {
+    if (!Array.isArray(db.tradeReputationReviews)) db.tradeReputationReviews = [];
+    const rev: TradeReputationReview = {
+      id: `rep_${crypto.randomBytes(6).toString('hex')}`,
+      reporterUsername: params.reporterUsername,
+      targetUsername: params.targetUsername,
+      vote: params.vote,
+      reason: String(params.reason || '').trim().slice(0, 140),
+      totalTradesBetween: Math.max(1, Math.floor(params.totalTradesBetween || 1)),
+      totalItemsBetween: Math.max(0, Math.floor(params.totalItemsBetween || 0)),
+      status: 'pending',
+      createdAt: Date.now(),
+    };
+    db.tradeReputationReviews.unshift(rev);
+    if (db.tradeReputationReviews.length > 400) db.tradeReputationReviews.length = 400;
+    save(true);
+    return {
+      ...rev,
+      pairTrades: this.getPairTrades(rev.reporterUsername, rev.targetUsername, 40),
+    };
+  },
+
+  getTradeReputationReviews(): TradeReputationReview[] {
+    if (!Array.isArray(db.tradeReputationReviews)) db.tradeReputationReviews = [];
+    const sorted = [...db.tradeReputationReviews].sort((a, b) => {
+      if (a.status === 'pending' && b.status !== 'pending') return -1;
+      if (a.status !== 'pending' && b.status === 'pending') return 1;
+      return (b.createdAt || 0) - (a.createdAt || 0);
+    });
+    return sorted.slice(0, 120).map(r => ({
+      ...r,
+      pairTrades: this.getPairTrades(r.reporterUsername, r.targetUsername, 35),
+    }));
+  },
+
+  decideTradeReputationReview(
+    reviewId: string,
+    action: 'approve_trust' | 'approve_scam' | 'penalize_reporter' | 'reject',
+    adminActor: string,
+    adminNote = '',
+  ) {
+    if (!Array.isArray(db.tradeReputationReviews)) db.tradeReputationReviews = [];
+    const rev = db.tradeReputationReviews.find(r => r.id === reviewId);
+    if (!rev) return { error: 'Reputation review not found.' };
+    if (rev.status !== 'pending') return { error: 'This review has already been decided.' };
+
+    let affectedUser: UserProfile | null = null;
+    if (action === 'approve_trust') {
+      const res = this.adjustReputation(rev.targetUsername, 'trustPoints', 1);
+      if ('error' in res) return { error: res.error };
+      affectedUser = res.user;
+      rev.status = 'approved_trust';
+    } else if (action === 'approve_scam') {
+      const res = this.adjustReputation(rev.targetUsername, 'scamPoints', 1);
+      if ('error' in res) return { error: res.error };
+      affectedUser = res.user;
+      rev.status = 'approved_scam';
+    } else if (action === 'penalize_reporter') {
+      const res = this.adjustReputation(rev.reporterUsername, 'scamPoints', 1);
+      if ('error' in res) return { error: res.error };
+      affectedUser = res.user;
+      rev.status = 'penalized_reporter';
+    } else {
+      rev.status = 'rejected';
+    }
+
+    rev.reviewedBy = adminActor;
+    rev.reviewedAt = Date.now();
+    rev.adminNote = String(adminNote || '').trim().slice(0, 160);
+    save(true);
+    return {
+      review: {
+        ...rev,
+        pairTrades: this.getPairTrades(rev.reporterUsername, rev.targetUsername, 35),
+      },
+      affectedUser,
+    };
   },
 
   executeAtomicTrade(
@@ -3069,11 +3183,40 @@ export const store = {
       buyerGaveBlue: blueB,
     });
 
+    let promptReputation: { totalTrades: number; totalItemsTraded: number } | undefined;
+    if (!userA.isBot && !userB.isBot && userA.username.toLowerCase() !== userB.username.toLowerCase()) {
+      if (!db.pairTradeStats || typeof db.pairTradeStats !== 'object') db.pairTradeStats = {};
+      const pairKey = [userA.username.toLowerCase(), userB.username.toLowerCase()].sort().join('::');
+      const st = db.pairTradeStats[pairKey] || {
+        tradeCount: 0,
+        itemCount: 0,
+        lastPromptTrades: 0,
+        lastPromptItems: 0,
+      };
+      st.tradeCount += 1;
+      st.itemCount += offerA.items.length + offerB.items.length;
+      const crossedFirstThreshold =
+        st.lastPromptTrades === 0 && st.lastPromptItems === 0 && (st.itemCount > 10 || st.tradeCount > 10);
+      const crossedNextMilestone =
+        (st.lastPromptTrades > 0 || st.lastPromptItems > 0) &&
+        (st.itemCount - st.lastPromptItems >= 10 || st.tradeCount - st.lastPromptTrades >= 10);
+      if (crossedFirstThreshold || crossedNextMilestone) {
+        st.lastPromptTrades = st.tradeCount;
+        st.lastPromptItems = st.itemCount;
+        promptReputation = {
+          totalTrades: st.tradeCount,
+          totalItemsTraded: st.itemCount,
+        };
+      }
+      db.pairTradeStats[pairKey] = st;
+    }
+
     save();
     return {
       userA: toPublicUser(userA),
       userB: toPublicUser(userB),
       tradeLog,
+      promptReputation,
     };
   },
 
@@ -3495,7 +3638,7 @@ export const store = {
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   },
 
-  async adminLoginAsync(passcode: string, actorUsername = 'ADMIN') {
+  async verifyAdminPasscodeAsync(passcode: string): Promise<boolean> {
     const cloudPass = await this.fetchAdminPasscodeFromCloud();
     const trimmedCloud = (cloudPass || '').trim();
     let authorized = false;
@@ -3517,6 +3660,12 @@ export const store = {
         authorized = true;
       }
     }
+
+    return authorized;
+  },
+
+  async adminLoginAsync(passcode: string, actorUsername = 'ADMIN') {
+    const authorized = await this.verifyAdminPasscodeAsync(passcode);
 
     if (!authorized) {
       return { error: 'Invalid administrator passcode' };
@@ -4759,6 +4908,8 @@ export const store = {
       adminAuditLogs: data.adminAuditLogs || [],
       roomBans: data.roomBans || {},
       bannedIps: Array.isArray(data.bannedIps) ? data.bannedIps : [],
+      pairTradeStats: data.pairTradeStats || {},
+      tradeReputationReviews: Array.isArray(data.tradeReputationReviews) ? data.tradeReputationReviews : [],
     };
     syncCatalogRegistry();
     save(true);
@@ -5247,6 +5398,8 @@ export const store = {
       bannedIps: [],
       botConfig: createDefaultBotsConfig(),
       botLogs: [],
+      pairTradeStats: {},
+      tradeReputationReviews: [],
     };
     syncCatalogRegistry();
     save(true);

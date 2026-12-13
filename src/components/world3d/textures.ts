@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { WHEEL_SEGMENTS } from '../../data/catalog';
+import { getEffectiveWheelSegments } from '../../data/catalog';
 
 function finalizeColorTexture(
   canvas: HTMLCanvasElement,
@@ -774,7 +774,7 @@ export function createWheelDialTexture(anisotropy: number): THREE.CanvasTexture 
   const cy = size / 2;
   const r = size / 2 - 12;
 
-  const segs = WHEEL_SEGMENTS;
+  const segs = getEffectiveWheelSegments();
   const step = (Math.PI * 2) / segs.length;
 
   for (let i = 0; i < segs.length; i++) {

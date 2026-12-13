@@ -6,12 +6,16 @@ import type {
   ItemDef,
   ItemOffsetConfig,
   MissionDef,
+  MysteryPackPoolConfig,
   OutfitCategory,
   PowerUpKey,
   SkinDef,
   TradeItemRef,
   UserProfile,
+  WheelSegmentDef,
 } from '../types/game';
+
+export const MYSTERY_PACK_IMAGE_URL = '/src/assets/images/mystery_pack_crate_1797186941492.jpg';
 
 export const SKINS: SkinDef[] = [
   {
@@ -343,7 +347,7 @@ export const STREAK_REWARDS = [
   { day: 7, gold: 750, blue: 10, packs: 1, spins: 3, xp: 350, bonusItem: true, label: '750 Gold + 10 Blue + 1 Pack + 3 Spins + Premium Item' },
 ];
 
-export const WHEEL_SEGMENTS = [
+export const WHEEL_SEGMENTS: WheelSegmentDef[] = [
   { id: 'blue5', label: '5 Blue', weight: 22, color: '#0ea5e9', blue: 5, gold: 0, xp: 0 },
   { id: 'gold50', label: '50 Gold', weight: 20, color: '#f59e0b', blue: 0, gold: 50, xp: 0 },
   { id: 'xp100', label: '100 XP', weight: 14, color: '#22c55e', blue: 0, gold: 0, xp: 100 },
@@ -354,6 +358,16 @@ export const WHEEL_SEGMENTS = [
   { id: 'gold250', label: '250 Gold', weight: 4, color: '#d97706', blue: 0, gold: 250, xp: 0 },
   { id: 'item_prem', label: 'Rare Skin!', weight: 4, color: '#ec4899', blue: 2, gold: 0, xp: 100, randomPremium: true },
 ];
+
+export const DEFAULT_MYSTERY_PACK_POOL: MysteryPackPoolConfig = {
+  mode: 'all',
+  entries: [],
+  bonusGoldMin: 0,
+  bonusGoldMax: 0,
+  bonusBlueChance: 0,
+  bonusBlueAmount: 1,
+  bonusPowerup: true,
+};
 
 export const BAR_DRINKS = [
   { id: 'beer', name: 'Cold Beer', desc: 'Golden, frothy, ice cold (+25 XP)', priceBlue: 1, xp: 25, icon: '🍺', sobersUp: false },
@@ -452,6 +466,7 @@ export function countOwnedItems(u: UserProfile): number {
 
 export function getItemCount(u: UserProfile, kind: string, id: string): number {
   if (!id || id === 'none') return 0;
+  if (kind === 'pack') return Math.max(0, Math.floor(u.packs || 0));
   const key = `${kind}:${id}`;
   if (u.itemCounts && typeof u.itemCounts[key] === 'number') {
     return Math.max(0, Math.floor(u.itemCounts[key]));
@@ -473,6 +488,8 @@ let runtimeDisabledIds = new Set<string>();
 let runtimeNotForSaleIds = new Set<string>();
 let runtimeOffsets: Record<string, ItemOffsetConfig> = {};
 let runtimeCustomPrices: Record<string, { price: number; currency: 'gold' | 'blue' }> = {};
+let runtimeWheelSegments: WheelSegmentDef[] | null = null;
+let runtimeMysteryPackPool: MysteryPackPoolConfig | null = null;
 let catalogVersion = 0;
 const catalogListeners = new Set<() => void>();
 
@@ -503,6 +520,14 @@ export function getRuntimeItemOffsets(): Record<string, ItemOffsetConfig> {
   return runtimeOffsets;
 }
 
+export function getEffectiveWheelSegments(): WheelSegmentDef[] {
+  return runtimeWheelSegments && runtimeWheelSegments.length >= 2 ? runtimeWheelSegments : WHEEL_SEGMENTS;
+}
+
+export function getEffectiveMysteryPackPool(): MysteryPackPoolConfig {
+  return runtimeMysteryPackPool || DEFAULT_MYSTERY_PACK_POOL;
+}
+
 export function applyCatalogState(payload?: Partial<CatalogSyncPayload> | null) {
   if (!payload) return;
   runtimeCustomItems = Array.isArray(payload.customItems) ? payload.customItems : [];
@@ -510,6 +535,14 @@ export function applyCatalogState(payload?: Partial<CatalogSyncPayload> | null) 
   runtimeNotForSaleIds = new Set(Array.isArray(payload.notForSaleIds) ? payload.notForSaleIds : []);
   runtimeOffsets = payload.itemOffsets && typeof payload.itemOffsets === 'object' ? payload.itemOffsets : {};
   runtimeCustomPrices = payload.customPrices && typeof payload.customPrices === 'object' ? payload.customPrices : {};
+  runtimeWheelSegments =
+    Array.isArray(payload.wheelSegments) && payload.wheelSegments.length >= 2
+      ? payload.wheelSegments
+      : null;
+  runtimeMysteryPackPool =
+    payload.mysteryPackPool && typeof payload.mysteryPackPool === 'object'
+      ? payload.mysteryPackPool
+      : null;
   catalogVersion += 1;
   for (const fn of catalogListeners) {
     try {
@@ -715,6 +748,9 @@ export function getUserOwnedTradeableItems(u: UserProfile): TradeItemRef[] {
   for (const dId of u.dog.owned) {
     const def = DOGS.find(d => d.id === dId);
     if (def) result.push({ kind: 'dog', id: dId, name: def.name });
+  }
+  if ((u.packs || 0) > 0) {
+    result.push({ kind: 'pack', id: 'mystery_pack', name: 'Mystery Pack' });
   }
   return result;
 }

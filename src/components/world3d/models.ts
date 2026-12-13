@@ -2218,9 +2218,9 @@ export function animateAvatar3D(
 ) {
   const dx = rig.root.position.x - rig.lastX;
   const dz = rig.root.position.z - rig.lastZ;
-  if (Math.hypot(dx, dz) > 0.002) {
+  if (Math.hypot(dx, dz) > 0.016) {
     const camRightDot = dx * Math.cos(camYaw) - dz * Math.sin(camYaw);
-    if (Math.abs(camRightDot) > 0.001) {
+    if (Math.abs(camRightDot) > 0.01) {
       rig.facingSide = camRightDot >= 0 ? 1 : -1;
     }
   }
@@ -2306,6 +2306,8 @@ export function animateBartenders(
   nowMs: number,
   nowSec: number,
   dt: number,
+  camX?: number,
+  camZ?: number,
 ) {
   for (const b of rig.bartenders) {
     const isBusy = b.servingUntilMs > nowMs;
@@ -2323,7 +2325,11 @@ export function animateBartenders(
       b.facingSide = Math.sin(nowSec * 0.45) >= 0 ? 1 : -1;
     }
     b.root.position.x = b.currentX - b.homeX;
-    b.mesh.rotation.y = camYaw;
+    const faceYaw =
+      typeof camX === 'number' && typeof camZ === 'number'
+        ? Math.atan2(camX - b.currentX, camZ - b.barZ)
+        : camYaw;
+    b.mesh.rotation.y = faceYaw;
     if (nowMs - b.lastDrawMs >= (isMoving || isBusy ? 55 : 140)) {
       b.lastDrawMs = nowMs;
       paintBartenderBillboard(b.canvas, nowSec * 60, isMoving, isBusy, b.facingSide);

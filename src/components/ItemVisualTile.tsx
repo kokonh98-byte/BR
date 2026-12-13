@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   DOGS,
+  MYSTERY_PACK_IMAGE_URL,
   getBgDef,
   getItemDef,
   getSkinDef,
@@ -11,6 +12,7 @@ import { getRarityMeta } from '../utils/rarity';
 import { ItemThumb, SkinThumb } from './CharacterPreview';
 
 export function resolveTradeItemRarity(item: TradeItemRef): Rarity {
+  if (item.kind === 'pack') return 'event';
   if (item.kind === 'skin') return getSkinDef(item.id).rarity || 'normal';
   if (item.kind === 'bg') return getBgDef(item.id).rarity || 'normal';
   if (item.kind === 'dog') {
@@ -54,6 +56,15 @@ export function ItemVisualTile({
   const frameCls = `${meta.borderClass} ${meta.bgClass} ${meta.glowClass} ${meta.shineClass} ${ringCls}`;
 
   const renderArtwork = () => {
+    if (item.kind === 'pack') {
+      return (
+        <img
+          src={MYSTERY_PACK_IMAGE_URL}
+          alt={item.name || 'Mystery Pack'}
+          className="w-full h-full object-cover pointer-events-none"
+        />
+      );
+    }
     if (item.kind === 'skin') {
       return <SkinThumb skinId={item.id} size={thumbSize} />;
     }

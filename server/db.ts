@@ -31,11 +31,14 @@ import {
   BACKGROUNDS,
   BAR_DRINKS,
   DAILY_QUEST_POOL,
+  DEFAULT_MYSTERY_PACK_POOL,
   DOGS,
   getBgDef,
   getEffectiveBgs,
   getEffectiveItems,
+  getEffectiveMysteryPackPool,
   getEffectiveSkins,
+  getEffectiveWheelSegments,
   getItemDef,
   getSkinDef,
   ITEMS,
@@ -81,6 +84,8 @@ import {
   type MarketBotConfig,
   type MiniGameBotEntryConfig,
   type MiniGameKind,
+  type MysteryPackPoolConfig,
+  type MysteryPackPoolEntry,
   type OpenWorldStationKey,
   type OutfitCategory,
   type PayPalPublicConfig,
@@ -94,6 +99,7 @@ import {
   type TradeSideOffer,
   type UserProfile,
   type UserRank,
+  type WheelSegmentDef,
 } from '../src/types/game.ts';
 
 const VALID_ADMIN_PERM_SET = new Set<AdminCommandPermission>(ALL_ADMIN_PERMISSION_KEYS);
@@ -385,6 +391,8 @@ interface DatabaseSchema {
   tradeReputationReviews: TradeReputationReview[];
   premShopItems: PremShopItem[];
   paypalConfig: PayPalPublicConfig;
+  wheelSegments: WheelSegmentDef[];
+  mysteryPackPool: MysteryPackPoolConfig;
 }
 
 const DEFAULT_SETTINGS: ServerSettings = {
@@ -445,6 +453,8 @@ let db: DatabaseSchema = {
   tradeReputationReviews: [],
   premShopItems: [...DEFAULT_PREM_ITEMS],
   paypalConfig: { ...DEFAULT_PAYPAL_CONFIG },
+  wheelSegments: WHEEL_SEGMENTS.map(s => ({ ...s })),
+  mysteryPackPool: { ...DEFAULT_MYSTERY_PACK_POOL, entries: [] },
 };
 
 function syncCatalogRegistry() {
@@ -454,6 +464,11 @@ function syncCatalogRegistry() {
     notForSaleIds: db.notForSaleIds || [],
     itemOffsets: db.itemOffsets || {},
     customPrices: db.customPrices || {},
+    wheelSegments:
+      Array.isArray(db.wheelSegments) && db.wheelSegments.length >= 2
+        ? db.wheelSegments
+        : WHEEL_SEGMENTS,
+    mysteryPackPool: db.mysteryPackPool || DEFAULT_MYSTERY_PACK_POOL,
   });
 }
 
@@ -562,6 +577,8 @@ const KV_KEYS = [
   'tradeReputationReviews',
   'premShopItems',
   'paypalConfig',
+  'wheelSegments',
+  'mysteryPackPool',
 ] as const;
 
 const streakMetaMap = new Map<string, StreakMetaRecord>();
@@ -875,6 +892,17 @@ function hydrateMemoryFromCloudRows(payload: {
       ...DEFAULT_PAYPAL_CONFIG,
       ...((kvMap.get('paypalConfig') as Partial<PayPalPublicConfig>) || {}),
     },
+    wheelSegments:
+      Array.isArray(kvMap.get('wheelSegments')) && (kvMap.get('wheelSegments') as WheelSegmentDef[]).length >= 2
+        ? (kvMap.get('wheelSegments') as WheelSegmentDef[])
+        : WHEEL_SEGMENTS.map(s => ({ ...s })),
+    mysteryPackPool:
+      kvMap.get('mysteryPackPool') && typeof kvMap.get('mysteryPackPool') === 'object'
+        ? {
+            ...DEFAULT_MYSTERY_PACK_POOL,
+            ...(kvMap.get('mysteryPackPool') as Partial<MysteryPackPoolConfig>),
+          }
+        : { ...DEFAULT_MYSTERY_PACK_POOL, entries: [] },
   };
 
   if (payload.uploadRows.length > 0) {
@@ -1313,6 +1341,7 @@ function syncUserItemCounts(u: StoredUser) {
 }
 
 function getUserItemCount(u: StoredUser, kind: string, id: string): number {
+  if (kind === 'pack') return Math.max(0, Math.floor(u.packs || 0));
   const k = `${kind}:${id}`;
   if (typeof u.itemCounts?.[k] === 'number' && u.itemCounts[k] > 0) {
     return Math.floor(u.itemCounts[k]);
@@ -1327,6 +1356,10 @@ function getUserItemCount(u: StoredUser, kind: string, id: string): number {
 function incrementItemCount(u: StoredUser, kind: string, id: string, delta = 1) {
   ensureUserShape(u);
   const amt = Math.max(1, Math.floor(delta));
+  if (kind === 'pack') {
+    u.packs = Math.max(0, Math.floor(u.packs || 0)) + amt;
+    return;
+  }
   const key = `${kind}:${id}`;
   if (kind === 'skin') {
     if (!u.ownedSkins.includes(id)) u.ownedSkins.push(id);
@@ -1343,6 +1376,10 @@ function incrementItemCount(u: StoredUser, kind: string, id: string, delta = 1) 
 
 function decrementItemCount(u: StoredUser, kind: string, id: string) {
   ensureUserShape(u);
+  if (kind === 'pack') {
+    u.packs = Math.max(0, Math.floor(u.packs || 0) - 1);
+    return;
+  }
   const key = `${kind}:${id}`;
   const cur = getUserItemCount(u, kind, id);
   const next = cur - 1;
@@ -1555,8 +1592,73 @@ function getEffectivePrice(kind: string, id: string, basePrice: number, baseCurr
   return { price: basePrice, currency: baseCurrency };
 }
 
-function grantRandomPoolItem(u: StoredUser, premiumOnly = false) {
-  const pool: Array<{ kind: 'skin' | OutfitCategory; id: string; name: string; price: number; rarity: string }> = [];
+function resolveCatalogDropMeta(
+  kind: 'skin' | 'bg' | 'dog' | OutfitCategory,
+  id: string,
+): { kind: 'skin' | 'bg' | 'dog' | OutfitCategory; id: string; name: string; price: number; rarity: string } | null {
+  if (kind === 'skin') {
+    const s = getEffectiveSkins().find(x => x.id === id);
+    return s ? { kind: 'skin', id: s.id, name: s.name, price: s.price, rarity: s.rarity } : null;
+  }
+  if (kind === 'bg') {
+    const b = getEffectiveBgs().find(x => x.id === id);
+    return b ? { kind: 'bg', id: b.id, name: b.name, price: b.price, rarity: b.rarity } : null;
+  }
+  if (kind === 'dog') {
+    const d = DOGS.find(x => x.id === id && x.id !== 'none');
+    return d ? { kind: 'dog', id: d.id, name: d.name, price: d.price, rarity: 'rare' } : null;
+  }
+  const list = getEffectiveItems()[kind];
+  const item = list?.find(x => x.id === id);
+  return item ? { kind, id: item.id, name: item.name, price: item.price, rarity: item.rarity } : null;
+}
+
+function grantRandomPoolItem(u: StoredUser, premiumOnly = false, useCustomMysteryPool = false) {
+  if (useCustomMysteryPool) {
+    const cfg = getEffectiveMysteryPackPool();
+    if (cfg.mode === 'custom' && Array.isArray(cfg.entries) && cfg.entries.length > 0) {
+      const resolvedPool: Array<{
+        kind: 'skin' | 'bg' | 'dog' | OutfitCategory;
+        id: string;
+        name: string;
+        price: number;
+        rarity: string;
+        weight: number;
+      }> = [];
+      for (const e of cfg.entries) {
+        const meta = resolveCatalogDropMeta(e.kind, e.id);
+        if (meta) {
+          resolvedPool.push({ ...meta, weight: Math.max(1, Number(e.weight) || 1) });
+        }
+      }
+      if (resolvedPool.length > 0) {
+        const totalW = resolvedPool.reduce((sum, x) => sum + x.weight, 0);
+        let r = Math.random() * totalW;
+        let chosen = resolvedPool[0];
+        for (const item of resolvedPool) {
+          r -= item.weight;
+          if (r <= 0) {
+            chosen = item;
+            break;
+          }
+        }
+        incrementItemCount(u, chosen.kind, chosen.id, 1);
+        const stackedCount = getUserItemCount(u, chosen.kind, chosen.id);
+        return {
+          kind: chosen.kind,
+          id: chosen.id,
+          name: chosen.name,
+          price: chosen.price,
+          rarity: chosen.rarity,
+          duplicate: false,
+          stackedCount,
+          bonusGold: 0,
+        };
+      }
+    }
+  }
+
+  const pool: Array<{ kind: 'skin' | 'bg' | 'dog' | OutfitCategory; id: string; name: string; price: number; rarity: string }> = [];
   for (const s of getEffectiveSkins()) {
     if (s.notForSale) continue;
     if (s.price > 0 && (!premiumOnly || s.currency === 'blue')) {
@@ -1585,6 +1687,9 @@ function grantRandomPoolItem(u: StoredUser, premiumOnly = false) {
 
 function getTradeableCopies(u: StoredUser, ref: TradeItemRef): number {
   if (!ref || !ref.kind || !ref.id) return 0;
+  if (ref.kind === 'pack') {
+    return Math.max(0, Math.floor(u.packs || 0));
+  }
   if (ref.kind === 'skin') {
     const cnt = getUserItemCount(u, 'skin', ref.id);
     if (cnt <= 0) return 0;
@@ -2157,16 +2262,43 @@ export const store = {
     if (u.packs <= 0) return { error: 'No Mystery Packs left!' };
     u.packs -= 1;
 
-    const pick = grantRandomPoolItem(u, false);
-    const bonusPowerUpKeys: PowerUpKey[] = ['rocket', 'speed', 'shield', 'dash', 'magnet', 'doubleCoins'];
-    const pKey = bonusPowerUpKeys[Math.floor(Math.random() * bonusPowerUpKeys.length)];
-    u.powerups[pKey] += 1;
+    const poolCfg = getEffectiveMysteryPackPool();
+    const pick = grantRandomPoolItem(u, false, true);
+    let pKey: PowerUpKey | null = null;
+    if (poolCfg.bonusPowerup !== false) {
+      const bonusPowerUpKeys: PowerUpKey[] = ['rocket', 'speed', 'shield', 'dash', 'magnet', 'doubleCoins'];
+      pKey = bonusPowerUpKeys[Math.floor(Math.random() * bonusPowerUpKeys.length)];
+      u.powerups[pKey] += 1;
+    }
+
+    let extraGold = 0;
+    const minG = Math.max(0, Math.floor(Number(poolCfg.bonusGoldMin) || 0));
+    const maxG = Math.max(minG, Math.floor(Number(poolCfg.bonusGoldMax) || 0));
+    if (maxG > 0) {
+      extraGold = minG + Math.floor(Math.random() * (maxG - minG + 1));
+      u.gold += extraGold;
+      addEarnings(u, extraGold, 0);
+    }
+
+    let extraBlue = 0;
+    const blueChance = Math.max(0, Math.min(100, Number(poolCfg.bonusBlueChance) || 0));
+    const blueAmt = Math.max(0, Math.floor(Number(poolCfg.bonusBlueAmount) || 0));
+    if (blueChance > 0 && blueAmt > 0 && Math.random() * 100 < blueChance) {
+      extraBlue = blueAmt;
+      u.blue += extraBlue;
+      addEarnings(u, 0, extraBlue);
+    }
 
     addXpAndCheckAchievements(u, 25);
     save();
     return {
       user: toPublicUser(u),
-      reward: { ...pick, bonusPowerUp: pKey },
+      reward: {
+        ...pick,
+        bonusPowerUp: pKey || 'xp',
+        bonusGold: (pick.bonusGold || 0) + extraGold,
+        bonusBlue: extraBlue,
+      },
     };
   },
 
@@ -2432,26 +2564,28 @@ export const store = {
       u.wheelSpins -= 1;
     }
 
-    const totalW = WHEEL_SEGMENTS.reduce((s, x) => s + x.weight, 0);
+    const activeSegments = getEffectiveWheelSegments();
+    const totalW = Math.max(1, activeSegments.reduce((s, x) => s + Math.max(1, Number(x.weight) || 1), 0));
     let r = Math.random() * totalW;
     let idx = 0;
-    for (let i = 0; i < WHEEL_SEGMENTS.length; i += 1) {
-      r -= WHEEL_SEGMENTS[i].weight;
+    for (let i = 0; i < activeSegments.length; i += 1) {
+      r -= Math.max(1, Number(activeSegments[i].weight) || 1);
       if (r <= 0) {
         idx = i;
         break;
       }
     }
-    const seg = WHEEL_SEGMENTS[idx];
-    u.gold += seg.gold;
-    u.blue += seg.blue;
+    const seg = activeSegments[idx] || activeSegments[0];
+    u.gold += seg.gold || 0;
+    u.blue += seg.blue || 0;
     let grantedItem: string | null = null;
     if ('randomItem' in seg && seg.randomItem) {
-      grantedItem = grantRandomPoolItem(u, false).name;
+      u.packs = (u.packs || 0) + 1;
+      grantedItem = 'Mystery Pack';
     } else if ('randomPremium' in seg && seg.randomPremium) {
       grantedItem = grantRandomPoolItem(u, true).name;
     }
-    addXpAndCheckAchievements(u, seg.xp);
+    addXpAndCheckAchievements(u, seg.xp || 0);
     save();
     return {
       user: toPublicUser(u),
@@ -3424,6 +3558,9 @@ export const store = {
           if (qty > 0) items.push({ kind: cat as OutfitCategory, id: itemId, name: def?.name || itemId, qty });
         }
       }
+      if ((u.packs || 0) > 0) {
+        items.push({ kind: 'pack', id: 'mystery_pack', name: 'Mystery Pack', qty: u.packs });
+      }
     }
     return {
       playerId: u.playerId,
@@ -4232,7 +4369,7 @@ export const store = {
     return u;
   },
 
-  findCatalogItemByQuery(query: string): { kind: 'skin' | 'bg' | 'dog' | OutfitCategory; id: string; name: string } | null {
+  findCatalogItemByQuery(query: string): { kind: 'skin' | 'bg' | 'dog' | 'pack' | OutfitCategory; id: string; name: string } | null {
     const raw = String(query || '').trim();
     if (!raw) return null;
     const low = raw.toLowerCase();
@@ -4240,7 +4377,9 @@ export const store = {
     const qNorm = norm(raw);
     if (!qNorm) return null;
 
-    const candidates: Array<{ kind: 'skin' | 'bg' | 'dog' | OutfitCategory; id: string; name: string }> = [];
+    const candidates: Array<{ kind: 'skin' | 'bg' | 'dog' | 'pack' | OutfitCategory; id: string; name: string }> = [
+      { kind: 'pack', id: 'mystery_pack', name: 'Mystery Pack' },
+    ];
     for (const s of getEffectiveSkins()) {
       if (s.id === 'stick_white') continue;
       candidates.push({ kind: 'skin', id: s.id, name: s.name || s.id });
@@ -4372,7 +4511,9 @@ export const store = {
     const effBgs = getEffectiveBgs();
     const effItems = getEffectiveItems();
 
-    if (kind === 'skin') {
+    if (kind === 'pack') {
+      incrementItemCount(u, 'pack', 'mystery_pack', qty);
+    } else if (kind === 'skin') {
       if (!effSkins.some(s => s.id === itemId)) return { error: 'Unknown skin' };
       incrementItemCount(u, 'skin', itemId, qty);
     } else if (kind === 'bg') {
@@ -4410,7 +4551,7 @@ export const store = {
         if (removed === 0) return { error: 'Cannot remove default background' };
         break;
       }
-      if (kind === 'skin' || kind === 'bg' || kind === 'dog' || kind in u.ownedItems) {
+      if (kind === 'pack' || kind === 'skin' || kind === 'bg' || kind === 'dog' || kind in u.ownedItems) {
         decrementItemCount(u, kind, itemId);
         removed += 1;
       } else {
@@ -4541,6 +4682,8 @@ export const store = {
       notForSaleIds: db.notForSaleIds || [],
       itemOffsets: db.itemOffsets || {},
       customPrices: db.customPrices || {},
+      wheelSegments: getEffectiveWheelSegments(),
+      mysteryPackPool: getEffectiveMysteryPackPool(),
     };
   },
 
@@ -5377,6 +5520,12 @@ export const store = {
         }
       }
     }
+    if ((u.packs || 0) > 0) {
+      const ref: TradeItemRef = { kind: 'pack', id: 'mystery_pack', name: 'Mystery Pack' };
+      inventory.push({ ...ref, qty: u.packs });
+      itemCount += u.packs;
+      for (let i = 0; i < u.packs; i++) tradeable.push(ref);
+    }
     return { gold: u.gold, blue: u.blue, itemCount, inventory, tradeable };
   },
 
@@ -5680,15 +5829,17 @@ export const store = {
     }
 
     u.lastLuckySpinTs = now;
-    const totalWeight = WHEEL_SEGMENTS.reduce((sum, s) => sum + s.weight, 0);
+    const activeSegments = getEffectiveWheelSegments();
+    const totalWeight = Math.max(1, activeSegments.reduce((sum, s) => sum + Math.max(1, Number(s.weight) || 1), 0));
     let r = Math.random() * totalWeight;
-    let chosen = WHEEL_SEGMENTS[0];
-    for (const seg of WHEEL_SEGMENTS) {
-      if (r < seg.weight) {
+    let chosen = activeSegments[0];
+    for (const seg of activeSegments) {
+      const w = Math.max(1, Number(seg.weight) || 1);
+      if (r < w) {
         chosen = seg;
         break;
       }
-      r -= seg.weight;
+      r -= w;
     }
 
     const rewardSummary: {
@@ -5719,7 +5870,7 @@ export const store = {
     if (chosen.randomItem) {
       u.packs = (u.packs || 0) + 1;
       rewardSummary.pack = 1;
-      rewardSummary.prizeLabel = 'Mystery Pack (+1 Pack & +50 XP)';
+      rewardSummary.prizeLabel = `${chosen.label} (+1 Pack${chosen.xp ? ` & +${chosen.xp} XP` : ''})`;
     }
     if (chosen.randomPremium) {
       const rareSkins = getEffectiveSkins().filter(
@@ -5738,14 +5889,14 @@ export const store = {
           u.gold += 150;
           rewardSummary.gold += 150;
           addEarnings(u, 150, 0);
-          rewardSummary.prizeLabel = `Rare Skin Stack (${pickedSkin.name}) +150g +2 Blue!`;
+          rewardSummary.prizeLabel = `Rare Skin Stack (${pickedSkin.name}) +150g!`;
         } else {
-          rewardSummary.prizeLabel = `Rare Skin Unlocked: ${pickedSkin.name}! (+2 Blue)`;
+          rewardSummary.prizeLabel = `Rare Skin Unlocked: ${pickedSkin.name}!`;
         }
       } else {
         u.blue += 5;
         rewardSummary.blue += 5;
-        rewardSummary.prizeLabel = 'Premium Bonus (+7 Blue +100 XP)';
+        rewardSummary.prizeLabel = 'Premium Bonus (+5 Blue)';
       }
     }
     if (chosen.xp) addXpAndCheckAchievements(u, chosen.xp);
@@ -5759,6 +5910,75 @@ export const store = {
       prizeLabel: rewardSummary.prizeLabel,
       reward: rewardSummary,
     };
+  },
+
+  getWheelSegmentsConfig(): WheelSegmentDef[] {
+    return getEffectiveWheelSegments();
+  },
+
+  saveWheelSegmentsConfig(segmentsRaw: unknown) {
+    if (!Array.isArray(segmentsRaw) || segmentsRaw.length < 2 || segmentsRaw.length > 16) {
+      return { error: 'Wheel must have between 2 and 16 segments.' };
+    }
+    const clean: WheelSegmentDef[] = segmentsRaw.map((raw, idx) => {
+      const obj = (raw || {}) as Partial<WheelSegmentDef>;
+      const rawId = String(obj.id || `seg_${idx + 1}`).trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+      return {
+        id: rawId || `seg_${idx + 1}`,
+        label: String(obj.label || `Slice ${idx + 1}`).trim().slice(0, 24) || `Slice ${idx + 1}`,
+        weight: Math.max(1, Math.min(500, Math.round(Number(obj.weight) || 1))),
+        color: /^#[0-9a-fA-F]{3,8}$/.test(String(obj.color || '')) ? String(obj.color) : '#0ea5e9',
+        blue: Math.max(0, Math.min(100000, Math.floor(Number(obj.blue) || 0))),
+        gold: Math.max(0, Math.min(1000000, Math.floor(Number(obj.gold) || 0))),
+        xp: Math.max(0, Math.min(100000, Math.floor(Number(obj.xp) || 0))),
+        randomItem: Boolean(obj.randomItem),
+        randomPremium: Boolean(obj.randomPremium),
+      };
+    });
+    db.wheelSegments = clean;
+    syncCatalogRegistry();
+    save(true);
+    return { success: true, segments: clean, catalog: this.getCatalogSync() };
+  },
+
+  getMysteryPackPoolConfig(): MysteryPackPoolConfig {
+    return getEffectiveMysteryPackPool();
+  },
+
+  saveMysteryPackPoolConfig(raw: unknown) {
+    const obj = (raw || {}) as Partial<MysteryPackPoolConfig>;
+    const validKinds = new Set(['skin', 'bg', 'dog', 'head', 'eyes', 'mouth', 'neck', 'hands', 'shoes', 'wings']);
+    const rawEntries = Array.isArray(obj.entries) ? obj.entries : [];
+    const cleanEntries: MysteryPackPoolEntry[] = [];
+    for (const item of rawEntries) {
+      if (!item || typeof item !== 'object') continue;
+      const kind = String(item.kind || '').trim() as MysteryPackPoolEntry['kind'];
+      const id = String(item.id || '').trim();
+      if (!validKinds.has(kind) || !id) continue;
+      if (!resolveCatalogDropMeta(kind, id)) continue;
+      if (cleanEntries.some(e => e.kind === kind && e.id === id)) continue;
+      cleanEntries.push({
+        kind,
+        id,
+        weight: Math.max(1, Math.min(500, Math.round(Number(item.weight) || 1))),
+      });
+    }
+    const mode: 'all' | 'custom' = obj.mode === 'custom' && cleanEntries.length > 0 ? 'custom' : 'all';
+    const minG = Math.max(0, Math.min(100000, Math.floor(Number(obj.bonusGoldMin) || 0)));
+    const maxG = Math.max(minG, Math.min(100000, Math.floor(Number(obj.bonusGoldMax) || minG)));
+    const cleanCfg: MysteryPackPoolConfig = {
+      mode,
+      entries: cleanEntries,
+      bonusGoldMin: minG,
+      bonusGoldMax: maxG,
+      bonusBlueChance: Math.max(0, Math.min(100, Math.round(Number(obj.bonusBlueChance) || 0))),
+      bonusBlueAmount: Math.max(0, Math.min(1000, Math.floor(Number(obj.bonusBlueAmount) || 0))),
+      bonusPowerup: obj.bonusPowerup !== false,
+    };
+    db.mysteryPackPool = cleanCfg;
+    syncCatalogRegistry();
+    save(true);
+    return { success: true, pool: cleanCfg, catalog: this.getCatalogSync() };
   },
 
   resetDB() {
@@ -5789,6 +6009,8 @@ export const store = {
       tradeReputationReviews: [],
       premShopItems: [...DEFAULT_PREM_ITEMS],
       paypalConfig: { ...DEFAULT_PAYPAL_CONFIG },
+      wheelSegments: WHEEL_SEGMENTS.map(s => ({ ...s })),
+      mysteryPackPool: { ...DEFAULT_MYSTERY_PACK_POOL, entries: [] },
     };
     syncCatalogRegistry();
     save(true);

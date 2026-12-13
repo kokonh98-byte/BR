@@ -19,8 +19,9 @@ import {
 import type { Socket } from 'socket.io-client';
 import {
   BAR_DRINKS,
-  WHEEL_SEGMENTS,
+  getEffectiveWheelSegments,
   getUserOwnedTradeableItems,
+  subscribeCatalog,
 } from '../data/catalog';
 import type {
   BallRaceColor,
@@ -854,14 +855,28 @@ export function CasinoStationModal({
   const [raceNowMs, setRaceNowMs] = useState(() => Date.now());
   const [raceResult, setRaceResult] = useState('');
 
+  const [, setCatTick] = useState(0);
+  useEffect(() => subscribeCatalog(() => setCatTick(v => v + 1)), []);
+  const wheelSegments = getEffectiveWheelSegments();
+
   const lastSyncedWheelRef = useRef<number | null>(liveWheel?.startedAt ?? null);
   const lastSyncedSlotsRef = useRef<number | null>(liveSlots?.startedAt ?? null);
 
   useEffect(() => {
     if (station !== 'minirace') return;
-    const id = window.setInterval(() => setRaceNowMs(Date.now()), 90);
+    if (ballRaceState?.status === 'racing') {
+      let rafId = 0;
+      const step = () => {
+        setRaceNowMs(Date.now());
+        rafId = window.requestAnimationFrame(step);
+      };
+      rafId = window.requestAnimationFrame(step);
+      return () => window.cancelAnimationFrame(rafId);
+    }
+    setRaceNowMs(Date.now());
+    const id = window.setInterval(() => setRaceNowMs(Date.now()), 250);
     return () => window.clearInterval(id);
-  }, [station]);
+  }, [station, ballRaceState?.status]);
 
   // Real-time room sync: animate Lucky Wheel inside open modal when another player spins
   useEffect(() => {
@@ -871,7 +886,7 @@ export function CasinoStationModal({
     if (station !== 'wheel') return;
     if (liveWheel.username.toLowerCase() === user.username.toLowerCase()) return;
 
-    const segAngle = 360 / WHEEL_SEGMENTS.length;
+    const segAngle = 360 / Math.max(1, wheelSegments.length);
     const targetCenter = liveWheel.segmentIndex * segAngle + segAngle / 2;
     setWheelSpinning(true);
     setWheelResult(`${liveWheel.username} is spinning the wheel...`);
@@ -884,7 +899,7 @@ export function CasinoStationModal({
       setWheelResult(`${liveWheel.username} won ${liveWheel.rewardText}!`);
     }, 1750);
     return () => window.clearTimeout(finishTimer);
-  }, [liveWheel, station, user.username]);
+  }, [liveWheel, station, user.username, wheelSegments.length]);
 
   // Real-time room sync: animate Rare Slots lever + staggered reels inside open modal when another player spins
   useEffect(() => {
@@ -1103,7 +1118,7 @@ export function CasinoStationModal({
         segment: { label: string };
         grantedItem: string | null;
       }>('/api/world/wheel', { method: 'POST', token });
-      const segAngle = 360 / WHEEL_SEGMENTS.length;
+      const segAngle = 360 / Math.max(1, wheelSegments.length);
       const targetCenter = res.segmentIndex * segAngle + segAngle / 2;
       setWheelAngle(prev => {
         const base = Math.ceil(prev / 360) * 360;
@@ -1227,18 +1242,37 @@ export function CasinoStationModal({
   }
 
   const raceElapsedMs = ballRaceState ? Math.max(0, raceNowMs - ballRaceState.startedAt) : 0;
-  const raceDurationMs = ballRaceState?.durationMs || 10_000;
+  const raceDurationMs = ballRaceState?.durationMs || 12_500;
+  const raceGateMs = ballRaceState?.countdownMs ?? 2500;
+  const raceSprintTotalMs = Math.max(1000, raceDurationMs - raceGateMs);
   const raceIsRacing = ballRaceState?.status === 'racing';
-  const raceSecondsLeft = raceIsRacing ? Math.max(0, (raceDurationMs - raceElapsedMs) / 1000) : 0;
-  const raceBettingOpen = !ballRaceState || ballRaceState.status !== 'racing';
+  const raceInCountdown = raceIsRacing && raceElapsedMs < raceGateMs;
+  const raceSprintElapsedMs = Math.max(0, raceElapsedMs - raceGateMs);
+  const raceSecondsLeft = raceIsRacing
+    ? Math.max(0, (raceSprintTotalMs - raceSprintElapsedMs) / 1000)
+    : 0;
+  const countdownStep = raceInCountdown
+    ? raceElapsedMs < 750
+      ? '3'
+      : raceElapsedMs < 1500
+        ? '2'
+        : raceElapsedMs < 2200
+          ? '1'
+          : 'GO!'
+    : null;
 
-  const raceProgress: Record<BallRaceColor, number> = { Red: 6, Blue: 6, Lime: 6, Gold: 6 };
+  const raceProgress: Record<BallRaceColor, number> = { Red: 0, Blue: 0, Lime: 0, Gold: 0 };
   if (ballRaceState && (ballRaceState.status === 'racing' || ballRaceState.status === 'finished')) {
-    const t = ballRaceState.status === 'finished' ? 1 : Math.min(1, Math.max(0, raceElapsedMs / raceDurationMs));
+    const t =
+      ballRaceState.status === 'finished'
+        ? 1
+        : raceInCountdown
+          ? 0
+          : Math.min(1, Math.max(0, raceSprintElapsedMs / raceSprintTotalMs));
     for (const lane of RACE_LANES) {
       const kf = ballRaceState.lanes?.[lane.name];
-      let val = 6;
-      if (kf && kf.length > 0) {
+      let val = 0;
+      if (t > 0 && kf && kf.length > 0) {
         const idx = t * (kf.length - 1);
         const lo = Math.floor(idx);
         const hi = Math.min(kf.length - 1, lo + 1);
@@ -1249,7 +1283,8 @@ export function CasinoStationModal({
     }
   }
   const totalRaceBlue = (ballRaceState?.bets || []).reduce((sum, b) => sum + (b.betBlue || 0), 0);
-  const raceLeaderboard = [...RACE_LANES]
+  const raceRankMap: Record<BallRaceColor, number> = { Red: 1, Blue: 2, Lime: 3, Gold: 4 };
+  [...RACE_LANES]
     .sort((a, b) => {
       if (ballRaceState?.status === 'finished' && ballRaceState.winner) {
         if (a.name === ballRaceState.winner) return -1;
@@ -1257,11 +1292,9 @@ export function CasinoStationModal({
       }
       return (raceProgress[b.name] ?? 0) - (raceProgress[a.name] ?? 0);
     })
-    .map((lane, idx) => ({
-      ...lane,
-      rank: idx + 1,
-      pct: Math.round(raceProgress[lane.name] ?? 6),
-    }));
+    .forEach((lane, idx) => {
+      raceRankMap[lane.name] = idx + 1;
+    });
 
   const title =
     station === 'wheel'
@@ -1274,27 +1307,31 @@ export function CasinoStationModal({
             ? 'Royal Roulette'
             : station === 'bar'
               ? 'Bartender Cocktail Bar'
-              : 'Live 10s Ball Race';
+              : 'Ball Race Arena';
 
   const currentDrunk = Math.min(6, Math.max(0, user.drunkLevel || 0));
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4 select-none">
-      <div className="w-full max-w-md rounded-3xl bg-[#0f172a] border-[3px] border-amber-400 p-5 text-white shadow-2xl space-y-4">
-        <div className="flex items-center justify-between">
-          <h3 className="font-display text-2xl font-bold text-amber-300">{title}</h3>
-          <button
-            onClick={onClose}
-            className="w-8 h-8 rounded-full bg-red-600 border-2 border-slate-950 flex items-center justify-center cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        {/* Wallet quick view */}
-        <div className="flex items-center justify-center gap-4 text-xs font-num font-bold bg-slate-900 rounded-xl py-1.5 border border-slate-800">
-          <span className="text-amber-300">🪙 {user.gold} Gold</span>
-          <span className="text-sky-300">💎 {user.blue} Blue</span>
+    <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-2 sm:p-4 select-none">
+      <div
+        className={`w-full ${
+          station === 'minirace' ? 'max-w-lg p-3 sm:p-4 space-y-2' : 'max-w-md p-4 sm:p-5 space-y-3.5'
+        } max-h-[84dvh] overflow-y-auto game-scroll rounded-3xl bg-[#0f172a] border-[3px] border-amber-400 text-white shadow-2xl`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="font-display text-lg sm:text-xl font-bold text-amber-300 leading-tight">{title}</h3>
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2.5 text-[11px] font-num font-bold bg-slate-900 rounded-xl px-2.5 py-1 border border-slate-800">
+              <span className="text-amber-300">🪙 {user.gold}</span>
+              <span className="text-sky-300">💎 {user.blue}</span>
+            </div>
+            <button
+              onClick={onClose}
+              className="w-8 h-8 rounded-full bg-red-600 border-2 border-slate-950 flex items-center justify-center cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
         {station === 'slots' && (
@@ -1609,8 +1646,8 @@ export function CasinoStationModal({
                 className="w-52 h-52 rounded-full drop-shadow-2xl"
               >
                 <circle cx="110" cy="110" r="106" fill="#0f172a" stroke="#facc15" strokeWidth="6" />
-                {WHEEL_SEGMENTS.map((seg, idx) => {
-                  const n = WHEEL_SEGMENTS.length;
+                {wheelSegments.map((seg, idx) => {
+                  const n = wheelSegments.length;
                   const step = (Math.PI * 2) / n;
                   const a0 = -Math.PI / 2 + idx * step;
                   const a1 = a0 + step;
@@ -1732,184 +1769,255 @@ export function CasinoStationModal({
         )}
 
         {station === 'minirace' && (
-          <div className="space-y-3 text-center">
-            {/* Header Status Bar */}
-            <div className="flex items-center justify-between bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs gap-2">
-              <span className="font-bold text-amber-300">
-                {raceIsRacing
-                  ? `🏁 SPRINT LIVE · ${raceSecondsLeft.toFixed(1)}s`
-                  : ballRaceState?.status === 'finished' && ballRaceState.winner
-                    ? `🏆 WINNER: ${ballRaceState.winner.toUpperCase()} (${ballRaceState.multiplier || 4}× PAYOUT)`
-                    : `🏁 4-Player Lobby · ${ballRaceState?.multiplier || 4}× Blue Multiplier`}
+          <div className="space-y-2.5 text-center">
+            {/* Compact Status Bar */}
+            <div className="flex items-center justify-between bg-gradient-to-r from-indigo-950 via-slate-900 to-purple-950 border border-indigo-500/50 rounded-xl px-3 py-1.5 text-xs gap-2">
+              <span className="font-bold text-amber-300 truncate">
+                {raceInCountdown
+                  ? `🚦 STARTING GATE · ${countdownStep}`
+                  : raceIsRacing
+                    ? `🏁 SPRINTING · ${raceSecondsLeft.toFixed(1)}s`
+                    : ballRaceState?.status === 'finished' && ballRaceState.winner
+                      ? `🏆 ${ballRaceState.winner.toUpperCase()} WON (${ballRaceState.multiplier || 4}×)`
+                      : `🏁 4-Ball Arena · ${ballRaceState?.multiplier || 4}× Win Pool`}
               </span>
-              <span className="px-2.5 py-0.5 rounded-md bg-sky-500/20 border border-sky-400/60 font-num text-[11px] font-extrabold text-sky-200">
-                💎 {totalRaceBlue} Staked
+              <span className="px-2 py-0.5 rounded-md bg-sky-500/20 border border-sky-400/60 font-num text-[11px] font-extrabold text-sky-200 shrink-0">
+                💎 {totalRaceBlue} Pot
               </span>
             </div>
 
-            {/* Spectator Mode Notice if Racing */}
-            {raceIsRacing && (
-              <div className="px-3 py-2 rounded-xl bg-amber-500/20 border border-amber-400 text-amber-200 text-xs font-bold flex items-center justify-center gap-2">
-                <span>🔒 SPECTATOR MODE ACTIVE · Sprint in progress (10s)!</span>
-              </div>
-            )}
-
-            {/* Finished Outcome & Payout Split Notice */}
-            {ballRaceState?.status === 'finished' && ballRaceState.winner && (
-              <div className="p-3 rounded-xl bg-emerald-500/20 border-2 border-emerald-400 text-left space-y-1">
-                <div className="flex items-center justify-between">
-                  <span className="font-display font-bold text-sm text-emerald-300">
-                    🏆 {ballRaceState.winner} Ball Won the Race!
+            {/* Finished Banner (Compact) */}
+            {ballRaceState?.status === 'finished' && ballRaceState.winner && (() => {
+              const myBet = ballRaceState.bets.find(b => b.username.toLowerCase() === user.username.toLowerCase());
+              return (
+                <div className="px-3 py-2 rounded-xl bg-gradient-to-r from-emerald-500/25 via-teal-500/15 to-amber-500/20 border border-emerald-400 flex items-center justify-between gap-2 text-left text-xs">
+                  <span className="font-display font-bold text-emerald-200">
+                    🏆 {ballRaceState.winner} Ball Won!
                   </span>
-                  <span className="text-[11px] font-extrabold text-amber-300 font-num">
-                    {ballRaceState.multiplier || 4}× Payout Pool
-                  </span>
+                  {myBet ? (
+                    myBet.won && typeof myBet.payout === 'number' ? (
+                      <span className="font-extrabold text-amber-300 font-num">+{myBet.payout} 💎 Won!</span>
+                    ) : (
+                      <span className="font-bold text-rose-300">Picked {myBet.color}</span>
+                    )
+                  ) : (
+                    <span className="text-[11px] text-slate-300">Next race open!</span>
+                  )}
                 </div>
-                {(() => {
-                  const myBet = ballRaceState.bets.find(b => b.username.toLowerCase() === user.username.toLowerCase());
-                  if (myBet && myBet.won && typeof myBet.payout === 'number') {
-                    return (
-                      <div className="text-xs font-bold text-amber-200">
-                        🎉 YOU WON! Split prize awarded: +{myBet.payout} 💎 Blue Coins!
-                      </div>
-                    );
-                  }
-                  if (myBet) {
-                    return (
-                      <div className="text-xs text-rose-300 font-bold">
-                        Better luck next sprint! Your bet was on {myBet.color}.
-                      </div>
-                    );
-                  }
-                  return (
-                    <div className="text-[11px] text-slate-300">
-                      Join the next 4-player lobby below!
-                    </div>
-                  );
-                })()}
-              </div>
-            )}
+              );
+            })()}
 
-            {/* 4-Player Pre-race Lobby Grid */}
-            <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-2.5 space-y-1.5 text-left">
-              <div className="flex items-center justify-between text-[11px] font-extrabold uppercase tracking-wider text-slate-400 px-1">
-                <span>Lobby Players ({(ballRaceState?.bets || []).length}/4)</span>
-                <span>Ready Status</span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                {[0, 1, 2, 3].map(slotIdx => {
-                  const bet = (ballRaceState?.bets || [])[slotIdx];
-                  if (!bet) {
-                    return (
-                      <div
-                        key={slotIdx}
-                        className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-2 flex items-center justify-between text-xs text-slate-500"
-                      >
-                        <span>Slot #{slotIdx + 1} Open</span>
-                        <span className="text-[10px] italic">Waiting...</span>
-                      </div>
-                    );
-                  }
-                  const isMe = bet.username.toLowerCase() === user.username.toLowerCase();
-                  const laneDef = RACE_LANES.find(l => l.name === bet.color);
+            {/* Colorful 4-Lane Glossy Ball Track */}
+            <div className="relative rounded-2xl bg-gradient-to-b from-slate-950 via-[#0b1328] to-slate-950 border-2 border-amber-400/70 p-2.5 space-y-1.5 text-left shadow-inner overflow-hidden">
+              {/* Start & Checkered Finish Lines */}
+              <div className="relative space-y-1.5">
+                {RACE_LANES.map(lane => {
+                  const pct = Math.min(100, Math.max(0, raceProgress[lane.name] ?? 0));
+                  const leftPos = 6 + (pct / 100) * 86;
+                  const rank = raceRankMap[lane.name];
+                  const isWinner = ballRaceState?.status === 'finished' && ballRaceState.winner === lane.name;
+                  const isLeader = (raceIsRacing && !raceInCountdown && rank === 1) || isWinner;
+
+                  const laneThemes: Record<BallRaceColor, { track: string; trail: string; ballDark: string; text: string }> = {
+                    Red: {
+                      track: 'from-rose-950/90 via-red-950/50 to-slate-900 border-rose-500/50',
+                      trail: 'from-rose-600/55 via-red-500/75 to-rose-400',
+                      ballDark: '#991b1b',
+                      text: 'text-rose-200',
+                    },
+                    Blue: {
+                      track: 'from-sky-950/90 via-blue-950/50 to-slate-900 border-sky-400/50',
+                      trail: 'from-blue-600/55 via-sky-500/75 to-cyan-300',
+                      ballDark: '#075985',
+                      text: 'text-sky-200',
+                    },
+                    Lime: {
+                      track: 'from-emerald-950/90 via-green-950/50 to-slate-900 border-emerald-400/50',
+                      trail: 'from-green-600/55 via-emerald-500/75 to-lime-300',
+                      ballDark: '#166534',
+                      text: 'text-emerald-200',
+                    },
+                    Gold: {
+                      track: 'from-amber-950/90 via-yellow-950/45 to-slate-900 border-amber-400/55',
+                      trail: 'from-orange-500/55 via-amber-400/80 to-yellow-200',
+                      ballDark: '#92400e',
+                      text: 'text-amber-200',
+                    },
+                  };
+                  const th = laneThemes[lane.name];
+
                   return (
                     <div
-                      key={slotIdx}
-                      className={`rounded-xl border p-2 flex items-center justify-between ${
-                        isMe ? 'bg-sky-950/50 border-sky-400/80' : 'bg-slate-900 border-slate-700'
-                      }`}
+                      key={lane.name}
+                      className={`relative h-8 rounded-full bg-gradient-to-r ${th.track} border overflow-hidden flex items-center px-2`}
                     >
-                      <div className="min-w-0 pr-1">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className="w-2.5 h-2.5 rounded-full shrink-0"
-                            style={{ backgroundColor: laneDef?.bg || '#fff' }}
-                          />
-                          <span className="font-display font-bold text-xs text-white truncate">
-                            {bet.username} {isMe && '(You)'}
-                          </span>
-                        </div>
-                        <div className="text-[10px] font-num text-sky-300 font-bold ml-4">
-                          💎 {bet.betBlue} on {bet.color}
+                      <span className={`text-[10px] font-black uppercase tracking-wide w-10 z-10 shrink-0 ${th.text}`}>
+                        {lane.name}
+                      </span>
+
+                      <div className="flex-1 relative h-full flex items-center">
+                        {/* Starting gate marker */}
+                        <div className="absolute left-[6%] inset-y-1 w-[2px] bg-white/25 rounded-full" />
+                        {/* Checkered finish line */}
+                        <div
+                          className="absolute right-2 inset-y-0.5 w-2 rounded-sm opacity-85"
+                          style={{
+                            backgroundImage:
+                              'repeating-linear-gradient(0deg, #fff 0 4px, #0f172a 4px 8px)',
+                          }}
+                        />
+
+                        {/* Colored speed trail */}
+                        <div
+                          className={`absolute left-0 top-1.5 bottom-1.5 rounded-full bg-gradient-to-r ${th.trail} transition-none`}
+                          style={{ width: `${leftPos}%` }}
+                        />
+
+                        {/* Glossy 3D Ball Orb */}
+                        <div
+                          style={{
+                            left: `${leftPos}%`,
+                            background: `radial-gradient(circle at 32% 28%, #ffffff 0%, ${lane.bg} 45%, ${th.ballDark} 100%)`,
+                            boxShadow: isLeader
+                              ? `0 0 12px 2px ${lane.bg}`
+                              : `0 2px 6px rgba(0,0,0,0.75)`,
+                          }}
+                          className={`absolute -translate-x-1/2 w-6 h-6 rounded-full border-2 border-white/90 z-10 flex items-center justify-center ${
+                            raceInCountdown ? 'animate-pulse' : ''
+                          }`}
+                        >
+                          <span className="w-1.5 h-1.5 rounded-full bg-white/80 -translate-x-1 -translate-y-1" />
                         </div>
                       </div>
+
+                      {/* Live Rank & % Pill */}
                       <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-extrabold shrink-0 ${
-                          bet.ready
-                            ? 'bg-emerald-500 text-slate-950'
-                            : 'bg-amber-400/20 text-amber-300 border border-amber-400/50'
+                        className={`ml-1.5 px-1.5 py-0.5 rounded-md font-num text-[9px] font-black z-10 shrink-0 ${
+                          isLeader
+                            ? 'bg-amber-400 text-slate-950'
+                            : 'bg-slate-950/80 text-slate-300 border border-white/10'
                         }`}
                       >
-                        {bet.ready ? 'READY' : 'WAITING'}
+                        #{rank}
                       </span>
                     </div>
                   );
                 })}
               </div>
-            </div>
 
-            {/* Live 4-Lane Linear Stadium Track */}
-            <div className="rounded-2xl bg-slate-950 border-2 border-emerald-500/60 p-3 space-y-2 text-left">
-              {RACE_LANES.map(lane => (
-                <div
-                  key={lane.name}
-                  className="relative h-7 rounded-full bg-slate-900 border border-slate-800 overflow-hidden flex items-center px-2"
-                >
-                  <span className="text-[10px] font-bold text-slate-400 w-10 z-10">{lane.name}</span>
-                  <div className="flex-1 relative h-full flex items-center">
-                    <div className="absolute right-1.5 inset-y-0 w-1 bg-amber-300/60" />
-                    <div
-                      style={{
-                        left: `${Math.min(94, Math.max(4, raceProgress[lane.name] ?? 6))}%`,
-                        backgroundColor: lane.bg,
-                        borderColor: lane.ring,
-                      }}
-                      className="absolute -translate-x-1/2 w-5 h-5 rounded-full border-2 shadow-md transition-[left] duration-100"
-                    />
+              {/* Start Gate 3-2-1-GO Overlay */}
+              {raceInCountdown && countdownStep && (
+                <div className="absolute inset-0 bg-slate-950/55 flex items-center justify-center pointer-events-none z-20">
+                  <div className="px-5 py-2 rounded-2xl bg-gradient-to-b from-amber-300 to-orange-500 border-2 border-white text-slate-950 font-display text-2xl font-black shadow-2xl tracking-wider">
+                    {countdownStep === 'GO!' ? '🚀 LAUNCH!' : `STARTING IN ${countdownStep}`}
                   </div>
                 </div>
-              ))}
+              )}
             </div>
 
-            {/* Player's Own Lobby Controls (Join / Pick Color / Stake / Ready / Leave) */}
+            {/* Compact 4-Player Lobby Roster */}
+            <div className="grid grid-cols-2 gap-1.5 text-left">
+              {[0, 1, 2, 3].map(slotIdx => {
+                const bet = (ballRaceState?.bets || [])[slotIdx];
+                if (!bet) {
+                  return (
+                    <div
+                      key={slotIdx}
+                      className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 px-2.5 py-1.5 flex items-center justify-between text-[11px] text-slate-500"
+                    >
+                      <span>Slot #{slotIdx + 1}</span>
+                      <span className="text-[10px] italic">Open</span>
+                    </div>
+                  );
+                }
+                const isMe = bet.username.toLowerCase() === user.username.toLowerCase();
+                const laneDef = RACE_LANES.find(l => l.name === bet.color);
+                return (
+                  <div
+                    key={slotIdx}
+                    className={`rounded-xl border px-2.5 py-1.5 flex items-center justify-between gap-1 ${
+                      isMe ? 'bg-sky-950/60 border-sky-400/80' : 'bg-slate-900 border-slate-700'
+                    }`}
+                  >
+                    <div className="min-w-0 flex items-center gap-1.5">
+                      <span
+                        className="w-3 h-3 rounded-full shrink-0 border border-white/60"
+                        style={{ backgroundColor: laneDef?.bg || '#fff' }}
+                      />
+                      <div className="min-w-0">
+                        <div className="font-display font-bold text-[11px] text-white truncate">
+                          {bet.username} {isMe && '(You)'}
+                        </div>
+                        <div className="text-[10px] font-num text-sky-300 font-bold leading-none">
+                          💎 {bet.betBlue} · {bet.color}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[9px] font-black shrink-0 ${
+                        bet.ready
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'bg-amber-400/20 text-amber-300 border border-amber-400/40'
+                      }`}
+                    >
+                      {bet.ready ? 'READY' : 'WAIT'}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Player Controls */}
             {(() => {
               const myBet = ballRaceState?.bets.find(b => b.username.toLowerCase() === user.username.toLowerCase());
               if (raceIsRacing) {
                 return (
-                  <div className="py-2 text-xs font-bold text-slate-400">
-                    Watching live sprint · Controls locked during race
+                  <div className="py-1.5 rounded-xl bg-amber-500/15 border border-amber-400/40 text-xs font-bold text-amber-200">
+                    {raceInCountdown
+                      ? `Get ready! Balls launching (${countdownStep})...`
+                      : `Live Sprint in progress (${raceSecondsLeft.toFixed(1)}s left) · Spectator Mode`}
                   </div>
                 );
               }
 
               return (
-                <div className="space-y-2.5">
-                  {/* Color Picker */}
-                  <div className="grid grid-cols-4 gap-2">
-                    {RACE_LANES.map(lane => (
-                      <button
-                        key={lane.name}
-                        disabled={raceBusy || readyBusy || leaveBusy || Boolean(myBet?.ready)}
-                        onClick={() => setRaceColor(lane.name)}
-                        className={`py-2 rounded-xl border-2 font-display text-xs font-bold cursor-pointer disabled:opacity-50 ${
-                          raceColor === lane.name
-                            ? 'border-white bg-sky-500 text-slate-950 shadow-md'
-                            : 'border-slate-700 bg-slate-800 text-white'
-                        }`}
-                      >
-                        {lane.name}
-                      </button>
-                    ))}
+                <div className="space-y-2">
+                  {/* Colorful Ball Color Picker */}
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {RACE_LANES.map(lane => {
+                      const active = raceColor === lane.name;
+                      return (
+                        <button
+                          key={lane.name}
+                          disabled={raceBusy || readyBusy || leaveBusy || Boolean(myBet?.ready)}
+                          onClick={() => setRaceColor(lane.name)}
+                          className={`py-1.5 px-2 rounded-xl border-2 font-display text-xs font-bold cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5 transition-transform ${
+                            active
+                              ? 'border-white bg-slate-800 text-white scale-[1.03] shadow-lg'
+                              : 'border-slate-800 bg-slate-900/90 text-slate-300 hover:border-slate-600'
+                          }`}
+                          style={active ? { boxShadow: `0 0 12px ${lane.bg}66`, borderColor: lane.bg } : undefined}
+                        >
+                          <span
+                            className="w-3.5 h-3.5 rounded-full border border-white/80 shrink-0"
+                            style={{
+                              background: `radial-gradient(circle at 30% 30%, #fff, ${lane.bg} 65%)`,
+                            }}
+                          />
+                          <span>{lane.name}</span>
+                        </button>
+                      );
+                    })}
                   </div>
 
-                  {/* Stake Presets (Blue Coins Only, Min 100) */}
-                  <div className="flex flex-wrap items-center justify-center gap-2">
+                  {/* Stake Presets */}
+                  <div className="flex flex-wrap items-center justify-center gap-1.5">
                     {[100, 250, 500, 1000].map(amt => (
                       <button
                         key={amt}
                         disabled={raceBusy || readyBusy || leaveBusy || Boolean(myBet?.ready)}
                         onClick={() => setRaceBet(amt)}
-                        className={`px-3 py-1 rounded-lg font-num text-xs font-bold cursor-pointer disabled:opacity-50 ${
+                        className={`px-2.5 py-1 rounded-lg font-num text-xs font-bold cursor-pointer disabled:opacity-50 ${
                           raceBet === amt ? 'bg-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300'
                         }`}
                       >
@@ -1928,38 +2036,38 @@ export function CasinoStationModal({
                   {raceResult && <div className="text-xs font-bold text-emerald-300">{raceResult}</div>}
 
                   {/* Main Action Buttons */}
-                  <div className="space-y-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <button
                       disabled={raceBusy || readyBusy || leaveBusy || Boolean(myBet?.ready) || user.blue < raceBet}
                       onClick={handleMiniRace}
-                      className="arcade-btn w-full py-2.5 rounded-xl bg-gradient-to-b from-sky-400 to-blue-600 border-2 border-slate-950 font-display text-base font-bold text-white cursor-pointer disabled:opacity-50"
+                      className={`arcade-btn py-2 rounded-xl bg-gradient-to-b from-sky-400 to-blue-600 border-2 border-slate-950 font-display text-sm font-bold text-white cursor-pointer disabled:opacity-50 ${
+                        myBet ? '' : 'sm:col-span-2'
+                      }`}
                     >
                       {raceBusy
-                        ? 'Placing Stake...'
+                        ? 'Placing...'
                         : myBet
-                          ? `Update Stake on ${raceColor} (${raceBet} 💎)`
-                          : `Join 4-Player Lobby (${raceBet} 💎)`}
+                          ? `Update (${raceBet} 💎 ${raceColor})`
+                          : `Join Race (${raceBet} 💎 on ${raceColor})`}
                     </button>
 
                     {myBet && (
-                      <div className="grid grid-cols-2 gap-2 pt-1">
+                      <div className="grid grid-cols-2 gap-1.5">
                         <button
                           disabled={readyBusy || leaveBusy}
                           onClick={() => handleReadyToggle(!myBet.ready)}
-                          className={`arcade-btn py-2 rounded-xl border-2 border-slate-950 font-display text-sm font-bold cursor-pointer disabled:opacity-50 ${
-                            myBet.ready
-                              ? 'bg-amber-400 text-slate-950'
-                              : 'bg-emerald-500 text-slate-950'
+                          className={`arcade-btn py-2 rounded-xl border-2 border-slate-950 font-display text-xs font-bold cursor-pointer disabled:opacity-50 ${
+                            myBet.ready ? 'bg-amber-400 text-slate-950' : 'bg-emerald-500 text-slate-950'
                           }`}
                         >
-                          {readyBusy ? 'Saving...' : myBet.ready ? 'Cancel Ready' : 'READY UP (Start)'}
+                          {readyBusy ? '...' : myBet.ready ? 'Unready' : 'START RACE'}
                         </button>
                         <button
                           disabled={leaveBusy || readyBusy}
                           onClick={handleLeaveRace}
-                          className="arcade-btn py-2 rounded-xl bg-rose-600 border-2 border-slate-950 font-display text-sm font-bold text-white cursor-pointer disabled:opacity-50"
+                          className="arcade-btn py-2 rounded-xl bg-rose-600 border-2 border-slate-950 font-display text-xs font-bold text-white cursor-pointer disabled:opacity-50"
                         >
-                          {leaveBusy ? 'Leaving...' : 'Leave & Refund'}
+                          {leaveBusy ? '...' : 'Leave'}
                         </button>
                       </div>
                     )}

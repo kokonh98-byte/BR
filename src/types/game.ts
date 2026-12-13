@@ -493,12 +493,42 @@ export interface CustomCatalogEntry {
   trackColor?: string;
 }
 
+export interface WheelSegmentDef {
+  id: string;
+  label: string;
+  weight: number;
+  color: string;
+  blue: number;
+  gold: number;
+  xp: number;
+  randomItem?: boolean;
+  randomPremium?: boolean;
+}
+
+export interface MysteryPackPoolEntry {
+  kind: 'skin' | 'bg' | 'dog' | OutfitCategory;
+  id: string;
+  weight: number;
+}
+
+export interface MysteryPackPoolConfig {
+  mode: 'all' | 'custom';
+  entries: MysteryPackPoolEntry[];
+  bonusGoldMin?: number;
+  bonusGoldMax?: number;
+  bonusBlueChance?: number;
+  bonusBlueAmount?: number;
+  bonusPowerup?: boolean;
+}
+
 export interface CatalogSyncPayload {
   customItems: CustomCatalogEntry[];
   disabledIds: string[];
   notForSaleIds?: string[];
   itemOffsets: Record<string, ItemOffsetConfig>;
   customPrices: Record<string, { price: number; currency: 'gold' | 'blue' }>;
+  wheelSegments?: WheelSegmentDef[];
+  mysteryPackPool?: MysteryPackPoolConfig;
 }
 
 export type AchievementBadgeTier = 'bronze' | 'silver' | 'gold' | 'diamond';
@@ -558,7 +588,7 @@ export interface OpponentRunner {
 }
 
 export interface TradeItemRef {
-  kind: 'skin' | 'bg' | 'dog' | OutfitCategory;
+  kind: 'skin' | 'bg' | 'dog' | 'pack' | OutfitCategory;
   id: string;
   name: string;
 }
@@ -1258,6 +1288,8 @@ export interface BallRaceLiveState {
   raceId: string;
   status: 'idle' | 'lobby' | 'racing' | 'finished';
   startedAt: number;
+  serverNow?: number;
+  countdownMs?: number;
   durationMs: number;
   multiplier: number;
   maxPlayers: number;

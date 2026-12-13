@@ -1,11 +1,11 @@
 import { useState } from 'react';
 import { Award, CheckCircle2, Lock, ShieldAlert, X } from 'lucide-react';
-import { ACHIEVEMENTS, getAchievementBadgeMeta } from '../data/catalog';
-import type { AchievementBadgeTier, OutfitCategory, UserProfile } from '../types/game';
+import { ACHIEVEMENTS, MYSTERY_PACK_IMAGE_URL, getAchievementBadgeMeta } from '../data/catalog';
+import type { AchievementBadgeTier, TradeItemRef, UserProfile } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
-import { ItemThumb, SkinThumb } from './CharacterPreview';
 import { DailyCheckInModal } from './DailyCheckInModal';
+import { ItemVisualTile } from './ItemVisualTile';
 import type { ActiveModal } from './MainMenu';
 
 interface FeatureModalsProps {
@@ -34,6 +34,7 @@ export function FeatureModals({
     rarity: string;
     duplicate: boolean;
     bonusGold: number;
+    bonusBlue?: number;
     bonusPowerUp: string;
   } | null>(null);
   const [reportTarget, setReportTarget] = useState('');
@@ -68,6 +69,7 @@ export function FeatureModals({
           rarity: string;
           duplicate: boolean;
           bonusGold: number;
+          bonusBlue?: number;
           bonusPowerUp: string;
         };
       }>('/api/pack/open', {
@@ -129,16 +131,20 @@ export function FeatureModals({
             </div>
           )}
 
-          {/* MYSTERY PACKS (Open owned packs, Real-Money Store Coming Soon) */}
+          {/* MYSTERY PACKS (Open owned packs, Tradeable Inventory Item) */}
           {modal === 'packs' && (
             <div className="space-y-4">
               <div className="rounded-2xl bg-gradient-to-br from-purple-900/70 to-indigo-950 border-2 border-purple-400 p-5 text-center">
-                <div className="text-5xl mb-2">📦</div>
+                <img
+                  src={MYSTERY_PACK_IMAGE_URL}
+                  alt="Mystery Pack"
+                  className="w-24 h-24 mx-auto mb-3 rounded-2xl border-2 border-amber-300 shadow-[0_0_24px_rgba(251,191,36,0.45)] object-cover"
+                />
                 <div className="font-display text-xl font-bold">
                   Owned Mystery Packs: <span className="font-num text-amber-300">{user.packs}</span>
                 </div>
                 <p className="text-xs text-purple-200 mt-1 mb-4">
-                  Each pack guarantees a random Skin or Outfit item + 1 bonus PowerUp!
+                  Open to win Skins, Outfits, Backgrounds, Pets &amp; PowerUps — or trade Mystery Packs with players!
                 </p>
                 <button
                   onClick={handleOpenPack}
@@ -152,26 +158,35 @@ export function FeatureModals({
               {packReward && (
                 <div className="rounded-2xl bg-slate-800 border-2 border-amber-400 p-4 flex items-center justify-between gap-2">
                   <div className="flex items-center gap-3">
-                    {packReward.kind === 'skin' ? (
-                      <SkinThumb skinId={packReward.id} size={48} />
-                    ) : (
-                      <ItemThumb category={packReward.kind as OutfitCategory} itemId={packReward.id} size={46} />
-                    )}
+                    <ItemVisualTile
+                      item={{
+                        kind: packReward.kind as TradeItemRef['kind'],
+                        id: packReward.id,
+                        name: packReward.name,
+                      }}
+                      size="md"
+                    />
                     <div>
                       <div className="font-display text-lg font-bold text-amber-300">{packReward.name}</div>
                       <div className="text-xs text-slate-300 capitalize">
-                        {packReward.rarity} {packReward.kind} · +1 {packReward.bonusPowerUp}
+                        {packReward.rarity} {packReward.kind}
+                        {packReward.bonusPowerUp ? ` · +1 ${packReward.bonusPowerUp}` : ''}
+                        {packReward.bonusBlue ? ` · +${packReward.bonusBlue} 💎` : ''}
                       </div>
                     </div>
                   </div>
-                  <div className="text-xs font-bold text-emerald-400 shrink-0">
-                    {packReward.duplicate ? `Duplicate! +${packReward.bonusGold} 🪙` : 'NEW UNLOCK!'}
+                  <div className="text-xs font-bold text-emerald-400 shrink-0 text-right">
+                    {packReward.duplicate
+                      ? `Duplicate! +${packReward.bonusGold} 🪙`
+                      : packReward.bonusGold > 0
+                        ? `NEW UNLOCK! +${packReward.bonusGold} 🪙`
+                        : 'NEW UNLOCK!'}
                   </div>
                 </div>
               )}
 
               <div className="rounded-xl bg-slate-950/75 border border-purple-500/40 px-3.5 py-2.5 text-center text-xs font-bold text-purple-200">
-                Earn Mystery Packs from Daily Login Streaks, Lucky Spin Wheel, or purchase bundles in Coins &amp; Shops → Prem Shop!
+                Earn Mystery Packs from Daily Login Streaks, Lucky Spin Wheel, Player Trades, or Prem Shop bundles!
               </div>
             </div>
           )}

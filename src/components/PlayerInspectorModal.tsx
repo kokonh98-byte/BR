@@ -14,7 +14,15 @@ import {
   UserX,
   X,
 } from 'lucide-react';
-import { ACHIEVEMENTS, DOGS, getAchievementBadgeMeta, getBgDef, getItemDef, getSkinDef } from '../data/catalog';
+import {
+  ACHIEVEMENTS,
+  DOGS,
+  MYSTERY_PACK_IMAGE_URL,
+  getAchievementBadgeMeta,
+  getBgDef,
+  getItemDef,
+  getSkinDef,
+} from '../data/catalog';
 import {
   hasAnyCommandPermission,
   hasStaffPermission,
@@ -43,6 +51,7 @@ interface PlayerInspectorModalProps {
 }
 
 function getInspectedRarity(item: TradeItemRef): string {
+  if (item.kind === 'pack') return 'event';
   if (item.kind === 'skin') return getSkinDef(item.id)?.rarity || 'normal';
   if (item.kind === 'bg') return getBgDef(item.id)?.rarity || 'rare';
   if (item.kind === 'dog') return 'event';
@@ -52,7 +61,15 @@ function getInspectedRarity(item: TradeItemRef): string {
 function InspectedItemTile({ item, qty }: { item: TradeItemRef; qty: number }) {
   const rarityMeta = getRarityMeta(getInspectedRarity(item));
   let thumb: React.ReactNode = null;
-  if (item.kind === 'skin') {
+  if (item.kind === 'pack') {
+    thumb = (
+      <img
+        src={MYSTERY_PACK_IMAGE_URL}
+        alt={item.name || 'Mystery Pack'}
+        className="w-[34px] h-[34px] rounded-lg object-cover border border-amber-400/80 shrink-0"
+      />
+    );
+  } else if (item.kind === 'skin') {
     thumb = <SkinThumb skinId={item.id} size={34} />;
   } else if (item.kind === 'bg') {
     const bg = getBgDef(item.id);

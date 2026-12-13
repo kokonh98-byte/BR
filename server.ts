@@ -699,11 +699,11 @@ app.post('/api/world/minirace', requireAuth, (req, res) => {
       raceId: crypto.randomBytes(6).toString('hex'),
       status: 'lobby',
       startedAt: 0,
-      durationMs: 10_000,
+      durationMs: 12_500,
       multiplier: Math.max(1, Number(store.getSettings().ballRaceMultiplier) || 4),
       maxPlayers: 4,
       winner: null,
-      lanes: { Red: [4], Blue: [4], Lime: [4], Gold: [4] },
+      lanes: { Red: [0], Blue: [0], Lime: [0], Gold: [0] },
       bets: [],
       timer: null,
     };
@@ -3221,6 +3221,8 @@ function toPublicBallRace(r: ServerBallRaceState): BallRaceLiveState {
     raceId: r.raceId,
     status: r.status,
     startedAt: r.startedAt,
+    serverNow: Date.now(),
+    countdownMs: 2500,
     durationMs: r.durationMs,
     multiplier: r.multiplier,
     maxPlayers: r.maxPlayers,
@@ -3243,7 +3245,9 @@ function getOrIdleBallRace(roomId: OpenWorldRoomId): BallRaceLiveState {
     raceId: 'idle',
     status: 'idle',
     startedAt: 0,
-    durationMs: 10_000,
+    serverNow: Date.now(),
+    countdownMs: 2500,
+    durationMs: 12_500,
     multiplier: mult,
     maxPlayers: 4,
     winner: null,
@@ -3256,7 +3260,9 @@ function startBallRaceSprint(roomId: OpenWorldRoomId, race: ServerBallRaceState)
   if (race.timer) clearTimeout(race.timer);
   const colors: BallRaceColor[] = ['Red', 'Blue', 'Lime', 'Gold'];
   const winner = colors[Math.floor(Math.random() * colors.length)];
-  const durationMs = 10_000;
+  const countdownMs = 2500;
+  const sprintMs = 10_000;
+  const durationMs = countdownMs + sprintMs;
   race.status = 'racing';
   race.startedAt = Date.now();
   race.durationMs = durationMs;
@@ -3268,7 +3274,7 @@ function startBallRaceSprint(roomId: OpenWorldRoomId, race: ServerBallRaceState)
   io.to(`world:${roomId}`).emit('world:chat', {
     id: crypto.randomBytes(5).toString('hex'),
     username: 'SYSTEM',
-    text: `🏁 Ball Race started! (${race.bets.length} racer(s), ${race.multiplier}× win pool — Spectator Mode active for 10s)`,
+    text: `🏁 Ball Race starting! (${race.bets.length} racer(s), ${race.multiplier}× win pool — 3-2-1 LAUNCH!)`,
     channel: 'system',
     ts: Date.now(),
   } satisfies WorldChatMessage);
@@ -7602,6 +7608,44 @@ app.post('/api/spin-wheel', requireAuth, async (req, res) => {
   pushUpdatedUserToSockets(r.user.username, r.user);
   syncUserIntoLiveWorld(r.user.username);
   res.json(r);
+});
+
+app.get('/api/admin/lucky-spin/config', requireAdmin, requireAnyAdminPerm(['tab_settings', 'tab_items']), (_req, res) => {
+  res.json({ segments: store.getWheelSegmentsConfig() });
+});
+
+app.post('/api/admin/lucky-spin/config', requireAdmin, requireAnyAdminPerm(['tab_settings', 'tab_items']), async (req, res) => {
+  const actor = getAdminActor(req);
+  const r = store.saveWheelSegmentsConfig(req.body?.segments);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('lucky_spin.config', actor, `Updated Daily Lucky Spin wheel (${r.segments.length} slices)`);
+  io.emit('catalog:sync', r.catalog);
+  await commitAdminMutation(res);
+  if (!res.headersSent) res.json(r);
+});
+
+app.get('/api/admin/mystery-pack/pool', requireAdmin, requireAnyAdminPerm(['tab_settings', 'tab_items']), (_req, res) => {
+  res.json({ pool: store.getMysteryPackPoolConfig() });
+});
+
+app.post('/api/admin/mystery-pack/pool', requireAdmin, requireAnyAdminPerm(['tab_settings', 'tab_items']), async (req, res) => {
+  const actor = getAdminActor(req);
+  const r = store.saveMysteryPackPoolConfig(req.body?.pool || req.body);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit(
+    'mystery_pack.pool',
+    actor,
+    `Updated Mystery Pack drop pool (mode=${r.pool.mode}, entries=${r.pool.entries.length})`,
+  );
+  io.emit('catalog:sync', r.catalog);
+  await commitAdminMutation(res);
+  if (!res.headersSent) res.json(r);
 });
 
 app.post('/api/admin/players/:username/update', requireAdmin, requireAdminPerm('tab_players'), async (req, res) => {

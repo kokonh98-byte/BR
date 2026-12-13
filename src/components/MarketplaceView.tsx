@@ -17,6 +17,7 @@ import {
 import type { Socket } from 'socket.io-client';
 import {
   DOGS,
+  MYSTERY_PACK_IMAGE_URL,
   getBgDef,
   getItemCount,
   getItemDef,
@@ -81,6 +82,7 @@ const SECTORS: Array<{ id: MarketplaceSectorId; label: string }> = [
 ];
 
 function getItemRarity(item: TradeItemRef): Rarity {
+  if (item.kind === 'pack') return 'event';
   if (item.kind === 'skin') return getSkinDef(item.id)?.rarity || 'normal';
   if (item.kind === 'bg') return getBgDef(item.id)?.rarity || 'rare';
   if (item.kind === 'dog') return 'event';
@@ -93,6 +95,16 @@ function getRarityTileBorder(rarity: Rarity): string {
 }
 
 function ItemBadgeIcon({ item, size = 34 }: { item: TradeItemRef; size?: number }) {
+  if (item.kind === 'pack') {
+    return (
+      <img
+        src={MYSTERY_PACK_IMAGE_URL}
+        alt={item.name || 'Mystery Pack'}
+        style={{ width: size, height: size }}
+        className="rounded-lg object-cover border border-amber-400/80 shrink-0"
+      />
+    );
+  }
   if (item.kind === 'skin') return <SkinThumb skinId={item.id} size={size} />;
   if (item.kind === 'bg') {
     const bg = getBgDef(item.id);

@@ -19,9 +19,9 @@ import {
 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import {
-  OPEN_WORLD_EMOTES,
-  WHEEL_SEGMENTS,
+  getEffectiveWheelSegments,
   getUserOwnedTradeableItems,
+  OPEN_WORLD_EMOTES,
 } from '../data/catalog';
 import {
   hasAnyCommandPermission,
@@ -801,7 +801,7 @@ export function OpenWorld({
         durationMs: d.durationMs || 2200,
       });
       const curZ = rigRef.current?.wheelDiscs[0]?.rotation.z || 0;
-      const segCount = Math.max(1, WHEEL_SEGMENTS.length);
+      const segCount = Math.max(1, getEffectiveWheelSegments().length);
       const step = (Math.PI * 2) / segCount;
       const targetCenter = d.segmentIndex * step + step / 2;
       const base = Math.ceil(curZ / (Math.PI * 2)) * (Math.PI * 2);
@@ -862,8 +862,14 @@ export function OpenWorld({
       } else if (d.status === 'finished' && prevStatus === 'racing') {
         sound.roundEnd();
       }
-      ballRaceRef.current = d;
-      setBallRaceState(d);
+      const serverElapsed =
+        d.serverNow && d.startedAt ? Math.max(0, d.serverNow - d.startedAt) : 0;
+      const normalized: BallRaceLiveState =
+        d.status === 'racing' && d.startedAt > 0
+          ? { ...d, startedAt: Date.now() - serverElapsed }
+          : d;
+      ballRaceRef.current = normalized;
+      setBallRaceState(normalized);
     };
 
     const onWorldConfig = (cfg: WorldConfigPayload) => {
@@ -1181,7 +1187,7 @@ export function OpenWorld({
         }
         if (dragStart.moved) {
           camYawRef.current = dragStart.yaw - dx * 0.0065;
-          camPitchRef.current = Math.max(0.24, Math.min(1.15, dragStart.pitch + dy * 0.0045));
+          camPitchRef.current = Math.max(0.26, Math.min(0.92, dragStart.pitch + dy * 0.0045));
         }
         return;
       }
@@ -1263,7 +1269,7 @@ export function OpenWorld({
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       setZoom(z => {
-        const next = Math.max(0.6, Math.min(1.6, Number((z - e.deltaY * 0.0009).toFixed(2))));
+        const next = Math.max(0.72, Math.min(1.35, Number((z - e.deltaY * 0.0009).toFixed(2))));
         zoomRef.current = next;
         return next;
       });
@@ -1285,13 +1291,14 @@ export function OpenWorld({
     window.addEventListener('resize', onResize);
 
     // Initialize camera behind spawn immediately so first frame is clean
-    const startDist = 9.2 / zoomRef.current;
+    const startDist = 8.4 / Math.max(0.72, Math.min(1.35, zoomRef.current));
+    const initPitch = Math.max(0.26, Math.min(0.92, camPitchRef.current));
     camera.position.set(
-      myPosRef.current.x + Math.sin(camYawRef.current) * Math.cos(camPitchRef.current) * startDist,
-      Math.sin(camPitchRef.current) * startDist + 1.3,
-      myPosRef.current.y + Math.cos(camYawRef.current) * Math.cos(camPitchRef.current) * startDist,
+      Math.max(0.28, Math.min(dims.cols - 0.28, myPosRef.current.x + Math.sin(camYawRef.current) * Math.cos(initPitch) * startDist)),
+      Math.max(1.65, Math.min(3.65, Math.sin(initPitch) * startDist + 1.15)),
+      Math.max(0.28, Math.min(dims.rows - 0.28, myPosRef.current.y + Math.cos(camYawRef.current) * Math.cos(initPitch) * startDist)),
     );
-    _lookGoal.set(myPosRef.current.x, 1.0, myPosRef.current.y);
+    _lookGoal.set(myPosRef.current.x, 1.02, myPosRef.current.y);
     camera.lookAt(_lookGoal);
 
     let frameId = 0;
@@ -1394,7 +1401,71 @@ export function OpenWorld({
         }
       }
 
-      // 2. Sync & Animate Live Players + Dressed Stickman + Pets
+      // 1b. Update Chase Camera FIRST (slid laterally near walls so it never crushes into the player or flips 180°)
+      const dist = 8.4 / Math.max(0.72, Math.min(1.35, zoomRef.current));
+      const yaw = camYawRef.current;
+      const pitch = Math.max(0.26, Math.min(0.92, camPitchRef.current));
+      const horiz = Math.cos(pitch) * dist;
+      const vert = Math.sin(pitch) * dist + 1.15;
+
+      const dirX = Math.sin(yaw);
+      const dirZ = Math.cos(yaw);
+      const wallMargin = 0.28;
+      const px = myPosRef.current.x;
+      const pz = myPosRef.current.y;
+
+      let camX = Math.max(wallMargin, Math.min(dims.cols - wallMargin, px + dirX * horiz));
+      let camZ = Math.max(wallMargin, Math.min(dims.rows - wallMargin, pz + dirZ * horiz));
+
+      const minHoriz = 2.55;
+      const dxC = camX - px;
+      const dzC = camZ - pz;
+      const dHoriz = Math.hypot(dxC, dzC);
+      if (dHoriz < minHoriz) {
+        const hitXWall =
+          px + dirX * horiz < wallMargin + 0.05 || px + dirX * horiz > dims.cols - wallMargin - 0.05;
+        const hitZWall =
+          pz + dirZ * horiz < wallMargin + 0.05 || pz + dirZ * horiz > dims.rows - wallMargin - 0.05;
+        const roomCx = dims.cols * 0.5;
+        const roomCz = dims.rows * 0.5;
+        if (hitXWall && !hitZWall) {
+          const signZ = Math.abs(dzC) > 0.2 ? Math.sign(dzC) : pz <= roomCz ? 1 : -1;
+          const neededZ = Math.sqrt(Math.max(0, minHoriz * minHoriz - dxC * dxC));
+          camZ = Math.max(wallMargin, Math.min(dims.rows - wallMargin, pz + signZ * neededZ));
+        } else if (hitZWall && !hitXWall) {
+          const signX = Math.abs(dxC) > 0.2 ? Math.sign(dxC) : px <= roomCx ? 1 : -1;
+          const neededX = Math.sqrt(Math.max(0, minHoriz * minHoriz - dzC * dzC));
+          camX = Math.max(wallMargin, Math.min(dims.cols - wallMargin, px + signX * neededX));
+        } else {
+          const toCenterX = roomCx - px;
+          const toCenterZ = roomCz - pz;
+          const toCenterLen = Math.max(0.01, Math.hypot(toCenterX, toCenterZ));
+          camX = Math.max(wallMargin, Math.min(dims.cols - wallMargin, px + (toCenterX / toCenterLen) * minHoriz));
+          camZ = Math.max(wallMargin, Math.min(dims.rows - wallMargin, pz + (toCenterZ / toCenterLen) * minHoriz));
+        }
+      }
+
+      const finalHoriz = Math.max(1.2, Math.hypot(camX - px, camZ - pz));
+      const zoomRatio = horiz > 0.01 ? Math.min(1, finalHoriz / horiz) : 1;
+      const clampedVert = Math.max(1.65, Math.min(3.65, 1.15 + (vert - 1.15) * (0.45 + 0.55 * zoomRatio)));
+
+      _camGoal.set(camX, clampedVert, camZ);
+      camera.position.x = THREE.MathUtils.damp(camera.position.x, _camGoal.x, 9, dt);
+      camera.position.y = THREE.MathUtils.damp(camera.position.y, _camGoal.y, 9, dt);
+      camera.position.z = THREE.MathUtils.damp(camera.position.z, _camGoal.z, 9, dt);
+
+      _lookGoal.x = THREE.MathUtils.damp(_lookGoal.x, px, 11, dt);
+      _lookGoal.y = 1.02;
+      _lookGoal.z = THREE.MathUtils.damp(_lookGoal.z, pz, 11, dt);
+      camera.lookAt(_lookGoal);
+
+      // Progressive drunk camera sway after 3+ drinks
+      if (drunkRef.current >= 3) {
+        const drunkIntensity = Math.min(1, (drunkRef.current - 2) / 4);
+        camera.rotation.z += Math.sin(nowSec * 1.45) * 0.055 * drunkIntensity;
+      }
+
+      // 2. Sync & Animate Live Players + Dressed Stickman + Pets (always facing actual camera.position so never thin!)
       const currentPlayers = playersRef.current;
       const mySid = socketRef.current?.id;
       if (mySid && currentPlayers[mySid]) {
@@ -1447,7 +1518,8 @@ export function OpenWorld({
         const dr = playerDrinksRef.current[p.id];
         const activeSip = dr && dr.untilMs > dateNow ? { id: dr.id, untilMs: dr.untilMs } : null;
         const playerDrunk = isSelf ? drunkRef.current : p.drunkLevel || 0;
-        animateAvatar3D(av, p, camYawRef.current, nowMs, nowSec, moving, seated, activeSip, playerDrunk);
+        const faceYaw = Math.atan2(camera.position.x - p.x, camera.position.z - p.y);
+        animateAvatar3D(av, p, faceYaw, nowMs, nowSec, moving, seated, activeSip, playerDrunk);
 
         const bubble = bubblesRef.current[p.username];
         const chatStr = bubble && bubble.until > dateNow ? bubble.text : undefined;
@@ -1526,7 +1598,7 @@ export function OpenWorld({
         }
       }
 
-      // 10s Live Room Ball Race 3D oval animation & scoreboard
+      // Live Room Ball Race 3D oval animation (2.5s start gate + 10s sprint) & scoreboard
       const br = ballRaceRef.current;
       let brTotalBlue = 0;
       let brReadyCount = 0;
@@ -1557,14 +1629,17 @@ export function OpenWorld({
       };
 
       if (br && br.status === 'racing') {
+        const gateMs = br.countdownMs ?? 2500;
         const brElapsed = Math.max(0, dateNow - br.startedAt);
-        const brT = Math.min(1, brElapsed / Math.max(1000, br.durationMs));
+        const sprintTotal = Math.max(1000, (br.durationMs || 12_500) - gateMs);
+        const sprintElapsed = Math.max(0, brElapsed - gateMs);
+        const brT = Math.min(1, sprintElapsed / sprintTotal);
         let bestProg = -1;
         let leaderCol: BallRaceColor | null = null;
         for (const rb of rig.raceBalls) {
           const kf = br.lanes?.[rb.color];
-          let pct = 4;
-          if (kf && kf.length > 0) {
+          let pct = 0;
+          if (brElapsed >= gateMs && kf && kf.length > 0) {
             const idx = brT * (kf.length - 1);
             const lo = Math.floor(idx);
             const hi = Math.min(kf.length - 1, lo + 1);
@@ -1577,12 +1652,12 @@ export function OpenWorld({
           const frac = Math.min(1, Math.max(0, pct / 100));
           rb.mesh.position.x = rb.startX + (rb.finishX - rb.startX) * frac;
           rb.mesh.position.z = rb.laneZ;
-          rb.mesh.rotation.z = -(rb.mesh.position.x - rb.startX) * 3;
+          rb.mesh.rotation.z = brElapsed < gateMs ? Math.sin(nowSec * 18) * 0.2 : -(rb.mesh.position.x - rb.startX) * 3;
         }
         raceOpts = {
           status: 'racing',
-          secondsLeft: Math.max(0, (br.durationMs - brElapsed) / 1000),
-          leader: leaderCol,
+          secondsLeft: Math.max(0, ((br.durationMs || 12_500) - brElapsed) / 1000),
+          leader: brElapsed < gateMs ? null : leaderCol,
           betCount: br.bets.length,
           readyCount: brReadyCount,
           totalBlue: brTotalBlue,
@@ -1593,7 +1668,7 @@ export function OpenWorld({
         for (const rb of rig.raceBalls) {
           const isWinner = br.winner === rb.color;
           const kf = br.lanes?.[rb.color];
-          const finalPct = kf && kf.length > 0 ? kf[kf.length - 1] : (isWinner ? 100 : 88);
+          const finalPct = kf && kf.length > 0 ? kf[kf.length - 1] : isWinner ? 100 : 88;
           const frac = Math.min(1, Math.max(0, finalPct / 100));
           rb.mesh.position.x = rb.startX + (rb.finishX - rb.startX) * frac;
           rb.mesh.position.z = rb.laneZ;
@@ -1662,7 +1737,7 @@ export function OpenWorld({
         fr.scale.set(s, s, 1);
       }
       animateFountainDroplets(rig, nowSec);
-      animateBartenders(rig, camYawRef.current, nowMs, nowSec, dt);
+      animateBartenders(rig, camYawRef.current, nowMs, nowSec, dt, camera.position.x, camera.position.z);
       syncStationScreens3D(rig, { wheel: wheelOpts, slots: slotsOpts, race: raceOpts }, nowMs);
 
       for (const cfNode of rig.coinFlipNodes) {
@@ -1680,51 +1755,6 @@ export function OpenWorld({
         walkMarker.rotation.y = nowSec * 2.2;
       } else {
         walkMarker.visible = false;
-      }
-
-      // 4. Smooth Behind-Character Chase Camera Clamped Closer Along Look Ray Near Walls (No Ceiling Climb)
-      const dist = 9.2 / zoomRef.current;
-      const yaw = camYawRef.current;
-      const pitch = camPitchRef.current;
-      const horiz = Math.cos(pitch) * dist;
-      const vert = Math.sin(pitch) * dist + 1.35;
-
-      const dirX = Math.sin(yaw);
-      const dirZ = Math.cos(yaw);
-      const wallMargin = 0.65;
-      const px = myPosRef.current.x;
-      const pz = myPosRef.current.y;
-
-      let maxHoriz = horiz;
-      if (Math.abs(dirX) > 1e-4) {
-        const boundX = dirX > 0 ? dims.cols - wallMargin : wallMargin;
-        maxHoriz = Math.min(maxHoriz, Math.max(0.45, (boundX - px) / dirX));
-      }
-      if (Math.abs(dirZ) > 1e-4) {
-        const boundZ = dirZ > 0 ? dims.rows - wallMargin : wallMargin;
-        maxHoriz = Math.min(maxHoriz, Math.max(0.45, (boundZ - pz) / dirZ));
-      }
-
-      const clampedHoriz = Math.max(0.45, Math.min(horiz, maxHoriz));
-      const clampedCamX = Math.max(wallMargin, Math.min(dims.cols - wallMargin, px + dirX * clampedHoriz));
-      const clampedCamZ = Math.max(wallMargin, Math.min(dims.rows - wallMargin, pz + dirZ * clampedHoriz));
-      const zoomRatio = horiz > 0.01 ? clampedHoriz / horiz : 1;
-      const clampedVert = 1.35 + (vert - 1.35) * zoomRatio;
-
-      _camGoal.set(clampedCamX, clampedVert, clampedCamZ);
-      camera.position.x = THREE.MathUtils.damp(camera.position.x, _camGoal.x, 8, dt);
-      camera.position.y = THREE.MathUtils.damp(camera.position.y, _camGoal.y, 8, dt);
-      camera.position.z = THREE.MathUtils.damp(camera.position.z, _camGoal.z, 8, dt);
-
-      _lookGoal.x = THREE.MathUtils.damp(_lookGoal.x, myPosRef.current.x, 10, dt);
-      _lookGoal.y = 1.05;
-      _lookGoal.z = THREE.MathUtils.damp(_lookGoal.z, myPosRef.current.y, 10, dt);
-      camera.lookAt(_lookGoal);
-
-      // Progressive drunk camera sway after 3+ drinks
-      if (drunkRef.current >= 3) {
-        const drunkIntensity = Math.min(1, (drunkRef.current - 2) / 4);
-        camera.rotation.z += Math.sin(nowSec * 1.45) * 0.055 * drunkIntensity;
       }
 
       // 5. Throttled Zone + Nearby [E] Prompt + Minimap Sync

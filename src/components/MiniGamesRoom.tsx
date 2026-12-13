@@ -76,6 +76,7 @@ const ROOM_META: Array<{ id: MiniGameKind; label: string; short: string; icon: s
 ];
 
 function getTradeItemRarity(item: TradeItemRef): string | undefined {
+  if (item.kind === 'pack') return 'event';
   if (item.kind === 'skin') return getSkinDef(item.id)?.rarity;
   if (item.kind === 'bg') return getBgDef(item.id)?.rarity;
   if (item.kind === 'dog') {

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ShoppingBag, Trash2, X } from 'lucide-react';
 import {
   DOGS,
+  MYSTERY_PACK_IMAGE_URL,
   POWERUP_INFO,
   getEffectiveBgs,
   getEffectiveItems,
@@ -190,7 +191,12 @@ export function InventoryScreen({
                 onClick={() => { sound.click(); onOpenPacks(); }}
                 className="arcade-btn relative flex items-center gap-1.5 px-3 sm:px-4 py-1.5 rounded-full bg-gradient-to-b from-amber-300 to-amber-500 border border-amber-200/60 text-slate-900 font-display text-xs sm:text-sm font-bold shadow cursor-pointer whitespace-nowrap"
               >
-                <span>📦 Packs ({user.packs})</span>
+                <img
+                  src={MYSTERY_PACK_IMAGE_URL}
+                  alt="Mystery Pack"
+                  className="w-5 h-5 rounded-md object-cover border border-slate-900"
+                />
+                <span>Packs ({user.packs})</span>
               </button>
             )}
 
@@ -407,8 +413,8 @@ export function InventoryScreen({
           </div>
         </div>
 
-        {/* OWNED DOGS + OWNED POWERUPS FOOTER */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pb-4">
+        {/* OWNED DOGS + MYSTERY PACKS + OWNED POWERUPS FOOTER */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pb-4">
           <div className="bg-slate-950/70 backdrop-blur-md border border-white/15 rounded-3xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xl">
             <div>
               <span className="font-display text-base font-bold text-white block">
@@ -436,6 +442,37 @@ export function InventoryScreen({
                 )}
               </div>
             </div>
+          </div>
+
+          <div className="bg-slate-950/70 backdrop-blur-md border border-amber-400/35 rounded-3xl p-3.5 flex items-center justify-between gap-3 shadow-xl">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="relative w-12 h-12 rounded-2xl border-2 border-amber-400 overflow-hidden shrink-0 bg-slate-900">
+                <img
+                  src={MYSTERY_PACK_IMAGE_URL}
+                  alt="Mystery Pack"
+                  className="w-full h-full object-cover"
+                />
+                {user.packs > 0 && (
+                  <span className="absolute bottom-0 right-0 px-1 bg-black/85 text-amber-300 font-num text-[10px] font-extrabold rounded-tl">
+                    ×{user.packs}
+                  </span>
+                )}
+              </div>
+              <div className="min-w-0">
+                <span className="font-display text-base font-bold text-amber-300 block truncate">
+                  Mystery Pack
+                </span>
+                <span className="text-[11px] text-slate-300 block">
+                  {user.packs > 0 ? `${user.packs} ready to open or trade` : 'Win from Lucky Spin or trade'}
+                </span>
+              </div>
+            </div>
+            <button
+              onClick={() => { sound.click(); onOpenPacks(); }}
+              className="arcade-btn px-3.5 py-2 rounded-xl bg-gradient-to-b from-amber-300 to-amber-500 border-2 border-slate-950 text-slate-950 font-display font-bold text-xs shadow cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {user.packs > 0 ? 'Open Pack' : 'View'}
+            </button>
           </div>
 
           <div className="bg-slate-950/70 backdrop-blur-md border border-white/15 rounded-3xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xl">

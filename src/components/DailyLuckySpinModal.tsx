@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { Sparkles, X } from 'lucide-react';
 import type { UserProfile } from '../types/game';
-import { WHEEL_SEGMENTS } from '../data/catalog';
+import {
+  getEffectiveWheelSegments,
+  MYSTERY_PACK_IMAGE_URL,
+  subscribeCatalog,
+} from '../data/catalog';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { SkinThumb } from './CharacterPreview';
@@ -33,12 +37,16 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
   const [rewardDetail, setRewardDetail] = useState<SpinRewardSummary | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const [, setCatTick] = useState(0);
+
+  useEffect(() => subscribeCatalog(() => setCatTick(v => v + 1)), []);
 
   useEffect(() => {
     const t = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(t);
   }, []);
 
+  const wheelSegments = getEffectiveWheelSegments();
   const lastTs = user.lastLuckySpinTs || 0;
   const canSpin = !lastTs || now - lastTs >= COOLDOWN_MS;
   const remainingMs = Math.max(0, lastTs ? COOLDOWN_MS - (now - lastTs) : 0);
@@ -46,8 +54,8 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
   const mins = Math.floor((remainingMs % 3600000) / 60000);
   const secs = Math.floor((remainingMs % 60000) / 1000);
 
-  const sliceDeg = 360 / WHEEL_SEGMENTS.length;
-  const conicGradient = `conic-gradient(${WHEEL_SEGMENTS.map((seg, i) => {
+  const sliceDeg = 360 / Math.max(1, wheelSegments.length);
+  const conicGradient = `conic-gradient(${wheelSegments.map((seg, i) => {
     const start = (i * sliceDeg).toFixed(2);
     const end = ((i + 1) * sliceDeg).toFixed(2);
     return `${seg.color} ${start}deg ${end}deg`;
@@ -76,7 +84,7 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
 
       const idx = Math.max(
         0,
-        WHEEL_SEGMENTS.findIndex(s => s.id === res.segmentId),
+        wheelSegments.findIndex(s => s.id === res.segmentId),
       );
       // Slice `idx` spans [idx*sliceDeg, (idx+1)*sliceDeg] clockwise from 12 o'clock.
       // Rotating wheel clockwise by `targetAngle` brings slice center under top pointer when (targetAngle % 360) == 360 - centerAngle.
@@ -134,6 +142,21 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
         {resultMessage && (
           <div className="mb-4 p-3 rounded-2xl bg-gradient-to-r from-amber-500/20 via-yellow-500/20 to-emerald-500/20 border border-amber-400 text-center space-y-2">
             <div className="text-sm font-extrabold text-amber-200">🎉 {resultMessage}</div>
+            {rewardDetail && rewardDetail.pack > 0 && (
+              <div className="flex items-center justify-center gap-2.5 bg-slate-900/80 rounded-xl p-2 border border-amber-400/50">
+                <img
+                  src={MYSTERY_PACK_IMAGE_URL}
+                  alt="Mystery Pack"
+                  className="w-11 h-11 rounded-xl border border-amber-300 object-cover shrink-0"
+                />
+                <div className="text-left">
+                  <div className="text-xs font-extrabold text-amber-300">+{rewardDetail.pack} Mystery Pack</div>
+                  <div className="text-[10px] text-slate-300">
+                    Open in Packs or trade it with other players!
+                  </div>
+                </div>
+              </div>
+            )}
             {rewardDetail?.skinId && (
               <div className="flex items-center justify-center gap-2.5 bg-slate-900/80 rounded-xl p-2 border border-pink-400/40">
                 <SkinThumb skinId={rewardDetail.skinId} size={46} />
@@ -164,7 +187,7 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
             }}
           >
             {/* Divider lines + readable labels */}
-            {WHEEL_SEGMENTS.map((seg, idx) => {
+            {wheelSegments.map((seg, idx) => {
               const startDeg = idx * sliceDeg;
               const midDeg = (idx + 0.5) * sliceDeg;
               return (

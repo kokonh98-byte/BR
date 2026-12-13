@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeftRight, Check, Lock, Plus, ShieldCheck, Unlock, X } from 'lucide-react';
 import {
   DOGS,
+  MYSTERY_PACK_IMAGE_URL,
   getBgDef,
   getItemCount,
   getItemDef,
@@ -33,6 +34,7 @@ interface TradeModalProps {
 }
 
 function getTradeRarity(item: TradeItemRef): Rarity {
+  if (item.kind === 'pack') return 'event';
   if (item.kind === 'skin') return getSkinDef(item.id)?.rarity || 'normal';
   if (item.kind === 'bg') return getBgDef(item.id)?.rarity || 'rare';
   if (item.kind === 'dog') return 'event';
@@ -45,6 +47,15 @@ function raritySquareStyle(r: Rarity): string {
 }
 
 function TradeItemBadge({ item }: { item: TradeItemRef }) {
+  if (item.kind === 'pack') {
+    return (
+      <img
+        src={MYSTERY_PACK_IMAGE_URL}
+        alt={item.name || 'Mystery Pack'}
+        className="w-8 h-8 rounded-lg border border-amber-400/80 object-cover shrink-0"
+      />
+    );
+  }
   if (item.kind === 'skin') {
     return <SkinThumb skinId={item.id} size={34} />;
   }

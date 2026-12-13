@@ -73,7 +73,6 @@ import {
   buildRoomShell3D,
   buildRouletteTable3D,
   buildSeat3D,
-  buildTableDrink3D,
   buildTealGlassTable3D,
   buildVipStage3D,
   buildWalkMarker3D,
@@ -415,18 +414,38 @@ export function OpenWorld({
     const prevSeat = seatedAtRef.current;
     setSeatedAt(null);
     seatedAtRef.current = null;
-    // Nudge slightly away from bar stools or furniture if needed
-    const nudged = rigRef.current
-      ? resolveWorldCollision(
-          myPosRef.current.x,
-          myPosRef.current.y + (prevSeat.isBar ? 0.45 : 0),
-          rigRef.current.colliders,
-          0.34,
-          `seat:${prevSeat.id}`,
-        )
-      : { x: myPosRef.current.x, y: myPosRef.current.y };
-    const nx = Math.max(0.5, Math.min(dims.cols - 0.5, 'z' in nudged ? nudged.x : myPosRef.current.x));
-    const ny = Math.max(0.5, Math.min(dims.rows - 0.5, 'z' in nudged ? nudged.z : myPosRef.current.y));
+    // Step cleanly clear of bar stools and chairs without overlapping the seat collider
+    const colliders = rigRef.current?.colliders || [];
+    const candidates: Array<[number, number]> = prevSeat.isBar
+      ? [
+          [prevSeat.x, prevSeat.y + 1.05],
+          [prevSeat.x - 0.95, prevSeat.y + 0.85],
+          [prevSeat.x + 0.95, prevSeat.y + 0.85],
+          [prevSeat.x, prevSeat.y + 1.25],
+        ]
+      : [
+          [prevSeat.x, prevSeat.y - 0.96],
+          [prevSeat.x, prevSeat.y + 0.96],
+          [prevSeat.x + 0.96, prevSeat.y],
+          [prevSeat.x - 0.96, prevSeat.y],
+        ];
+    let bestPos = { x: prevSeat.x, z: prevSeat.y + (prevSeat.isBar ? 1.05 : 0.92) };
+    let bestClear = -1;
+    for (const [cx, cy] of candidates) {
+      const clampedX = Math.max(0.6, Math.min(dims.cols - 0.6, cx));
+      const clampedZ = Math.max(0.6, Math.min(dims.rows - 0.6, cy));
+      const resolved = colliders.length
+        ? resolveWorldCollision(clampedX, clampedZ, colliders, 0.34)
+        : { x: clampedX, z: clampedZ };
+      const distFromSeat = Math.hypot(resolved.x - prevSeat.x, resolved.z - prevSeat.y);
+      if (distFromSeat > bestClear) {
+        bestClear = distFromSeat;
+        bestPos = resolved;
+      }
+      if (distFromSeat >= 0.72) break;
+    }
+    const nx = Math.max(0.5, Math.min(dims.cols - 0.5, bestPos.x));
+    const ny = Math.max(0.5, Math.min(dims.rows - 0.5, bestPos.z));
     myPosRef.current = { x: nx, y: ny, targetX: nx, targetY: ny };
     socketRef.current?.emit('world:sit', { seatId: null, x: nx, y: ny });
     socketRef.current?.emit('world:move', { x: nx, y: ny, targetX: nx, targetY: ny });
@@ -1101,9 +1120,6 @@ export function OpenWorld({
     const walkMarker = buildWalkMarker3D();
     scene.add(walkMarker);
 
-    // Active 3D table/bar drink props per player
-    const drinkPropsMap = new Map<string, { group: THREE.Group; key: string }>();
-
     // Pre-compile shaders on hardware GPU
     if (!isSoftwareGl) {
       renderer.compile(scene, camera);
@@ -1440,40 +1456,10 @@ export function OpenWorld({
         syncAvatarBadge3D(av, p, isSelf, chatStr, emoteStr);
       }
 
-      // Sync 3D Table/Bar Drink Props placed next to drinking players
-      for (const [pid, dProp] of drinkPropsMap.entries()) {
-        const rec = playerDrinksRef.current[pid];
-        const p = currentPlayers[pid];
-        if (!rec || rec.expiresPropMs <= dateNow || !p || Math.hypot(p.x - rec.x, p.y - rec.y) > 1.2) {
-          scene.remove(dProp.group);
-          dProp.group.traverse(obj => {
-            const m = obj as THREE.Mesh;
-            m.geometry?.dispose();
-            if (Array.isArray(m.material)) m.material.forEach(mat => mat.dispose());
-            else m.material?.dispose();
-          });
-          drinkPropsMap.delete(pid);
-        }
-      }
+      // Prune expired active sip states cleanly (drinks render exclusively in the player's hands)
       for (const [pid, rec] of Object.entries(playerDrinksRef.current)) {
         if (rec.expiresPropMs <= dateNow) {
           delete playerDrinksRef.current[pid];
-          continue;
-        }
-        const p = currentPlayers[pid];
-        if (!p) continue;
-        const propKey = `${rec.id}:${rec.untilMs}`;
-        const existing = drinkPropsMap.get(pid);
-        if (!existing || existing.key !== propKey) {
-          if (existing) scene.remove(existing.group);
-          const cupGroup = buildTableDrink3D(rec.id);
-          // Place cup on adjacent bar/glass table surface if seated near one, else right beside player
-          const nearBar = roomMeta.theme === 'casino' ? Math.hypot(p.x - 19.8, p.y - 4.4) < 3.0 : Math.hypot(p.x - 7.0, p.y - 2.6) < 2.8;
-          const nearTableY = nearBar ? 1.15 : p.sittingAt ? 0.62 : 0.02;
-          const dzOff = nearBar ? -0.65 : p.sittingAt && p.y < 14 ? 0.72 : -0.62;
-          cupGroup.position.set(p.x + 0.25, nearTableY, Math.max(0.6, p.y + dzOff));
-          scene.add(cupGroup);
-          drinkPropsMap.set(pid, { group: cupGroup, key: propKey });
         }
       }
 
@@ -1696,22 +1682,36 @@ export function OpenWorld({
         walkMarker.visible = false;
       }
 
-      // 4. Smooth Behind-Character Chase Camera Strictly Clamped Inside Room Walls
+      // 4. Smooth Behind-Character Chase Camera Clamped Closer Along Look Ray Near Walls (No Ceiling Climb)
       const dist = 9.2 / zoomRef.current;
       const yaw = camYawRef.current;
       const pitch = camPitchRef.current;
       const horiz = Math.cos(pitch) * dist;
       const vert = Math.sin(pitch) * dist + 1.35;
 
-      const rawCamX = myPosRef.current.x + Math.sin(yaw) * horiz;
-      const rawCamZ = myPosRef.current.y + Math.cos(yaw) * horiz;
+      const dirX = Math.sin(yaw);
+      const dirZ = Math.cos(yaw);
       const wallMargin = 0.65;
-      const clampedCamX = Math.max(wallMargin, Math.min(dims.cols - wallMargin, rawCamX));
-      const clampedCamZ = Math.max(wallMargin, Math.min(dims.rows - wallMargin, rawCamZ));
-      const clampedHoriz = Math.hypot(clampedCamX - myPosRef.current.x, clampedCamZ - myPosRef.current.y);
-      const wallLift = Math.max(0, horiz - clampedHoriz) * 0.55;
+      const px = myPosRef.current.x;
+      const pz = myPosRef.current.y;
 
-      _camGoal.set(clampedCamX, vert + wallLift, clampedCamZ);
+      let maxHoriz = horiz;
+      if (Math.abs(dirX) > 1e-4) {
+        const boundX = dirX > 0 ? dims.cols - wallMargin : wallMargin;
+        maxHoriz = Math.min(maxHoriz, Math.max(0.45, (boundX - px) / dirX));
+      }
+      if (Math.abs(dirZ) > 1e-4) {
+        const boundZ = dirZ > 0 ? dims.rows - wallMargin : wallMargin;
+        maxHoriz = Math.min(maxHoriz, Math.max(0.45, (boundZ - pz) / dirZ));
+      }
+
+      const clampedHoriz = Math.max(0.45, Math.min(horiz, maxHoriz));
+      const clampedCamX = Math.max(wallMargin, Math.min(dims.cols - wallMargin, px + dirX * clampedHoriz));
+      const clampedCamZ = Math.max(wallMargin, Math.min(dims.rows - wallMargin, pz + dirZ * clampedHoriz));
+      const zoomRatio = horiz > 0.01 ? clampedHoriz / horiz : 1;
+      const clampedVert = 1.35 + (vert - 1.35) * zoomRatio;
+
+      _camGoal.set(clampedCamX, clampedVert, clampedCamZ);
       camera.position.x = THREE.MathUtils.damp(camera.position.x, _camGoal.x, 8, dt);
       camera.position.y = THREE.MathUtils.damp(camera.position.y, _camGoal.y, 8, dt);
       camera.position.z = THREE.MathUtils.damp(camera.position.z, _camGoal.z, 8, dt);

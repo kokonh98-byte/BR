@@ -1290,11 +1290,42 @@ export function paintBallRaceBoardCanvas(
   const h = cv.height;
   ctx.clearRect(0, 0, w, h);
 
-  ctx.fillStyle = '#1e1b4b';
+  // Dark obsidian holographic background gradient
+  const bg = ctx.createLinearGradient(0, 0, 0, h);
+  bg.addColorStop(0, '#020617');
+  bg.addColorStop(0.55, '#091529');
+  bg.addColorStop(1, '#020617');
+  ctx.fillStyle = bg;
   ctx.fillRect(0, 0, w, h);
-  ctx.strokeStyle = opts.status === 'racing' ? '#fb7185' : opts.status === 'lobby' ? '#facc15' : '#38bdf8';
-  ctx.lineWidth = 6;
-  ctx.strokeRect(6, 6, w - 12, h - 12);
+
+  // Subtle holographic scanlines
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.08)';
+  ctx.lineWidth = 1;
+  for (let y = 8; y < h; y += 8) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(w, y);
+    ctx.stroke();
+  }
+
+  const accent =
+    opts.status === 'racing'
+      ? '#fb7185'
+      : opts.status === 'finished'
+        ? '#4ade80'
+        : opts.status === 'lobby'
+          ? '#facc15'
+          : '#38bdf8';
+
+  ctx.strokeStyle = accent;
+  ctx.lineWidth = 4;
+  ctx.strokeRect(4, 4, w - 8, h - 8);
+
+  // Header telemetry bar
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+  ctx.fillRect(6, 6, w - 12, 42);
+  ctx.fillStyle = accent;
+  ctx.fillRect(6, 46, w - 12, 2);
 
   const mult = opts.multiplier || 4;
   const potBlue = opts.totalBlue || 0;
@@ -1302,41 +1333,41 @@ export function paintBallRaceBoardCanvas(
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillStyle = '#facc15';
-  ctx.font = 'bold 25px Plus Jakarta Sans, sans-serif';
-  ctx.fillText(`BALL RACE · ${mult}× WIN`, w / 2, 36);
+  ctx.fillStyle = '#fde047';
+  ctx.font = '900 22px Plus Jakarta Sans, sans-serif';
+  ctx.fillText(`CYBER BALL RACE · ${mult}× PAYOUT`, w / 2, 27);
 
   if (opts.status === 'racing') {
     ctx.fillStyle = '#fb7185';
-    ctx.font = 'bold 22px Plus Jakarta Sans, sans-serif';
+    ctx.font = '800 24px Plus Jakarta Sans, sans-serif';
     ctx.fillText(
-      `LIVE ${opts.secondsLeft.toFixed(1)}s · #1 ${(opts.leader || '...').toUpperCase()}`,
+      `LIVE ${opts.secondsLeft.toFixed(1)}s  ·  #1 ${(opts.leader || '...').toUpperCase()}`,
       w / 2,
-      82,
+      88,
     );
-    ctx.fillStyle = '#bae6fd';
-    ctx.font = 'bold 16px Plus Jakarta Sans, sans-serif';
-    ctx.fillText(`SPECTATOR MODE · ${potBlue} BLUE POT`, w / 2, 126);
-  } else if (opts.status === 'lobby') {
-    ctx.fillStyle = '#fde047';
-    ctx.font = 'bold 22px Plus Jakarta Sans, sans-serif';
-    ctx.fillText(`LOBBY ${opts.betCount}/4 PLAYERS (${readyCount} READY)`, w / 2, 82);
     ctx.fillStyle = '#7dd3fc';
     ctx.font = 'bold 16px Plus Jakarta Sans, sans-serif';
-    ctx.fillText(`POT: ${potBlue} BLUE · MIN 100 · CLICK TO READY`, w / 2, 126);
+    ctx.fillText(`ARENA POT: ${potBlue} BLUE  ·  TELEMETRY ACTIVE`, w / 2, 134);
+  } else if (opts.status === 'lobby') {
+    ctx.fillStyle = '#fde047';
+    ctx.font = '800 23px Plus Jakarta Sans, sans-serif';
+    ctx.fillText(`GRID LOBBY ${opts.betCount}/4  ·  ${readyCount} READY`, w / 2, 88);
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = 'bold 16px Plus Jakarta Sans, sans-serif';
+    ctx.fillText(`POT: ${potBlue} BLUE  ·  MIN 100 BLUE  ·  CLICK TO JOIN`, w / 2, 134);
   } else if (opts.status === 'finished' && opts.winner) {
     ctx.fillStyle = '#4ade80';
-    ctx.font = 'bold 24px Plus Jakarta Sans, sans-serif';
-    ctx.fillText(`WINNER: ${opts.winner.toUpperCase()} BALL!`, w / 2, 82);
+    ctx.font = '900 26px Plus Jakarta Sans, sans-serif';
+    ctx.fillText(`CHAMPION: ${opts.winner.toUpperCase()} SPHERE!`, w / 2, 88);
     ctx.fillStyle = '#e2e8f0';
     ctx.font = 'bold 16px Plus Jakarta Sans, sans-serif';
-    ctx.fillText(`POT: ${potBlue} BLUE · ${mult}× SHARED PAYOUT`, w / 2, 126);
+    ctx.fillText(`TOTAL POT: ${potBlue} BLUE  ·  ${mult}× SHARED PAYOUT`, w / 2, 134);
   } else {
     ctx.fillStyle = '#f8fafc';
-    ctx.font = 'bold 21px Plus Jakarta Sans, sans-serif';
-    ctx.fillText('MIN 100 BLUE · RED / BLUE / LIME / GOLD', w / 2, 82);
-    ctx.fillStyle = '#fde047';
+    ctx.font = '800 21px Plus Jakarta Sans, sans-serif';
+    ctx.fillText('RED  ·  CYAN  ·  LIME  ·  GOLD SPHERES', w / 2, 88);
+    ctx.fillStyle = '#38bdf8';
     ctx.font = 'bold 16px Plus Jakarta Sans, sans-serif';
-    ctx.fillText('4-PLAYER LOBBY · CLICK TO ENTER', w / 2, 126);
+    ctx.fillText('MIN 100 BLUE  ·  CLICK ARENA TO PLACE WAGER', w / 2, 134);
   }
 }

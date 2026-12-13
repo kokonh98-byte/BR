@@ -12,7 +12,7 @@ import {
   User as UserIcon,
   X,
 } from 'lucide-react';
-import { DOGS, getSkinDef, xpForNextLevel } from '../data/catalog';
+import { ACHIEVEMENTS, DOGS, getAchievementBadgeMeta, getSkinDef, xpForNextLevel } from '../data/catalog';
 import type { AvatarFrameId, UserProfile } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
@@ -466,6 +466,43 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
                     <div className="font-num font-extrabold text-white">{ownedPets.length}</div>
                   </div>
                 </div>
+              </div>
+
+              {/* ACHIEVEMENT BADGES SHOWCASE */}
+              <div className="rounded-2xl bg-slate-950/60 border border-slate-800 p-3.5">
+                <div className="flex items-center justify-between mb-2">
+                  <div className="text-[11px] font-extrabold uppercase tracking-wide text-amber-300">
+                    🏆 Achievement Badges ({user.achievements?.length || 0} / {ACHIEVEMENTS.length})
+                  </div>
+                  <div className="font-num text-[11px] font-bold text-emerald-300">
+                    +
+                    {ACHIEVEMENTS.filter(a => (user.achievements || []).includes(a.id))
+                      .reduce((s, a) => s + a.rewardGold, 0)
+                      .toLocaleString()}
+                    g Earned
+                  </div>
+                </div>
+                {(user.achievements || []).length === 0 ? (
+                  <div className="text-xs text-slate-400 py-2">
+                    Play runs, jump crates, and win races to unlock your first Achievement Badge!
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {ACHIEVEMENTS.filter(a => (user.achievements || []).includes(a.id)).map(a => {
+                      const meta = getAchievementBadgeMeta(a);
+                      return (
+                        <div
+                          key={a.id}
+                          title={`${a.name} (${meta.label}) — ${a.desc}`}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-[11px] font-bold ${meta.bgClass} ${meta.borderClass} text-white`}
+                        >
+                          <span>{meta.icon}</span>
+                          <span>{a.name}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           )}

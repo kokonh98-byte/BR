@@ -4,6 +4,7 @@ import { io, type Socket } from 'socket.io-client';
 import { AdminPanel } from './components/AdminPanel';
 import { AuthScreen } from './components/AuthScreen';
 import { SkinThumb } from './components/CharacterPreview';
+import { DailyLuckySpinModal } from './components/DailyLuckySpinModal';
 import { DailyQuestsModal } from './components/DailyQuestsModal';
 import { FeatureModals } from './components/FeatureModals';
 import { FriendsModal } from './components/FriendsModal';
@@ -24,7 +25,7 @@ import { ShopModal } from './components/ShopModal';
 import { SingleplayerModal } from './components/SingleplayerModal';
 import { TradeModal } from './components/TradeModal';
 import { TradeReputationPromptModal } from './components/TradeReputationPromptModal';
-import { applyCatalogState, subscribeCatalog } from './data/catalog';
+import { ACHIEVEMENTS, applyCatalogState, subscribeCatalog } from './data/catalog';
 import {
   hasAnyCommandPermission,
   isStaffRank,
@@ -220,6 +221,30 @@ export default function App() {
   refreshFriendBadgesRef.current = refreshFriendBadges;
   const userRef = useRef(user);
   userRef.current = user;
+  const trackedAchievementsRef = useRef<{ username: string; ids: Set<string> } | null>(null);
+
+  useEffect(() => {
+    if (!user) {
+      trackedAchievementsRef.current = null;
+      return;
+    }
+    const currentIds = new Set(user.achievements || []);
+    if (!trackedAchievementsRef.current || trackedAchievementsRef.current.username !== user.username) {
+      trackedAchievementsRef.current = { username: user.username, ids: currentIds };
+      return;
+    }
+    const newlyUnlocked = [...currentIds].filter(id => !trackedAchievementsRef.current!.ids.has(id));
+    trackedAchievementsRef.current = { username: user.username, ids: currentIds };
+    if (newlyUnlocked.length > 0) {
+      const firstDef = ACHIEVEMENTS.find(a => a.id === newlyUnlocked[0]);
+      sound.victory();
+      showToastRef.current(
+        firstDef
+          ? `🏆 Achievement Unlocked: ${firstDef.name} (+${firstDef.rewardGold} 🪙)!`
+          : `🏆 ${newlyUnlocked.length} Achievement Badge(s) Unlocked!`,
+      );
+    }
+  }, [user]);
 
   // Dismiss room-scoped giveaway modal whenever player switches room or leaves room screen
   useEffect(() => {
@@ -866,12 +891,22 @@ export default function App() {
         />
       )}
 
+      {activeModal === 'luckySpin' && (
+        <DailyLuckySpinModal
+          user={user}
+          token={token || ''}
+          onUpdateUser={setUser}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
       {activeModal &&
         activeModal !== 'profile' &&
         activeModal !== 'friends' &&
         activeModal !== 'shop' &&
         activeModal !== 'leaderboard' &&
-        activeModal !== 'missions' && (
+        activeModal !== 'missions' &&
+        activeModal !== 'luckySpin' && (
           <FeatureModals
             modal={activeModal}
             user={user}

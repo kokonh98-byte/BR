@@ -344,15 +344,15 @@ export const STREAK_REWARDS = [
 ];
 
 export const WHEEL_SEGMENTS = [
-  { id: 'blue5', label: '5 Blue', weight: 25, color: '#0ea5e9', blue: 5, gold: 0, xp: 0 },
+  { id: 'blue5', label: '5 Blue', weight: 22, color: '#0ea5e9', blue: 5, gold: 0, xp: 0 },
   { id: 'gold50', label: '50 Gold', weight: 20, color: '#f59e0b', blue: 0, gold: 50, xp: 0 },
-  { id: 'xp100', label: '100 XP', weight: 15, color: '#22c55e', blue: 0, gold: 0, xp: 100 },
+  { id: 'xp100', label: '100 XP', weight: 14, color: '#22c55e', blue: 0, gold: 0, xp: 100 },
   { id: 'blue10', label: '10 Blue', weight: 10, color: '#2563eb', blue: 10, gold: 0, xp: 0 },
   { id: 'gold100', label: '100 Gold', weight: 10, color: '#ea580c', blue: 0, gold: 100, xp: 0 },
-  { id: 'xp250', label: '250 XP', weight: 8, color: '#16a34a', blue: 0, gold: 0, xp: 250 },
-  { id: 'item_rare', label: 'Random Item', weight: 7, color: '#9333ea', blue: 0, gold: 0, xp: 50, randomItem: true },
+  { id: 'xp250', label: '250 XP', weight: 7, color: '#16a34a', blue: 0, gold: 0, xp: 250 },
+  { id: 'item_rare', label: 'Mystery Pack', weight: 9, color: '#9333ea', blue: 0, gold: 0, xp: 50, randomItem: true },
   { id: 'gold250', label: '250 Gold', weight: 4, color: '#d97706', blue: 0, gold: 250, xp: 0 },
-  { id: 'item_prem', label: 'Premium Item', weight: 1, color: '#eab308', blue: 2, gold: 0, xp: 100, randomPremium: true },
+  { id: 'item_prem', label: 'Rare Skin!', weight: 4, color: '#ec4899', blue: 2, gold: 0, xp: 100, randomPremium: true },
 ];
 
 export const BAR_DRINKS = [
@@ -372,38 +372,79 @@ export const MISSIONS: MissionDef[] = [
 ];
 
 export const ACHIEVEMENTS: AchievementDef[] = [
-  { id: 'a1', name: 'First Steps', desc: 'Complete your first run', rewardGold: 30, rewardXp: 50, check: u => u.gamesPlayed >= 1 },
-  { id: 'a2', name: 'Getting Warmed Up', desc: 'Complete 5 runs', rewardGold: 60, rewardXp: 100, check: u => u.gamesPlayed >= 5 },
-  { id: 'a3', name: 'Dedicated Runner', desc: 'Complete 20 runs', rewardGold: 150, rewardXp: 250, check: u => u.gamesPlayed >= 20 },
-  { id: 'a4', name: 'Track Veteran', desc: 'Complete 50 runs', rewardGold: 300, rewardXp: 500, check: u => u.gamesPlayed >= 50 },
-  { id: 'a5', name: 'Sprinter', desc: 'Reach 150m in a single run', rewardGold: 40, rewardXp: 60, check: u => u.best >= 150 },
-  { id: 'a6', name: 'Distance Dasher', desc: 'Reach 400m in a single run', rewardGold: 80, rewardXp: 120, check: u => u.best >= 400 },
-  { id: 'a7', name: 'Horizon Chaser', desc: 'Reach 800m in a single run', rewardGold: 150, rewardXp: 240, check: u => u.best >= 800 },
-  { id: 'a8', name: 'Velocity Master', desc: 'Reach 1,500m in a single run', rewardGold: 300, rewardXp: 400, check: u => u.best >= 1500 },
-  { id: 'a9', name: 'Legend of the Track', desc: 'Reach 2,500m in a single run', rewardGold: 500, rewardXp: 800, check: u => u.best >= 2500 },
-  { id: 'a10', name: 'Box Hopper', desc: 'Perform 5 Boxjumps', rewardGold: 40, rewardXp: 60, check: u => u.boxjumps >= 5 },
-  { id: 'a11', name: 'Crate King', desc: 'Perform 25 Boxjumps', rewardGold: 100, rewardXp: 150, check: u => u.boxjumps >= 25 },
-  { id: 'a12', name: 'Parkour Pro', desc: 'Perform 100 Boxjumps', rewardGold: 250, rewardXp: 350, check: u => u.boxjumps >= 100 },
-  { id: 'a13', name: 'Pocket Change', desc: 'Hold 200 Gold Coins', rewardGold: 30, rewardXp: 40, check: u => u.gold >= 200 },
-  { id: 'a14', name: 'Coin Collector', desc: 'Hold 1,000 Gold Coins', rewardGold: 100, rewardXp: 150, check: u => u.gold >= 1000 },
-  { id: 'a15', name: 'High Roller', desc: 'Hold 5,000 Gold Coins', rewardGold: 250, rewardXp: 400, check: u => u.gold >= 5000 },
-  { id: 'a16', name: 'Gem Hunter', desc: 'Hold 5 Blue Coins', rewardGold: 50, rewardXp: 80, check: u => u.blue >= 5 },
-  { id: 'a17', name: 'Sapphire Vault', desc: 'Hold 20 Blue Coins', rewardGold: 150, rewardXp: 220, check: u => u.blue >= 20 },
-  { id: 'a18', name: 'Rising Star', desc: 'Reach Level 3', rewardGold: 60, rewardXp: 100, check: u => u.level >= 3 },
-  { id: 'a19', name: 'Seasoned Pro', desc: 'Reach Level 7', rewardGold: 150, rewardXp: 250, check: u => u.level >= 7 },
-  { id: 'a20', name: 'Elite Athlete', desc: 'Reach Level 15', rewardGold: 350, rewardXp: 500, check: u => u.level >= 15 },
-  { id: 'a21', name: 'Fashionista', desc: 'Own 3 Outfit items', rewardGold: 60, rewardXp: 90, check: u => countOwnedItems(u) >= 3 },
-  { id: 'a22', name: 'Wardrobe Collector', desc: 'Own 10 Outfit items', rewardGold: 160, rewardXp: 240, check: u => countOwnedItems(u) >= 10 },
-  { id: 'a23', name: 'Style Icon', desc: 'Own 20 Outfit items', rewardGold: 320, rewardXp: 450, check: u => countOwnedItems(u) >= 20 },
-  { id: 'a24', name: 'Skin Enthusiast', desc: 'Own 5 Skins', rewardGold: 100, rewardXp: 140, check: u => u.ownedSkins.length >= 5 },
-  { id: 'a25', name: 'Skin Vault', desc: 'Own 12 Skins', rewardGold: 250, rewardXp: 350, check: u => u.ownedSkins.length >= 12 },
-  { id: 'a26', name: 'World Traveler', desc: 'Own 3 Backgrounds', rewardGold: 100, rewardXp: 150, check: u => u.ownedBgs.length >= 3 },
-  { id: 'a27', name: 'Man’s Best Friend', desc: 'Adopt a Dog companion', rewardGold: 100, rewardXp: 150, check: u => u.dog.owned.length > 0 },
-  { id: 'a28', name: 'First Rival', desc: 'Win 1 Multiplayer round', rewardGold: 120, rewardXp: 200, check: u => u.roundsWon >= 1 },
-  { id: 'a29', name: 'Multiplayer Champ', desc: 'Win 5 Multiplayer rounds', rewardGold: 280, rewardXp: 420, check: u => u.roundsWon >= 5 },
-  { id: 'a30', name: 'Ultra Marathon', desc: 'Run 5,000m total distance', rewardGold: 200, rewardXp: 300, check: u => u.totalDistance >= 5000 },
-  { id: 'a31', name: 'Streak Master', desc: 'Reach a 3-day login streak', rewardGold: 200, rewardXp: 300, check: u => (u.loginStreak || 0) >= 3 },
+  { id: 'a1', name: 'First Steps', desc: 'Complete your first run', rewardGold: 30, rewardXp: 50, tier: 'bronze', icon: '👟', progress: u => ({ current: u.gamesPlayed, target: 1 }), check: u => u.gamesPlayed >= 1 },
+  { id: 'a2', name: 'Getting Warmed Up', desc: 'Complete 5 runs', rewardGold: 60, rewardXp: 100, tier: 'bronze', icon: '🏃', progress: u => ({ current: u.gamesPlayed, target: 5 }), check: u => u.gamesPlayed >= 5 },
+  { id: 'a3', name: 'Dedicated Runner', desc: 'Complete 20 runs', rewardGold: 150, rewardXp: 250, tier: 'silver', icon: '🏅', progress: u => ({ current: u.gamesPlayed, target: 20 }), check: u => u.gamesPlayed >= 20 },
+  { id: 'a4', name: 'Track Veteran', desc: 'Complete 50 runs', rewardGold: 300, rewardXp: 500, tier: 'gold', icon: '🎖️', progress: u => ({ current: u.gamesPlayed, target: 50 }), check: u => u.gamesPlayed >= 50 },
+  { id: 'a5', name: 'Sprinter', desc: 'Reach 150m in a single run', rewardGold: 40, rewardXp: 60, tier: 'bronze', icon: '⚡', progress: u => ({ current: u.best, target: 150 }), check: u => u.best >= 150 },
+  { id: 'a6', name: 'Distance Dasher', desc: 'Reach 400m in a single run', rewardGold: 80, rewardXp: 120, tier: 'bronze', icon: '💨', progress: u => ({ current: u.best, target: 400 }), check: u => u.best >= 400 },
+  { id: 'a7', name: 'Horizon Chaser', desc: 'Reach 800m in a single run', rewardGold: 150, rewardXp: 240, tier: 'silver', icon: '🌅', progress: u => ({ current: u.best, target: 800 }), check: u => u.best >= 800 },
+  { id: 'a8', name: 'Velocity Master', desc: 'Reach 1,500m in a single run', rewardGold: 300, rewardXp: 400, tier: 'gold', icon: '🚀', progress: u => ({ current: u.best, target: 1500 }), check: u => u.best >= 1500 },
+  { id: 'a9', name: 'Legend of the Track', desc: 'Reach 2,500m in a single run', rewardGold: 500, rewardXp: 800, tier: 'diamond', icon: '👑', progress: u => ({ current: u.best, target: 2500 }), check: u => u.best >= 2500 },
+  { id: 'a10', name: 'Box Hopper', desc: 'Perform 5 Boxjumps', rewardGold: 40, rewardXp: 60, tier: 'bronze', icon: '📦', progress: u => ({ current: u.boxjumps, target: 5 }), check: u => u.boxjumps >= 5 },
+  { id: 'a11', name: 'Crate King', desc: 'Perform 25 Boxjumps', rewardGold: 100, rewardXp: 150, tier: 'silver', icon: '🧱', progress: u => ({ current: u.boxjumps, target: 25 }), check: u => u.boxjumps >= 25 },
+  { id: 'a12', name: 'Parkour Pro', desc: 'Perform 100 Boxjumps', rewardGold: 250, rewardXp: 350, tier: 'gold', icon: '🤸', progress: u => ({ current: u.boxjumps, target: 100 }), check: u => u.boxjumps >= 100 },
+  { id: 'a13', name: 'Pocket Change', desc: 'Hold 200 Gold Coins', rewardGold: 30, rewardXp: 40, tier: 'bronze', icon: '🪙', progress: u => ({ current: u.gold, target: 200 }), check: u => u.gold >= 200 },
+  { id: 'a14', name: 'Coin Collector', desc: 'Hold 1,000 Gold Coins', rewardGold: 100, rewardXp: 150, tier: 'silver', icon: '💰', progress: u => ({ current: u.gold, target: 1000 }), check: u => u.gold >= 1000 },
+  { id: 'a15', name: 'High Roller', desc: 'Hold 5,000 Gold Coins', rewardGold: 250, rewardXp: 400, tier: 'diamond', icon: '🏦', progress: u => ({ current: u.gold, target: 5000 }), check: u => u.gold >= 5000 },
+  { id: 'a16', name: 'Gem Hunter', desc: 'Hold 5 Blue Coins', rewardGold: 50, rewardXp: 80, tier: 'silver', icon: '💎', progress: u => ({ current: u.blue, target: 5 }), check: u => u.blue >= 5 },
+  { id: 'a17', name: 'Sapphire Vault', desc: 'Hold 20 Blue Coins', rewardGold: 150, rewardXp: 220, tier: 'gold', icon: '💠', progress: u => ({ current: u.blue, target: 20 }), check: u => u.blue >= 20 },
+  { id: 'a18', name: 'Rising Star', desc: 'Reach Level 3', rewardGold: 60, rewardXp: 100, tier: 'bronze', icon: '⭐', progress: u => ({ current: u.level, target: 3 }), check: u => u.level >= 3 },
+  { id: 'a19', name: 'Seasoned Pro', desc: 'Reach Level 7', rewardGold: 150, rewardXp: 250, tier: 'silver', icon: '🌟', progress: u => ({ current: u.level, target: 7 }), check: u => u.level >= 7 },
+  { id: 'a20', name: 'Elite Athlete', desc: 'Reach Level 15', rewardGold: 350, rewardXp: 500, tier: 'diamond', icon: '🏆', progress: u => ({ current: u.level, target: 15 }), check: u => u.level >= 15 },
+  { id: 'a21', name: 'Fashionista', desc: 'Own 3 Outfit items', rewardGold: 60, rewardXp: 90, tier: 'bronze', icon: '🧢', progress: u => ({ current: countOwnedItems(u), target: 3 }), check: u => countOwnedItems(u) >= 3 },
+  { id: 'a22', name: 'Wardrobe Collector', desc: 'Own 10 Outfit items', rewardGold: 160, rewardXp: 240, tier: 'silver', icon: '🕶️', progress: u => ({ current: countOwnedItems(u), target: 10 }), check: u => countOwnedItems(u) >= 10 },
+  { id: 'a23', name: 'Style Icon', desc: 'Own 20 Outfit items', rewardGold: 320, rewardXp: 450, tier: 'diamond', icon: '✨', progress: u => ({ current: countOwnedItems(u), target: 20 }), check: u => countOwnedItems(u) >= 20 },
+  { id: 'a24', name: 'Skin Enthusiast', desc: 'Own 5 Skins', rewardGold: 100, rewardXp: 140, tier: 'silver', icon: '🎨', progress: u => ({ current: u.ownedSkins.length, target: 5 }), check: u => u.ownedSkins.length >= 5 },
+  { id: 'a25', name: 'Skin Vault', desc: 'Own 12 Skins', rewardGold: 250, rewardXp: 350, tier: 'gold', icon: '🎭', progress: u => ({ current: u.ownedSkins.length, target: 12 }), check: u => u.ownedSkins.length >= 12 },
+  { id: 'a26', name: 'World Traveler', desc: 'Own 3 Backgrounds', rewardGold: 100, rewardXp: 150, tier: 'silver', icon: '🌍', progress: u => ({ current: u.ownedBgs.length, target: 3 }), check: u => u.ownedBgs.length >= 3 },
+  { id: 'a27', name: 'Man’s Best Friend', desc: 'Adopt a Dog companion', rewardGold: 100, rewardXp: 150, tier: 'silver', icon: '🐶', progress: u => ({ current: u.dog.owned.length, target: 1 }), check: u => u.dog.owned.length > 0 },
+  { id: 'a28', name: 'First Rival', desc: 'Win 1 Multiplayer round', rewardGold: 120, rewardXp: 200, tier: 'silver', icon: '⚔️', progress: u => ({ current: u.roundsWon, target: 1 }), check: u => u.roundsWon >= 1 },
+  { id: 'a29', name: 'Multiplayer Champ', desc: 'Win 5 Multiplayer rounds', rewardGold: 280, rewardXp: 420, tier: 'gold', icon: '🥇', progress: u => ({ current: u.roundsWon, target: 5 }), check: u => u.roundsWon >= 5 },
+  { id: 'a30', name: 'Ultra Marathon', desc: 'Run 5,000m total distance', rewardGold: 200, rewardXp: 300, tier: 'gold', icon: '🗺️', progress: u => ({ current: u.totalDistance, target: 5000 }), check: u => u.totalDistance >= 5000 },
+  { id: 'a31', name: 'Streak Master', desc: 'Reach a 3-day login streak', rewardGold: 200, rewardXp: 300, tier: 'gold', icon: '🔥', progress: u => ({ current: u.loginStreak || 0, target: 3 }), check: u => (u.loginStreak || 0) >= 3 },
 ];
+
+export function getAchievementBadgeMeta(ach: AchievementDef) {
+  const tier =
+    ach.tier ||
+    (ach.rewardGold >= 300 ? 'diamond' : ach.rewardGold >= 180 ? 'gold' : ach.rewardGold >= 80 ? 'silver' : 'bronze');
+  const styleMap = {
+    bronze: {
+      label: 'Bronze Badge',
+      bgClass: 'from-amber-700/90 to-orange-950/90',
+      borderClass: 'border-amber-600/80',
+      badgeText: 'text-amber-300',
+      glowClass: 'shadow-[0_0_12px_rgba(217,119,6,0.3)]',
+    },
+    silver: {
+      label: 'Silver Badge',
+      bgClass: 'from-slate-400/30 to-slate-800/90',
+      borderClass: 'border-slate-300/80',
+      badgeText: 'text-slate-100',
+      glowClass: 'shadow-[0_0_14px_rgba(203,213,225,0.35)]',
+    },
+    gold: {
+      label: 'Gold Badge',
+      bgClass: 'from-amber-400/35 to-yellow-900/85',
+      borderClass: 'border-amber-300',
+      badgeText: 'text-amber-300',
+      glowClass: 'shadow-[0_0_18px_rgba(250,204,21,0.45)]',
+    },
+    diamond: {
+      label: 'Diamond Badge',
+      bgClass: 'from-cyan-400/35 via-sky-500/25 to-indigo-950/90',
+      borderClass: 'border-cyan-300',
+      badgeText: 'text-cyan-200',
+      glowClass: 'shadow-[0_0_22px_rgba(34,211,238,0.55)]',
+    },
+  };
+  return {
+    tier,
+    icon: ach.icon || '🏅',
+    ...styleMap[tier],
+  };
+}
 
 export function countOwnedItems(u: UserProfile): number {
   return Object.values(u.ownedItems).reduce((sum, list) => sum + list.length, 0);

@@ -344,6 +344,7 @@ export function BankStaffModal({
   const [password, setPassword] = useState('');
   const [atmToken, setAtmToken] = useState<string | null>(null);
   const atmTokenRef = useRef<string | null>(null);
+  const [atmMode, setAtmMode] = useState<'deposit' | 'withdraw'>('deposit');
   const [amount, setAmount] = useState(100);
   const [currency, setCurrency] = useState<'gold' | 'blue'>('gold');
   const [msg, setMsg] = useState('');
@@ -354,6 +355,9 @@ export function BankStaffModal({
   const [nowMs, setNowMs] = useState(Date.now());
 
   const occupiedByOther = Boolean(atmOccupiedBy && atmOccupiedBy.toLowerCase() !== user.username.toLowerCase());
+  const depositedToday = user.dailyDepositedGold || 0;
+  const depositLimitLocked = depositedToday >= 800;
+  const remainingGoldLimit = Math.max(0, 800 - depositedToday);
 
   useEffect(() => {
     atmTokenRef.current = atmToken;
@@ -450,6 +454,18 @@ export function BankStaffModal({
 
   async function handleTransfer(action: 'deposit' | 'withdraw') {
     if (!atmToken) return;
+    if (action === 'deposit') {
+      if (depositLimitLocked) {
+        setErrMsg(
+          'Daily ATM deposit limit (800/800 Gold) reached! All deposits — including Blue Coins — are locked until tomorrow.',
+        );
+        return;
+      }
+      if (amount > 400) {
+        setErrMsg('Maximum deposit per transaction is 400 coins.');
+        return;
+      }
+    }
     setBusy(true);
     setErrMsg('');
     setMsg('');
@@ -597,7 +613,7 @@ export function BankStaffModal({
               </div>
             )}
 
-            <div className="rounded-xl bg-slate-900/90 border border-slate-700 px-3 py-2 flex items-center justify-between text-[11px]">
+            <div className="rounded-xl bg-slate-900 border border-slate-700 px-3 py-2 flex items-center justify-between text-[11px]">
               <span className="text-slate-300">
                 Account <span className="font-num font-bold text-amber-300">{user.bankAccountNumber}</span>
               </span>
@@ -608,30 +624,81 @@ export function BankStaffModal({
               )}
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="rounded-2xl bg-slate-900 border border-amber-400/40 p-3 text-center">
-                <div className="text-[11px] font-bold text-slate-400">VAULT GOLD</div>
-                <div className="font-num text-xl font-extrabold text-amber-300 mt-0.5">
-                  🪙 {user.bankGold}
-                </div>
-                <div className="text-[10px] text-emerald-300 font-num mt-0.5">
-                  Est. +{Math.floor(user.bankGold * 0.05)}/day
+            {/* Dual Wallet Cash + Bank Vault Balances */}
+            <div className="grid grid-cols-2 gap-2">
+              <div className="rounded-2xl bg-slate-900 border border-slate-700 p-2.5">
+                <div className="text-[10px] font-extrabold tracking-wider text-slate-400 uppercase">Wallet Cash</div>
+                <div className="flex items-center justify-between mt-1">
+                  <span className="font-num text-sm font-extrabold text-amber-300">🪙 {user.gold}</span>
+                  <span className="font-num text-sm font-extrabold text-sky-300">💎 {user.blue}</span>
                 </div>
               </div>
-              <div className="rounded-2xl bg-slate-900 border border-sky-400/40 p-3 text-center">
-                <div className="text-[11px] font-bold text-slate-400">VAULT BLUE</div>
-                <div className="font-num text-xl font-extrabold text-sky-300 mt-0.5">
-                  💎 {user.bankBlue}
+              <div className="rounded-2xl bg-slate-900 border border-amber-400/50 p-2.5">
+                <div className="text-[10px] font-extrabold tracking-wider text-emerald-300 uppercase">
+                  Bank Vault (+5%/d)
                 </div>
-                <div className="text-[10px] text-emerald-300 font-num mt-0.5">
-                  Est. +{Math.floor(user.bankBlue * 0.05)}/day
+                <div className="flex items-center justify-between mt-1">
+                  <span className="font-num text-sm font-extrabold text-amber-300">🪙 {user.bankGold}</span>
+                  <span className="font-num text-sm font-extrabold text-sky-300">💎 {user.bankBlue}</span>
                 </div>
               </div>
             </div>
 
+            {/* Daily ATM Deposit Limit Meter */}
+            <div className="rounded-xl bg-slate-900 border border-slate-700 p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-bold">
+                <span className="text-slate-300">Daily Deposit Limit</span>
+                <span className={`font-num ${depositLimitLocked ? 'text-rose-300' : 'text-amber-300'}`}>
+                  {depositedToday} / 800 🪙 ({remainingGoldLimit} left)
+                </span>
+              </div>
+              <div className="h-2 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+                <div
+                  className={`h-full transition-all ${depositLimitLocked ? 'bg-rose-500' : 'bg-emerald-400'}`}
+                  style={{ width: `${Math.min(100, Math.round((depositedToday / 800) * 100))}%` }}
+                />
+              </div>
+            </div>
+
+            {/* Explicit ATM Mode Selector: Deposit vs Withdraw */}
+            <div className="grid grid-cols-2 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-700">
+              <button
+                type="button"
+                onClick={() => {
+                  setAtmMode('deposit');
+                  setAmount(prev => Math.min(400, Math.max(1, prev)));
+                  setErrMsg('');
+                }}
+                className={`py-2 rounded-lg text-xs font-extrabold cursor-pointer ${
+                  atmMode === 'deposit' ? 'bg-emerald-500 text-slate-950' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                ↓ DEPOSIT (Max 400/tx)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAtmMode('withdraw');
+                  setErrMsg('');
+                }}
+                className={`py-2 rounded-lg text-xs font-extrabold cursor-pointer ${
+                  atmMode === 'withdraw' ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                ↑ WITHDRAW CASH
+              </button>
+            </div>
+
+            {atmMode === 'deposit' && depositLimitLocked && (
+              <div className="rounded-xl bg-rose-500/20 border-2 border-rose-400 px-3 py-2 text-xs font-bold text-rose-200 text-center">
+                DAILY DEPOSIT LIMIT REACHED (800/800) — All deposits (Gold &amp; Blue) are locked until tomorrow. You can still withdraw anytime.
+              </div>
+            )}
+
             <div className="flex items-center justify-between gap-2">
               <div className="flex gap-1.5">
                 <button
+                  type="button"
                   onClick={() => setCurrency('gold')}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
                     currency === 'gold' ? 'bg-amber-400 text-slate-950' : 'bg-slate-800 text-slate-300'
@@ -640,6 +707,7 @@ export function BankStaffModal({
                   🪙 Gold
                 </button>
                 <button
+                  type="button"
                   onClick={() => setCurrency('blue')}
                   className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
                     currency === 'blue' ? 'bg-sky-500 text-white' : 'bg-slate-800 text-slate-300'
@@ -651,40 +719,54 @@ export function BankStaffModal({
               <input
                 type="number"
                 min={1}
+                max={atmMode === 'deposit' ? 400 : undefined}
                 value={amount}
-                onChange={e => setAmount(Math.max(1, Math.floor(Number(e.target.value) || 1)))}
+                onChange={e => {
+                  const val = Math.max(1, Math.floor(Number(e.target.value) || 1));
+                  setAmount(atmMode === 'deposit' ? Math.min(400, val) : val);
+                }}
                 className="w-28 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 font-num text-sm font-bold text-white text-right"
               />
             </div>
 
             <div className="flex gap-1.5 flex-wrap">
-              {[50, 100, 500, 1000].map(preset => (
+              {(atmMode === 'deposit' ? [50, 100, 200, 400] : [50, 100, 500, 1000]).map(preset => (
                 <button
                   key={preset}
+                  type="button"
                   onClick={() => setAmount(preset)}
-                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 font-num text-xs font-bold text-slate-200 cursor-pointer"
+                  className={`px-3 py-1.5 rounded-lg font-num text-xs font-bold cursor-pointer border ${
+                    amount === preset
+                      ? 'bg-sky-500 border-sky-300 text-white'
+                      : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+                  }`}
                 >
                   {preset}
                 </button>
               ))}
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
+            {atmMode === 'deposit' ? (
               <button
-                disabled={busy}
+                type="button"
+                disabled={busy || depositLimitLocked}
                 onClick={() => handleTransfer('deposit')}
-                className="arcade-btn py-2.5 rounded-xl bg-emerald-500 border-2 border-slate-950 text-slate-950 font-display text-base font-bold cursor-pointer disabled:opacity-50"
+                className="arcade-btn w-full py-3 rounded-xl bg-emerald-500 border-2 border-slate-950 text-slate-950 font-display text-base font-bold cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               >
-                Deposit ↓
+                {depositLimitLocked
+                  ? `🔒 Deposits Locked (${currency === 'gold' ? 'Gold' : 'Blue'} Blocked Until Reset)`
+                  : `Confirm Deposit ${amount} ${currency === 'gold' ? '🪙' : '💎'} ↓`}
               </button>
+            ) : (
               <button
+                type="button"
                 disabled={busy}
                 onClick={() => handleTransfer('withdraw')}
-                className="arcade-btn py-2.5 rounded-xl bg-amber-400 border-2 border-slate-950 text-slate-950 font-display text-base font-bold cursor-pointer disabled:opacity-50"
+                className="arcade-btn w-full py-3 rounded-xl bg-amber-400 border-2 border-slate-950 text-slate-950 font-display text-base font-bold cursor-pointer disabled:opacity-50"
               >
-                Withdraw ↑
+                Confirm Withdraw {amount} {currency === 'gold' ? '🪙' : '💎'} ↑
               </button>
-            </div>
+            )}
           </div>
         )}
 

@@ -14,7 +14,7 @@ import {
   UserX,
   X,
 } from 'lucide-react';
-import { DOGS, getBgDef, getItemDef, getSkinDef } from '../data/catalog';
+import { ACHIEVEMENTS, DOGS, getAchievementBadgeMeta, getBgDef, getItemDef, getSkinDef } from '../data/catalog';
 import {
   hasAnyCommandPermission,
   hasStaffPermission,
@@ -304,6 +304,33 @@ export function PlayerInspectorModal({
                       );
                     })}
                   </div>
+
+                  {/* Achievement Badges Strip */}
+                  {Array.isArray(profile.achievements) && profile.achievements.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                      <span className="text-[9px] font-black uppercase text-amber-300 mr-0.5">Badges:</span>
+                      {profile.achievements.slice(0, 8).map(achId => {
+                        const ach = ACHIEVEMENTS.find(a => a.id === achId);
+                        if (!ach) return null;
+                        const meta = getAchievementBadgeMeta(ach);
+                        return (
+                          <span
+                            key={ach.id}
+                            title={`${ach.name} (${meta.label}): ${ach.desc}`}
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold text-white ${meta.bgClass} ${meta.borderClass}`}
+                          >
+                            <span>{meta.icon}</span>
+                            <span className="hidden sm:inline">{ach.name}</span>
+                          </span>
+                        );
+                      })}
+                      {profile.achievements.length > 8 && (
+                        <span className="text-[10px] font-bold text-slate-400">
+                          +{profile.achievements.length - 8}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               </div>
 

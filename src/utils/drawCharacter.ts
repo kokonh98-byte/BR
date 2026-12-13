@@ -458,9 +458,10 @@ export function drawRunnerCharacter(
   ctx.restore();
 }
 
-function drawDrinkCup(ctx: CanvasRenderingContext2D, x: number, y: number, drinkId: string) {
+function drawDrinkCup(ctx: CanvasRenderingContext2D, x: number, y: number, drinkId: string, lift = 0) {
   ctx.save();
   ctx.translate(x, y);
+  ctx.rotate(-0.38 * Math.max(0, Math.min(1, lift)));
   if (drinkId === 'coffee') {
     // Hot Espresso cup with cream & steam
     ctx.fillStyle = '#f8fafc';
@@ -472,7 +473,9 @@ function drawDrinkCup(ctx: CanvasRenderingContext2D, x: number, y: number, drink
     ctx.stroke();
     ctx.fillStyle = '#451a03';
     ctx.fillRect(-4, -10, 9, 3);
-    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(-3, -10, 7, 1.5);
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
     ctx.lineWidth = 1.6;
     ctx.beginPath();
     ctx.moveTo(-2, -14);
@@ -513,6 +516,13 @@ function drawDrinkCup(ctx: CanvasRenderingContext2D, x: number, y: number, drink
     ctx.roundRect(-6, -16, 14, 5, 2.5);
     ctx.fill();
     ctx.stroke();
+  }
+  if (lift > 0.65) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.beginPath();
+    ctx.arc(-6, -18, 1.8, 0, Math.PI * 2);
+    ctx.arc(8, -16, 1.4, 0, Math.PI * 2);
+    ctx.fill();
   }
   ctx.restore();
 }
@@ -605,8 +615,8 @@ function drawStickLimbs(
     }
     if (isFront && drinkCup) {
       const lift = Math.max(0, Math.min(1, drinkCup.lift));
-      const rest = { ex: 5, ey: -48, hx: 11, hy: -40 };
-      const sip = { ex: 13, ey: -56, hx: 11, hy: -72 };
+      const rest = { ex: 6, ey: -48, hx: 12, hy: -40 };
+      const sip = { ex: 13, ey: -60, hx: 10, hy: -73 };
       return {
         ex: rest.ex + (sip.ex - rest.ex) * lift,
         ey: rest.ey + (sip.ey - rest.ey) * lift,
@@ -674,7 +684,7 @@ function drawStickLimbs(
     ctx.stroke();
     ctx.restore();
   } else if (drinkCup) {
-    drawDrinkCup(ctx, frontArm.hx, frontArm.hy, drinkCup.id);
+    drawDrinkCup(ctx, frontArm.hx, frontArm.hy, drinkCup.id, drinkCup.lift);
   } else if (handsId && handsId !== 'none') {
     drawHandItem(ctx, frontArm.hx, frontArm.hy, handsId, overrideItem);
   }

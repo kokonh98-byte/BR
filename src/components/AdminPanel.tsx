@@ -65,6 +65,7 @@ import {
   isSuperStaffRank,
   type AdminAuditEntry,
   type AdminCommandPermission,
+  type AvatarFrameId,
   type BotLogEntry,
   type CatalogSyncPayload,
   type CustomLevelData,
@@ -76,6 +77,8 @@ import {
   type MiniGameKind,
   type OpenWorldStationKey,
   type OutfitCategory,
+  type PayPalPublicConfig,
+  type PremShopItem,
   type Rarity,
   type RoomCountsResponse,
   type TradeItemRef,
@@ -95,6 +98,7 @@ import {
   MarketBotTab,
   MiniGameBotsTab,
 } from './AdminBotsTabs';
+import { AdminPlayerEditModal } from './AdminPlayerEditModal';
 
 interface AdminSessionState {
   token: string;
@@ -132,6 +136,19 @@ interface AdminPlayerRow {
   gamesPlayed: number;
   roundsWon: number;
   roundsLost?: number;
+  boxjumps?: number;
+  totalDistance?: number;
+  totalEarnings?: number;
+  bankGold?: number;
+  bankBlue?: number;
+  hasBankAccount?: boolean;
+  bankAccountNumber?: string;
+  bio?: string;
+  avatarFrame?: AvatarFrameId;
+  favoritePet?: string;
+  hideInventory?: boolean;
+  equipped?: Partial<Record<OutfitCategory, string>>;
+  achievements?: string[];
   created: number;
   lastLogin: number;
   skin: string;
@@ -438,6 +455,36 @@ export function AdminPanel({
     lockedStations: {},
   });
 
+  // Prem Shop & PayPal Settings state
+  const [premItems, setPremItems] = useState<PremShopItem[]>([]);
+  const [paypalConfig, setPaypalConfig] = useState<PayPalPublicConfig>({
+    enabled: true,
+    mode: 'sandbox',
+    clientId: '',
+    currency: 'USD',
+    merchantLabel: 'Ball Run Prem Shop',
+    secretConfigured: false,
+  });
+  const [premDraft, setPremDraft] = useState<{
+    id: string;
+    name: string;
+    description: string;
+    priceUsd: number;
+    rewardGold: number;
+    rewardBlue: number;
+    rewardPackCount: number;
+    badge: string;
+  }>({
+    id: '',
+    name: '',
+    description: '',
+    priceUsd: 4.99,
+    rewardGold: 1000,
+    rewardBlue: 20,
+    rewardPackCount: 1,
+    badge: 'Popular',
+  });
+
   useEffect(() => {
     return subscribeCatalog(() => setCatTick(v => v + 1));
   }, []);
@@ -461,7 +508,7 @@ export function AdminPanel({
       const canAny = (ps: AdminCommandPermission[]) =>
         effectiveUnrestricted || ps.some(p => effectivePerms.includes(p));
 
-      const [st, pl, se, ws, tr, lv, mo, rm, gl, cat, dbs, aud, bots, bip, rep] = await Promise.all([
+      const [st, pl, se, ws, tr, lv, mo, rm, gl, cat, dbs, aud, bots, bip, rep, premIt, premCfg] = await Promise.all([
         canAny(['tab_dashboard', 'tab_players'])
           ? apiFetch<AdminStats>('/api/admin/stats', { token: tok }).catch(() => null)
           : Promise.resolve(null),
@@ -510,7 +557,13 @@ export function AdminPanel({
           ? apiFetch<{ bannedIps: IpBanEntry[] }>('/api/admin/banned-ips', { token: tok }).catch(() => null)
           : Promise.resolve(null),
         canAny(['tab_trades', 'tab_dashboard', 'trust', 'scam'])
-          ? apiFetch<{ reviews: TradeReputationReview[] }>('/api/admin/reputation-reviews', { token: tok }).catch(() => null)
+          ? apiFetch<{ reviews: TradeReputationReview[] }>('/api/admin/reputation-reviews', { token: adminToken ? adminToken : tok }).catch(() => null)
+          : Promise.resolve(null),
+        can('tab_settings')
+          ? apiFetch<{ items: PremShopItem[] }>('/api/prem/items').catch(() => null)
+          : Promise.resolve(null),
+        can('tab_settings')
+          ? apiFetch<{ config: PayPalPublicConfig }>('/api/prem/config').catch(() => null)
           : Promise.resolve(null),
       ]);
       if (cat) applyCatalogState(cat);
@@ -531,6 +584,8 @@ export function AdminPanel({
       if (rm || ws) setRoomBans(rm?.roomBans || ws?.roomBans || {});
       if (bip || st) setBannedIps(bip?.bannedIps || st?.bannedIps || []);
       if (rep) setReputationReviews(rep.reviews || []);
+      if (premIt?.items) setPremItems(premIt.items);
+      if (premCfg?.config) setPaypalConfig(premCfg.config);
     },
     [onAdminActivity, isMasterSession, staffRank, staffPerms],
   );
@@ -813,23 +868,6 @@ export function AdminPanel({
     } catch (errVal) {
       const msg = errVal instanceof Error ? errVal.message : 'Failed to verify password or update access';
       setRankPopup(cur => (cur ? { ...cur, busy: false, error: msg } : null));
-    }
-  }
-
-  async function savePlayerEdit() {
-    if (!editing || !adminToken) return;
-    try {
-      const { adminPermissions: _omitPerms, rank: _omitRank, ...restFields } = editing;
-      await apiFetch('/api/admin/player/update', {
-        method: 'POST',
-        token: adminToken,
-        body: restFields,
-      });
-      setEditing(null);
-      flash(`Saved changes for ${editing.username}`);
-      loadAll(adminToken);
-    } catch (errVal) {
-      flash(errVal instanceof Error ? errVal.message : 'Failed to save player');
     }
   }
 
@@ -4341,6 +4379,286 @@ export function AdminPanel({
               </div>
             </div>
 
+            {/* PAYPAL CHECKOUT & PREM SHOP ITEMS MANAGER */}
+            <div className="md:col-span-2 grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-5 bg-white/15 backdrop-blur-sm border border-sky-400/50 rounded-2xl p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-display text-lg font-bold text-sky-300 flex items-center gap-2">
+                    <Store className="w-5 h-5" />
+                    <span>PayPal &amp; Prem Shop Settings</span>
+                  </h3>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                      paypalConfig.secretConfigured
+                        ? 'bg-emerald-500 text-slate-950'
+                        : 'bg-amber-400 text-slate-950'
+                    }`}
+                  >
+                    {paypalConfig.secretConfigured ? 'Secret Set' : 'Sandbox Demo'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-white/80">
+                  Saved to Supabase `game_kv`. Set `PAYPAL_CLIENT_SECRET` in server environment variables for live API capture.
+                </p>
+
+                <div className="space-y-2.5 text-xs">
+                  <label className="flex items-center gap-2 font-bold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={paypalConfig.enabled}
+                      onChange={e => setPaypalConfig({ ...paypalConfig, enabled: e.target.checked })}
+                    />
+                    <span>Enable Prem Shop PayPal Checkout</span>
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-[11px] text-white/80 mb-1">PayPal Mode</label>
+                      <select
+                        value={paypalConfig.mode}
+                        onChange={e =>
+                          setPaypalConfig({ ...paypalConfig, mode: e.target.value === 'live' ? 'live' : 'sandbox' })
+                        }
+                        className="w-full px-2.5 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white font-bold"
+                      >
+                        <option value="sandbox">Sandbox</option>
+                        <option value="live">Live Production</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-white/80 mb-1">Currency</label>
+                      <input
+                        type="text"
+                        value={paypalConfig.currency}
+                        onChange={e => setPaypalConfig({ ...paypalConfig, currency: e.target.value.toUpperCase() })}
+                        className="w-full px-2.5 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white font-bold"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-white/80 mb-1">Merchant Label</label>
+                    <input
+                      type="text"
+                      value={paypalConfig.merchantLabel}
+                      onChange={e => setPaypalConfig({ ...paypalConfig, merchantLabel: e.target.value })}
+                      className="w-full px-2.5 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-white/80 mb-1">PayPal Client ID (Public)</label>
+                    <input
+                      type="text"
+                      value={paypalConfig.clientId}
+                      placeholder="Optional — leave blank for Sandbox Demo checkout"
+                      onChange={e => setPaypalConfig({ ...paypalConfig, clientId: e.target.value })}
+                      className="w-full px-2.5 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white font-mono text-[11px]"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!adminToken) return;
+                      try {
+                        const r = await apiFetch<{ config: PayPalPublicConfig }>('/api/admin/paypal/config', {
+                          method: 'POST',
+                          token: adminToken,
+                          body: paypalConfig,
+                        });
+                        if (r.config) setPaypalConfig(r.config);
+                        sound.buy();
+                        flash('PayPal config saved to Supabase!');
+                      } catch (err) {
+                        flash(err instanceof Error ? err.message : 'Failed to save PayPal config');
+                      }
+                    }}
+                    className="w-full py-2 rounded-xl bg-[#0070ba] hover:bg-[#005ea6] text-white font-display font-bold text-xs cursor-pointer"
+                  >
+                    Save PayPal Config
+                  </button>
+                </div>
+              </div>
+
+              <div className="lg:col-span-7 bg-white/15 backdrop-blur-sm border border-amber-400/50 rounded-2xl p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-display text-lg font-bold text-amber-300">
+                    Prem Shop Real-Money Bundles ({premItems.length})
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPremDraft({
+                        id: `prem_${Date.now()}`,
+                        name: '',
+                        description: '',
+                        priceUsd: 4.99,
+                        rewardGold: 1000,
+                        rewardBlue: 20,
+                        rewardPackCount: 1,
+                        badge: 'New',
+                      })
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-xs font-extrabold cursor-pointer"
+                  >
+                    + New Bundle
+                  </button>
+                </div>
+
+                {/* Add/Edit Prem Bundle Form */}
+                <div className="rounded-xl bg-slate-950/70 border border-white/15 p-3 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                  <input
+                    type="text"
+                    placeholder="Bundle Name"
+                    value={premDraft.name}
+                    onChange={e => setPremDraft({ ...premDraft, name: e.target.value })}
+                    className="col-span-2 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-bold"
+                  />
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.5"
+                    placeholder="USD Price"
+                    value={premDraft.priceUsd}
+                    onChange={e => setPremDraft({ ...premDraft, priceUsd: Number(e.target.value) })}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-emerald-500/40 text-emerald-300 font-num font-bold"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Badge (e.g. Hot)"
+                    value={premDraft.badge}
+                    onChange={e => setPremDraft({ ...premDraft, badge: e.target.value })}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-amber-300"
+                  />
+                  <input
+                    type="text"
+                    placeholder="Short Description"
+                    value={premDraft.description}
+                    onChange={e => setPremDraft({ ...premDraft, description: e.target.value })}
+                    className="col-span-2 sm:col-span-4 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
+                  />
+                  <div>
+                    <label className="block text-[10px] text-amber-300">Gold 🪙</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={premDraft.rewardGold}
+                      onChange={e => setPremDraft({ ...premDraft, rewardGold: Number(e.target.value) })}
+                      className="w-full px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white font-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-sky-300">Blue 💎</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={premDraft.rewardBlue}
+                      onChange={e => setPremDraft({ ...premDraft, rewardBlue: Number(e.target.value) })}
+                      className="w-full px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white font-num"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-purple-300">Packs 📦</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={premDraft.rewardPackCount}
+                      onChange={e => setPremDraft({ ...premDraft, rewardPackCount: Number(e.target.value) })}
+                      className="w-full px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white font-num"
+                    />
+                  </div>
+                  <div className="flex items-end">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (!adminToken || !premDraft.name.trim()) return;
+                        try {
+                          const r = await apiFetch<{ items: PremShopItem[] }>('/api/admin/prem/items', {
+                            method: 'POST',
+                            token: adminToken,
+                            body: {
+                              ...premDraft,
+                              id: premDraft.id || `prem_${Date.now()}`,
+                            },
+                          });
+                          if (r.items) setPremItems(r.items);
+                          setPremDraft({
+                            id: '',
+                            name: '',
+                            description: '',
+                            priceUsd: 4.99,
+                            rewardGold: 1000,
+                            rewardBlue: 20,
+                            rewardPackCount: 1,
+                            badge: 'Popular',
+                          });
+                          sound.buy();
+                          flash('Prem Shop bundle saved!');
+                        } catch (err) {
+                          flash(err instanceof Error ? err.message : 'Failed to save bundle');
+                        }
+                      }}
+                      className="w-full py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold cursor-pointer"
+                    >
+                      Save Bundle
+                    </button>
+                  </div>
+                </div>
+
+                <div className="max-h-52 overflow-y-auto game-scroll space-y-1.5 pr-1">
+                  {premItems.map(item => (
+                    <div
+                      key={item.id}
+                      className="rounded-xl bg-black/30 border border-white/15 px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-amber-300 truncate">
+                          {item.name} · <span className="text-emerald-300 font-num">${Number(item.priceUsd).toFixed(2)}</span>
+                        </div>
+                        <div className="text-[11px] text-white/75 truncate">{item.description}</div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPremDraft({
+                              id: item.id,
+                              name: item.name,
+                              description: item.description,
+                              priceUsd: item.priceUsd,
+                              rewardGold: item.rewardGold || 0,
+                              rewardBlue: item.rewardBlue || 0,
+                              rewardPackCount: item.rewardPackCount || 0,
+                              badge: item.badge || '',
+                            })
+                          }
+                          className="px-2 py-1 rounded bg-sky-600 hover:bg-sky-500 text-[11px] font-bold cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            if (!adminToken) return;
+                            try {
+                              const r = await apiFetch<{ items: PremShopItem[] }>(
+                                `/api/admin/prem/items/${encodeURIComponent(item.id)}`,
+                                { method: 'DELETE', token: adminToken },
+                              );
+                              if (r.items) setPremItems(r.items);
+                              flash('Prem bundle deleted');
+                            } catch (err) {
+                              flash(err instanceof Error ? err.message : 'Delete failed');
+                            }
+                          }}
+                          className="px-2 py-1 rounded bg-rose-700 hover:bg-rose-600 text-[11px] font-bold cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
             {/* ADMIN SECURITY: SUPABASE-MANAGED PASSWORD & AUDIT LOG */}
             <div className="md:col-span-2 grid grid-cols-1 md:grid-cols-12 gap-4">
               <div className="md:col-span-5 bg-white/15 backdrop-blur-sm border border-purple-400/50 rounded-2xl p-4 space-y-3">
@@ -4437,164 +4755,23 @@ export function AdminPanel({
         )}
       </div>
 
-      {/* EDIT PLAYER FULL MODAL */}
-      {editing && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-          <div className="w-full max-w-lg max-h-[92dvh] overflow-y-auto game-scroll bg-slate-900 border-2 border-amber-400 rounded-2xl p-4 sm:p-5 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="font-display text-xl font-bold text-amber-300">Edit {editing.username}</h3>
-                <button
-                  type="button"
-                  onClick={() => copyPlayerIdToClipboard(editing.playerId, editing.username, flash)}
-                  className="px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-200 font-num text-xs font-bold cursor-pointer"
-                >
-                  {formatPlayerId(editing.playerId)} 📋
-                </button>
-              </div>
-              <button onClick={() => setEditing(null)} className="cursor-pointer"><X className="w-5 h-5" /></button>
-            </div>
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div>
-                <label className="text-slate-400">Gold</label>
-                <input
-                  type="number"
-                  value={editing.gold}
-                  onChange={e => setEditing({ ...editing, gold: Number(e.target.value) })}
-                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
-                />
-              </div>
-              <div>
-                <label className="text-slate-400">Blue Coins</label>
-                <input
-                  type="number"
-                  value={editing.blue}
-                  onChange={e => setEditing({ ...editing, blue: Number(e.target.value) })}
-                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
-                />
-              </div>
-              <div>
-                <label className="text-slate-400">Best Score (m)</label>
-                <input
-                  type="number"
-                  value={editing.best}
-                  onChange={e => setEditing({ ...editing, best: Number(e.target.value) })}
-                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
-                />
-              </div>
-              <div>
-                <label className="text-slate-400">Level</label>
-                <input
-                  type="number"
-                  value={editing.level}
-                  onChange={e => setEditing({ ...editing, level: Number(e.target.value) })}
-                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
-                />
-              </div>
-              <div>
-                <label className="text-slate-400">Login Streak Days</label>
-                <input
-                  type="number"
-                  value={editing.loginStreak}
-                  onChange={e => setEditing({ ...editing, loginStreak: Number(e.target.value) })}
-                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
-                />
-              </div>
-              <div>
-                <label className="text-slate-400">Rank (Password Popup)</label>
-                <select
-                  value={editing.rank}
-                  onChange={e => {
-                    const nextRank = e.target.value as UserRank;
-                    openRankAccessPopup(editing, nextRank);
-                  }}
-                  disabled={!isMasterSession && !isSuperStaffRank(staffRank)}
-                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-amber-500/50 text-white disabled:opacity-60"
-                >
-                  {ALL_USER_RANKS.map(r => (
-                    <option key={r.value} value={r.value}>
-                      {r.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="text-emerald-300">🛡️ Trust Points</label>
-                <input
-                  type="number"
-                  min={0}
-                  value={editing.trustPoints ?? 0}
-                  onChange={e => setEditing({ ...editing, trustPoints: Math.max(0, Number(e.target.value) || 0) })}
-                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-emerald-700/60 text-white"
-                />
-              </div>
-              <div>
-                <label className="text-rose-300">⚠️ Scam Points</label>
-                <input
-                  type="number"
-                  min={0}
-                  value={editing.scamPoints ?? 0}
-                  onChange={e => setEditing({ ...editing, scamPoints: Math.max(0, Number(e.target.value) || 0) })}
-                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-rose-700/60 text-white"
-                />
-              </div>
-              <div>
-                <label className="text-slate-400">Packs</label>
-                <input
-                  type="number"
-                  value={editing.packs}
-                  onChange={e => setEditing({ ...editing, packs: Number(e.target.value) })}
-                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
-                />
-              </div>
-              <div>
-                <label className="text-slate-400">Wheel Spins</label>
-                <input
-                  type="number"
-                  value={editing.wheelSpins}
-                  onChange={e => setEditing({ ...editing, wheelSpins: Number(e.target.value) })}
-                  className="w-full mt-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white"
-                />
-              </div>
-            </div>
-
-            {(isMasterSession || isSuperStaffRank(staffRank)) && (
-              <div className="rounded-xl bg-slate-950 border border-amber-400/50 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div>
-                  <div className="font-display font-bold text-amber-300 flex items-center gap-1.5">
-                    <Shield className="w-4 h-4" />
-                    <span>
-                      Current Access: {editing.rank.toUpperCase()} (
-                      {editing.rank === 'owner'
-                        ? 'Full Unrestricted Access'
-                        : `${(editing.adminPermissions || []).length} permission(s)`}
-                      )
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">
-                    Changing rank or tabs/commands opens the protected popup and requires the Master Admin Password.
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => openRankAccessPopup(editing)}
-                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
-                >
-                  <KeyRound className="w-3.5 h-3.5" /> Customize Rank &amp; Access
-                </button>
-              </div>
-            )}
-
-            <div className="flex gap-2 pt-2">
-              <button onClick={savePlayerEdit} className="flex-1 py-2 rounded-xl bg-emerald-600 font-bold cursor-pointer">
-                Save Changes
-              </button>
-              <button onClick={() => setEditing(null)} className="flex-1 py-2 rounded-xl bg-slate-700 font-bold cursor-pointer">
-                Cancel
-              </button>
-            </div>
-          </div>
-        </div>
+      {/* EDIT PLAYER FULL PROFILE MODAL (Mirrors Player ProfileModal) */}
+      {editing && adminToken && (
+        <AdminPlayerEditModal
+          player={editing}
+          adminToken={adminToken}
+          canEditRankAndPerms={isMasterSession || isSuperStaffRank(staffRank)}
+          onOpenRankPopup={() => {
+            const target = editing;
+            setEditing(null);
+            openRankAccessPopup(target);
+          }}
+          onClose={() => setEditing(null)}
+          onSaved={updatedUser => {
+            flash(`Updated full profile for ${updatedUser.username}!`);
+            loadAll(adminToken).catch(() => {});
+          }}
+        />
       )}
 
       {/* RANK & ADMIN ACCESS CONFIRMATION POPUP MODAL */}

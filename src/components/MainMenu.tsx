@@ -33,6 +33,7 @@ export type ActiveModal =
   | 'friends'
   | 'shop'
   | 'streak'
+  | 'luckySpin'
   | 'packs'
   | 'achievements'
   | 'missions'
@@ -172,6 +173,30 @@ export function MainMenu({
               {streakReady ? `Claim Day ${Math.min(7, user.loginStreak || 1)}!` : `Streak: ${user.loginStreak || 1}d`}
             </span>
           </button>
+
+          {/* DAILY LUCKY SPIN WHEEL */}
+          {(() => {
+            const spinReady = !user.lastLuckySpinTs || Date.now() - user.lastLuckySpinTs >= 24 * 60 * 60 * 1000;
+            const remHrs = user.lastLuckySpinTs
+              ? Math.max(1, Math.ceil((24 * 60 * 60 * 1000 - (Date.now() - user.lastLuckySpinTs)) / 3600000))
+              : 0;
+            return (
+              <button
+                onClick={() => { sound.tab(); onOpenModal('luckySpin'); }}
+                title="Daily Lucky Spin Wheel (Gold, Mystery Packs & Rare Skins)"
+                className={`arcade-btn flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full border shadow-lg backdrop-blur-md cursor-pointer ${
+                  spinReady
+                    ? 'bg-gradient-to-r from-fuchsia-500 via-pink-500 to-amber-400 border-amber-200/80 text-white animate-pulse'
+                    : 'bg-slate-950/70 border-white/20 text-fuchsia-300'
+                }`}
+              >
+                <span className="text-sm leading-none">🎡</span>
+                <span className="font-num text-[11px] sm:text-xs font-extrabold whitespace-nowrap">
+                  {spinReady ? 'Lucky Spin!' : `Spin: ${remHrs}h`}
+                </span>
+              </button>
+            );
+          })()}
 
           {/* Blue Coins */}
           <div className="flex items-center gap-1.5 bg-slate-950/70 backdrop-blur-md border border-white/20 rounded-full pl-2 pr-1 py-0.5 sm:py-1 shadow-lg">

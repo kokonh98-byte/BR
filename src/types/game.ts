@@ -380,6 +380,15 @@ export interface PremShopItem {
   badge?: string;
 }
 
+export interface PayPalPublicConfig {
+  enabled: boolean;
+  mode: 'sandbox' | 'live';
+  clientId: string;
+  currency: string;
+  merchantLabel: string;
+  secretConfigured?: boolean;
+}
+
 export interface SkinDef {
   id: string;
   name: string;
@@ -492,12 +501,17 @@ export interface CatalogSyncPayload {
   customPrices: Record<string, { price: number; currency: 'gold' | 'blue' }>;
 }
 
+export type AchievementBadgeTier = 'bronze' | 'silver' | 'gold' | 'diamond';
+
 export interface AchievementDef {
   id: string;
   name: string;
   desc: string;
   rewardGold: number;
   rewardXp: number;
+  tier?: AchievementBadgeTier;
+  icon?: string;
+  progress?: (u: UserProfile) => { current: number; target: number };
   check: (u: UserProfile) => boolean;
 }
 
@@ -680,6 +694,7 @@ export interface InspectedPlayerProfile {
   bio?: string;
   avatarFrame?: AvatarFrameId;
   favoritePet?: string;
+  achievements?: string[];
   equipped: EquippedOutfit;
   dogEquipped: string;
   dogName: string;

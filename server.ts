@@ -7317,9 +7317,80 @@ io.on('connection', socket => {
   });
 });
 
-// ---------- PREM SHOP, LUCKY SPIN & ADMIN PLAYER EDIT ROUTES ----------
+// ---------- PREM SHOP, PAYPAL CHECKOUT, LUCKY SPIN & ADMIN PLAYER EDIT ROUTES ----------
+const pendingPayPalOrders = new Map<
+  string,
+  { username: string; itemId: string; amountStr: string; currency: string; mode: 'sandbox' | 'live'; isDemo: boolean; createdAt: number }
+>();
+
+function getPayPalApiBase(mode: 'sandbox' | 'live'): string {
+  return mode === 'live' ? 'https://api-m.paypal.com' : 'https://api-m.sandbox.paypal.com';
+}
+
+async function fetchPayPalAccessToken(clientId: string, clientSecret: string, mode: 'sandbox' | 'live'): Promise<string> {
+  const auth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+  const res = await fetch(`${getPayPalApiBase(mode)}/v1/oauth2/token`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${auth}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: 'grant_type=client_credentials',
+  });
+  const data = (await res.json().catch(() => ({}))) as { access_token?: string; error_description?: string };
+  if (!res.ok || !data.access_token) {
+    throw new Error(data.error_description || 'Failed to authenticate with PayPal API.');
+  }
+  return data.access_token;
+}
+
+function renameLiveUsername(oldUsername: string, newUsername: string) {
+  const oldLower = oldUsername.toLowerCase();
+  for (const [sid, uname] of onlineUsers.entries()) {
+    if (uname.toLowerCase() === oldLower) onlineUsers.set(sid, newUsername);
+  }
+  for (const [sid, wp] of worldPlayers.entries()) {
+    if (wp.username.toLowerCase() === oldLower) {
+      wp.username = newUsername;
+      worldPlayers.set(sid, wp);
+    }
+  }
+  for (const [sid, tr] of marketTraders.entries()) {
+    if (tr.username.toLowerCase() === oldLower) {
+      tr.username = newUsername;
+      marketTraders.set(sid, tr);
+    }
+  }
+  for (const [sid, mp] of miniGamePlazaPlayers.entries()) {
+    if (mp.username.toLowerCase() === oldLower) {
+      mp.username = newUsername;
+      miniGamePlazaPlayers.set(sid, mp);
+    }
+  }
+}
+
 app.get('/api/prem/items', (_req, res) => {
   res.json({ items: store.getPremShopItems() });
+});
+
+app.get('/api/prem/config', (_req, res) => {
+  res.json({ config: store.getPublicPayPalConfig() });
+});
+
+app.post('/api/admin/paypal/config', requireAdmin, requireAdminPerm('tab_settings'), async (req, res) => {
+  const actor = getAdminActor(req);
+  const r = store.savePayPalConfig(actor, req.body || {});
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit(
+    'paypal.config',
+    actor,
+    `Updated PayPal Prem Shop settings (mode=${r.config.mode}, enabled=${r.config.enabled}, currency=${r.config.currency})`,
+  );
+  await commitAdminMutation(res);
+  if (!res.headersSent) res.json(r);
 });
 
 app.post('/api/admin/prem/items', requireAdmin, requireAdminPerm('tab_settings'), async (req, res) => {
@@ -7329,6 +7400,7 @@ app.post('/api/admin/prem/items', requireAdmin, requireAdminPerm('tab_settings')
     res.status(400).json(r);
     return;
   }
+  store.recordAdminAudit('prem.save_item', actor, `Saved Prem Shop item "${req.body?.name || req.body?.id || ''}"`);
   await commitAdminMutation(res);
   if (!res.headersSent) res.json(r);
 });
@@ -7340,41 +7412,255 @@ app.delete('/api/admin/prem/items/:id', requireAdmin, requireAdminPerm('tab_sett
     res.status(400).json(r);
     return;
   }
+  store.recordAdminAudit('prem.delete_item', actor, `Deleted Prem Shop item "${req.params.id}"`);
   await commitAdminMutation(res);
   if (!res.headersSent) res.json(r);
 });
 
-app.post('/api/prem/purchase', requireAuth, (req, res) => {
+app.post('/api/prem/paypal/create-order', requireAuth, async (req, res) => {
   const authUser = (req as express.Request & { authUser: UserProfile }).authUser;
+  const itemId = String(req.body?.itemId || '').trim();
+  const prem = store.getPremShopItemById(itemId);
+  if (!prem) {
+    res.status(404).json({ error: 'Prem shop bundle not found.' });
+    return;
+  }
+  const cfg = store.getPublicPayPalConfig();
+  if (!cfg.enabled) {
+    res.status(400).json({ error: 'PayPal Prem Shop checkout is currently disabled by Administrator.' });
+    return;
+  }
+  const amountStr = Number(prem.priceUsd || 1.99).toFixed(2);
+  const clientSecret = String(process.env.PAYPAL_CLIENT_SECRET || '').trim();
+
+  // Prune stale pending orders (> 30 min)
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [oid, o] of pendingPayPalOrders.entries()) {
+    if (o.createdAt < cutoff) pendingPayPalOrders.delete(oid);
+  }
+
+  if (cfg.clientId && clientSecret) {
+    try {
+      const accessToken = await fetchPayPalAccessToken(cfg.clientId, clientSecret, cfg.mode);
+      const orderRes = await fetch(`${getPayPalApiBase(cfg.mode)}/v2/checkout/orders`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          intent: 'CAPTURE',
+          purchase_units: [
+            {
+              reference_id: prem.id,
+              description: `${cfg.merchantLabel} — ${prem.name}`,
+              custom_id: `${authUser.username}:${prem.id}`,
+              amount: {
+                currency_code: cfg.currency || 'USD',
+                value: amountStr,
+              },
+            },
+          ],
+        }),
+      });
+      const orderData = (await orderRes.json().catch(() => ({}))) as {
+        id?: string;
+        message?: string;
+        links?: Array<{ rel?: string; href?: string }>;
+      };
+      if (!orderRes.ok || !orderData.id) {
+        res.status(502).json({ error: orderData.message || 'PayPal order creation failed.' });
+        return;
+      }
+      pendingPayPalOrders.set(orderData.id, {
+        username: authUser.username,
+        itemId: prem.id,
+        amountStr,
+        currency: cfg.currency || 'USD',
+        mode: cfg.mode,
+        isDemo: false,
+        createdAt: Date.now(),
+      });
+      const approveUrl = orderData.links?.find(l => l.rel === 'approve')?.href || '';
+      res.json({ orderId: orderData.id, mode: cfg.mode, isDemo: false, approveUrl, amountStr, currency: cfg.currency });
+      return;
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'PayPal API error.' });
+      return;
+    }
+  }
+
+  if (cfg.mode === 'live') {
+    res.status(400).json({ error: 'PayPal Live mode requires Client ID and server PAYPAL_CLIENT_SECRET.' });
+    return;
+  }
+
+  const demoOrderId = `SANDBOX-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+  pendingPayPalOrders.set(demoOrderId, {
+    username: authUser.username,
+    itemId: prem.id,
+    amountStr,
+    currency: cfg.currency || 'USD',
+    mode: 'sandbox',
+    isDemo: true,
+    createdAt: Date.now(),
+  });
+  res.json({
+    orderId: demoOrderId,
+    mode: 'sandbox',
+    isDemo: true,
+    approveUrl: '',
+    amountStr,
+    currency: cfg.currency || 'USD',
+  });
+});
+
+app.post('/api/prem/paypal/capture-order', requireAuth, async (req, res) => {
+  const authUser = (req as express.Request & { authUser: UserProfile }).authUser;
+  const orderId = String(req.body?.orderId || '').trim();
+  if (!orderId) {
+    res.status(400).json({ error: 'Missing PayPal orderId.' });
+    return;
+  }
+  const pending = pendingPayPalOrders.get(orderId);
+  if (!pending || pending.username.toLowerCase() !== authUser.username.toLowerCase()) {
+    res.status(400).json({ error: 'Invalid, expired, or unauthorized PayPal order.' });
+    return;
+  }
+
+  if (!pending.isDemo) {
+    const cfg = store.getPublicPayPalConfig();
+    const clientSecret = String(process.env.PAYPAL_CLIENT_SECRET || '').trim();
+    if (!cfg.clientId || !clientSecret) {
+      res.status(500).json({ error: 'Server PayPal credentials are missing.' });
+      return;
+    }
+    try {
+      const accessToken = await fetchPayPalAccessToken(cfg.clientId, clientSecret, pending.mode);
+      const capRes = await fetch(`${getPayPalApiBase(pending.mode)}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+      });
+      const capData = (await capRes.json().catch(() => ({}))) as { status?: string; message?: string };
+      if (!capRes.ok || capData.status !== 'COMPLETED') {
+        res.status(400).json({ error: capData.message || `PayPal payment not completed (${capData.status || capRes.status}).` });
+        return;
+      }
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'PayPal capture failed.' });
+      return;
+    }
+  }
+
+  pendingPayPalOrders.delete(orderId);
+  const r = store.purchasePremItem(authUser.username, pending.itemId);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  pushUpdatedUserToSockets(r.user.username, r.user);
+  syncUserIntoLiveWorld(r.user.username);
+  res.json({ ...r, orderId, isDemo: pending.isDemo });
+});
+
+app.post('/api/prem/purchase', requireAuth, async (req, res) => {
+  const authUser = (req as express.Request & { authUser: UserProfile }).authUser;
+  const cfg = store.getPublicPayPalConfig();
+  const clientSecret = String(process.env.PAYPAL_CLIENT_SECRET || '').trim();
+  if (!cfg.enabled) {
+    res.status(400).json({ error: 'Prem Shop checkout is currently disabled.' });
+    return;
+  }
+  if (cfg.mode === 'live' || (cfg.clientId && clientSecret)) {
+    res.status(400).json({ error: 'Use PayPal Checkout to complete this purchase.' });
+    return;
+  }
   const itemId = String(req.body?.itemId || '');
   const r = store.purchasePremItem(authUser.username, itemId);
   if ('error' in r) {
     res.status(400).json(r);
     return;
   }
+  await store.flushPendingSave();
+  pushUpdatedUserToSockets(r.user.username, r.user);
+  syncUserIntoLiveWorld(r.user.username);
   res.json(r);
 });
 
-app.post('/api/spin-wheel', requireAuth, (req, res) => {
+app.post('/api/spin-wheel', requireAuth, async (req, res) => {
   const authUser = (req as express.Request & { authUser: UserProfile }).authUser;
   const r = store.spinLuckyWheel(authUser.username);
   if ('error' in r) {
     res.status(400).json(r);
     return;
   }
+  await store.flushPendingSave();
+  pushUpdatedUserToSockets(r.user.username, r.user);
+  syncUserIntoLiveWorld(r.user.username);
   res.json(r);
 });
 
 app.post('/api/admin/players/:username/update', requireAdmin, requireAdminPerm('tab_players'), async (req, res) => {
-  const actor = getAdminActor(req);
+  const ctx = getAdminCtx(req);
   const target = req.params.username;
-  const r = store.adminUpdatePlayerProfile(actor, target, req.body);
+  const existing = store.resolvePlayer(target);
+  if (existing && !canCtxAffectTarget(ctx, existing.rank)) {
+    res.status(403).json({ error: 'Insufficient rank: cannot edit a player of equal or higher rank.' });
+    return;
+  }
+
+  const reqRank = req.body?.rank;
+  const changingRankOrPerms =
+    (reqRank !== undefined && existing && reqRank !== existing.rank) ||
+    req.body?.adminPermissions !== undefined;
+  const safePayload: Record<string, unknown> = { ...(req.body || {}) };
+  delete safePayload.adminPasscode;
+
+  if (changingRankOrPerms) {
+    if (!ctx.isMaster && !isSuperStaffRank(ctx.rank)) {
+      res.status(403).json({ error: 'Only Owner or Master Admin can assign ranks or Admin permissions.' });
+      return;
+    }
+    const limit = checkAdminRateLimit(req);
+    if (limit.blocked) {
+      res.status(429).json({ error: `Too many failed password attempts. Try again in ${limit.retryMin} minute(s).` });
+      return;
+    }
+    const passcode = String(req.body?.adminPasscode || '');
+    const passcodeOk = passcode ? await store.verifyAdminPasscodeAsync(passcode) : false;
+    if (!passcodeOk) {
+      recordAdminAuthFailure(req);
+      res.status(403).json({
+        error: 'Valid Master Admin Panel password is required to change ranks or permissions.',
+      });
+      return;
+    }
+    clearAdminAuthFailures(req);
+  } else {
+    delete safePayload.rank;
+    delete safePayload.adminPermissions;
+  }
+
+  const actor = getAdminActor(req);
+  const r = store.adminUpdatePlayerProfile(actor, target, safePayload);
   if ('error' in r) {
     res.status(400).json(r);
     return;
   }
+  if (r.renamed && r.oldUsername) {
+    renameLiveUsername(r.oldUsername, r.user.username);
+  }
+  store.recordAdminAudit('player.update_full', actor, `Admin ${actor} updated full profile for ${r.user.username}`, r.user.username);
   await commitAdminMutation(res);
-  if (!res.headersSent) res.json(r);
+  if (!res.headersSent) {
+    pushUpdatedUserToSockets(r.user.username, r.user);
+    syncUserIntoLiveWorld(r.user.username);
+    res.json(r);
+  }
 });
 
 // ---------- STATIC / VITE MIDDLEWARE ----------

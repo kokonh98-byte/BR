@@ -1025,39 +1025,71 @@ export function buildBallRaceTrack3D(
 ): THREE.Group {
   const g = new THREE.Group();
   g.position.set(wx, 0, wz);
-  addContactShadow(g, 2.7, shadowTex);
+  addContactShadow(g, 2.8, shadowTex);
 
-  const trackW = 5.2;
-  const trackD = 2.85;
-  const startX = -1.95;
-  const finishX = 1.95;
+  const trackW = 5.35;
+  const trackD = 2.95;
+  const startX = -1.98;
+  const finishX = 1.98;
 
-  const carbonMat = new THREE.MeshStandardMaterial({ color: 0x090d16, roughness: 0.35, metalness: 0.85 });
-  const chromeMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.12, metalness: 0.95 });
-  const darkGlassMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.15, metalness: 0.9, transparent: true, opacity: 0.88 });
-  const brassMat = new THREE.MeshStandardMaterial({ color: 0xc9a24d, roughness: 0.24, metalness: 0.86 });
+  const obsidianMat = new THREE.MeshStandardMaterial({ color: 0x070b14, roughness: 0.28, metalness: 0.88 });
+  const titaniumMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.22, metalness: 0.9 });
+  const chromeMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.12, metalness: 0.96 });
+  const neonTrimMat = new THREE.MeshStandardMaterial({
+    color: 0x38bdf8,
+    emissive: 0x0ea5e9,
+    emissiveIntensity: 1.05,
+    roughness: 0.15,
+    metalness: 0.85,
+  });
+  const glassCanopyMat = new THREE.MeshStandardMaterial({
+    color: 0x0c4a6e,
+    roughness: 0.08,
+    metalness: 0.2,
+    transparent: true,
+    opacity: 0.22,
+    side: THREE.DoubleSide,
+  });
 
-  // Futuristic Sci-Fi Arena Plinth & Holographic Deck
-  const basePlinth = new THREE.Mesh(new THREE.BoxGeometry(trackW + 0.3, 0.3, trackD + 0.3), carbonMat);
-  basePlinth.position.y = 0.15;
+  // Multi-tier cyber-stadium base plinth & recessed track floor
+  const lowerSkirt = new THREE.Mesh(new THREE.BoxGeometry(trackW + 0.42, 0.16, trackD + 0.42), obsidianMat);
+  lowerSkirt.position.y = 0.08;
+  g.add(lowerSkirt);
+
+  const basePlinth = new THREE.Mesh(new THREE.BoxGeometry(trackW + 0.24, 0.2, trackD + 0.24), titaniumMat);
+  basePlinth.position.y = 0.26;
   g.add(basePlinth);
 
-  const deck = new THREE.Mesh(new THREE.BoxGeometry(trackW, 0.08, trackD), darkGlassMat);
-  deck.position.y = 0.31;
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(trackW, 0.05, trackD), obsidianMat);
+  deck.position.y = 0.37;
   g.add(deck);
 
-  // Glowing Neon Perimeter Guard Rails
-  for (const rz of [-trackD / 2 - 0.06, trackD / 2 + 0.06]) {
-    const rail = new THREE.Mesh(
-      new THREE.BoxGeometry(trackW + 0.16, 0.18, 0.08),
-      new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0ea5e9, emissiveIntensity: 0.9, roughness: 0.2, metalness: 0.8 })
-    );
-    rail.position.set(0, 0.39, rz);
+  // Glowing side edge rails & corner beacon pillars
+  for (const rz of [-trackD / 2 - 0.04, trackD / 2 + 0.04]) {
+    const rail = new THREE.Mesh(new THREE.BoxGeometry(trackW + 0.12, 0.14, 0.07), chromeMat);
+    rail.position.set(0, 0.42, rz);
     g.add(rail);
+
+    const lightStrip = new THREE.Mesh(new THREE.BoxGeometry(trackW, 0.04, 0.03), neonTrimMat);
+    lightStrip.position.set(0, 0.5, rz);
+    g.add(lightStrip);
+  }
+  for (const [cx, cz] of [
+    [-trackW / 2 - 0.05, -trackD / 2 - 0.05],
+    [trackW / 2 + 0.05, -trackD / 2 - 0.05],
+    [-trackW / 2 - 0.05, trackD / 2 + 0.05],
+    [trackW / 2 + 0.05, trackD / 2 + 0.05],
+  ]) {
+    const pylon = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 0.62, 10), chromeMat);
+    pylon.position.set(cx, 0.31, cz);
+    g.add(pylon);
+    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.065, 10, 10), neonTrimMat);
+    tip.position.set(cx, 0.64, cz);
+    g.add(tip);
   }
 
-  // 4 Racing Lanes with Neon Glow Strips (Red, Blue, Lime, Gold)
-  const laneZCoords = [-0.78, -0.26, 0.26, 0.78];
+  // 4 Neon Racing Channels + Brushed Chrome Lane Dividers
+  const laneZCoords = [-0.81, -0.27, 0.27, 0.81];
   const ballDefs: Array<{ colorName: 'Red' | 'Blue' | 'Lime' | 'Gold'; hex: number; laneOffset: number }> = [
     { colorName: 'Red', hex: 0xef4444, laneOffset: 0 },
     { colorName: 'Blue', hex: 0x38bdf8, laneOffset: 1 },
@@ -1067,80 +1099,139 @@ export function buildBallRaceTrack3D(
 
   ballDefs.forEach((def, idx) => {
     const lz = laneZCoords[idx];
-    const laneGlow = new THREE.Mesh(
-      new THREE.PlaneGeometry(finishX - startX + 0.4, 0.32),
+    const laneFloor = new THREE.Mesh(
+      new THREE.PlaneGeometry(finishX - startX + 0.45, 0.38),
       new THREE.MeshStandardMaterial({
-        color: def.hex,
+        color: 0x090f1d,
         emissive: def.hex,
-        emissiveIntensity: 0.75,
-        roughness: 0.2,
+        emissiveIntensity: 0.22,
+        roughness: 0.25,
+        metalness: 0.75,
       }),
     );
-    laneGlow.rotation.x = -Math.PI / 2;
-    laneGlow.position.set((startX + finishX) / 2, 0.352, lz);
-    g.add(laneGlow);
+    laneFloor.rotation.x = -Math.PI / 2;
+    laneFloor.position.set(0, 0.398, lz);
+    g.add(laneFloor);
+
+    // Dual neon guide strips along each lane
+    for (const sz of [-0.17, 0.17]) {
+      const guide = new THREE.Mesh(
+        new THREE.BoxGeometry(finishX - startX + 0.42, 0.015, 0.02),
+        new THREE.MeshStandardMaterial({ color: def.hex, emissive: def.hex, emissiveIntensity: 0.95 }),
+      );
+      guide.position.set(0, 0.404, lz + sz);
+      g.add(guide);
+    }
   });
 
-  // Cybernetic Start Gate Portal Arch at x = startX
-  for (const pz of [-1.18, 1.18]) {
-    const pMesh = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.15, 0.12), chromeMat);
-    pMesh.position.set(startX, 0.88, pz);
+  // Metallic lane dividers + glowing telemetry track ticks
+  for (const dz of [-0.54, 0, 0.54]) {
+    const divider = new THREE.Mesh(new THREE.BoxGeometry(finishX - startX + 0.35, 0.045, 0.045), titaniumMat);
+    divider.position.set(0, 0.415, dz);
+    g.add(divider);
+  }
+  for (let tx = -1.2; tx <= 1.2; tx += 0.8) {
+    const tick = new THREE.Mesh(
+      new THREE.BoxGeometry(0.025, 0.006, 2.18),
+      new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.35 }),
+    );
+    tick.position.set(tx, 0.402, 0);
+    g.add(tick);
+  }
+
+  // Transparent Curved Cyber Canopy Ribs over Mid-Track
+  for (const ax of [-0.85, 0, 0.85]) {
+    const archRib = new THREE.Mesh(
+      new THREE.TorusGeometry(1.18, 0.025, 8, 28, Math.PI),
+      chromeMat,
+    );
+    archRib.rotation.y = Math.PI / 2;
+    archRib.position.set(ax, 0.44, 0);
+    g.add(archRib);
+  }
+  const glassTunnel = new THREE.Mesh(
+    new THREE.CylinderGeometry(1.16, 1.16, 2.0, 24, 1, true, 0, Math.PI),
+    glassCanopyMat,
+  );
+  glassTunnel.rotation.z = Math.PI / 2;
+  glassTunnel.position.set(0, 0.44, 0);
+  g.add(glassTunnel);
+
+  // Sleek Start Gate Portal Arch
+  for (const pz of [-1.22, 1.22]) {
+    const pMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.075, 1.15, 12), titaniumMat);
+    pMesh.position.set(startX, 0.94, pz);
     g.add(pMesh);
   }
-  const startArchTop = new THREE.Mesh(
-    new THREE.BoxGeometry(0.12, 0.12, 2.48),
-    new THREE.MeshStandardMaterial({ color: 0x0ea5e9, emissive: 0x38bdf8, emissiveIntensity: 1.0, metalness: 0.9 })
-  );
-  startArchTop.position.set(startX, 1.48, 0);
+  const startArchTop = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.12, 2.58), neonTrimMat);
+  startArchTop.position.set(startX, 1.54, 0);
   g.add(startArchTop);
 
-  const startBanner = makeSignBoard('QUANTUM', 'GRID', '#38bdf8', '#0f172a', 2.1, 0.32, anisotropy);
+  const startBanner = makeSignBoard('CYBER', 'LAUNCH', '#38bdf8', '#020617', 2.2, 0.32, anisotropy);
   startBanner.rotation.y = Math.PI / 2;
-  startBanner.position.set(startX, 1.48, 0);
+  startBanner.position.set(startX, 1.54, 0);
   g.add(startBanner);
 
-  // Futuristic Finish Line Portal Arch at x = finishX
-  for (const pz of [-1.18, 1.18]) {
-    const pMesh = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.25, 0.12), chromeMat);
-    pMesh.position.set(finishX, 0.93, pz);
+  // Sleek Holographic Finish Portal Arch + Checker Laser Line
+  const finishCheckerTex = createCheckeredLineTexture(anisotropy);
+  const finishLinePad = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.18, 2.26),
+    new THREE.MeshBasicMaterial({ map: finishCheckerTex }),
+  );
+  finishLinePad.rotation.x = -Math.PI / 2;
+  finishLinePad.position.set(finishX, 0.405, 0);
+  g.add(finishLinePad);
+
+  const finishGlowMat = new THREE.MeshStandardMaterial({
+    color: 0x4ade80,
+    emissive: 0x22c55e,
+    emissiveIntensity: 1.05,
+    metalness: 0.85,
+  });
+  for (const pz of [-1.22, 1.22]) {
+    const pMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 1.25, 12), titaniumMat);
+    pMesh.position.set(finishX, 0.99, pz);
     g.add(pMesh);
   }
-  const finishArchTop = new THREE.Mesh(
-    new THREE.BoxGeometry(0.12, 0.12, 2.48),
-    new THREE.MeshStandardMaterial({ color: 0x22c55e, emissive: 0x16a34a, emissiveIntensity: 1.0, metalness: 0.9 })
-  );
-  finishArchTop.position.set(finishX, 1.58, 0);
+  const finishArchTop = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.12, 2.58), finishGlowMat);
+  finishArchTop.position.set(finishX, 1.64, 0);
   g.add(finishArchTop);
 
-  const finishBanner = makeSignBoard('FINISH', 'PORTAL', '#4ade80', '#052e16', 2.1, 0.32, anisotropy);
+  const finishBanner = makeSignBoard('FINISH', 'CHAMPS', '#4ade80', '#022c22', 2.2, 0.32, anisotropy);
   finishBanner.rotation.y = Math.PI / 2;
-  finishBanner.position.set(finishX, 1.58, 0);
+  finishBanner.position.set(finishX, 1.64, 0);
   g.add(finishBanner);
 
-  // Hyper-Polished Chrome Spheres with Pulsating Neon Core
+  // Futuristic Chrome Racing Spheres with Glowing Equatorial Gyro Ring & Inner Core
   ballDefs.forEach((def, i) => {
     const lz = laneZCoords[i];
     const ballGroup = new THREE.Group();
-    ballGroup.position.set(startX, 0.5, lz);
+    ballGroup.position.set(startX, 0.57, lz);
 
-    const sphereMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(0.16, 24, 24),
+    const outerGlass = new THREE.Mesh(
+      new THREE.SphereGeometry(0.165, 24, 24),
       new THREE.MeshStandardMaterial({
         color: def.hex,
         emissive: def.hex,
-        emissiveIntensity: 0.5,
-        roughness: 0.08,
-        metalness: 0.95,
+        emissiveIntensity: 0.42,
+        roughness: 0.06,
+        metalness: 0.92,
       }),
     );
-    ballGroup.add(sphereMesh);
+    ballGroup.add(outerGlass);
 
-    // Inner glowing core
-    const coreMesh = new THREE.Mesh(
-      new THREE.SphereGeometry(0.07, 16, 16),
-      new THREE.MeshBasicMaterial({ color: 0xffffff })
+    const gyroRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.172, 0.022, 10, 28),
+      new THREE.MeshBasicMaterial({ color: 0xffffff }),
     );
-    ballGroup.add(coreMesh);
+    gyroRing.rotation.y = Math.PI / 2;
+    ballGroup.add(gyroRing);
+
+    const eqRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.17, 0.016, 8, 24),
+      new THREE.MeshStandardMaterial({ color: def.hex, emissive: def.hex, emissiveIntensity: 1.2 }),
+    );
+    ballGroup.add(eqRing);
 
     g.add(ballGroup);
 
@@ -1155,16 +1246,16 @@ export function buildBallRaceTrack3D(
     });
   });
 
-  // Back-edge twin brass support posts for overhead live scoreboard
-  for (const sx of [-1.05, 1.05]) {
-    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.052, 1.65, 10), brassMat);
-    post.position.set(sx, 1.12, -1.26);
+  // Brushed Chrome Scoreboard Columns + Floating Digital Stadium Display
+  for (const sx of [-1.15, 1.15]) {
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.06, 1.78, 12), chromeMat);
+    post.position.set(sx, 1.18, -1.32);
     g.add(post);
   }
 
   const rCanvas = document.createElement('canvas');
-  rCanvas.width = 448;
-  rCanvas.height = 160;
+  rCanvas.width = 480;
+  rCanvas.height = 168;
   paintBallRaceBoardCanvas(rCanvas, {
     status: 'idle',
     secondsLeft: 0,
@@ -1180,28 +1271,35 @@ export function buildBallRaceTrack3D(
   rTex.anisotropy = Math.max(1, anisotropy);
 
   const boardFrame = new THREE.Mesh(
-    new THREE.BoxGeometry(2.68, 0.94, 0.14),
-    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.3, metalness: 0.8 }),
+    new THREE.BoxGeometry(2.82, 0.98, 0.14),
+    titaniumMat,
   );
-  boardFrame.position.set(0, 2.02, -1.26);
+  boardFrame.position.set(0, 2.08, -1.32);
   g.add(boardFrame);
 
-  const boardFace = new THREE.Mesh(new THREE.PlaneGeometry(2.54, 0.84), new THREE.MeshBasicMaterial({ map: rTex }));
-  boardFace.position.set(0, 2.02, -1.185);
+  const boardTrim = new THREE.Mesh(
+    new THREE.BoxGeometry(2.88, 1.04, 0.08),
+    neonTrimMat,
+  );
+  boardTrim.position.set(0, 2.08, -1.32);
+  g.add(boardTrim);
+
+  const boardFace = new THREE.Mesh(new THREE.PlaneGeometry(2.68, 0.88), new THREE.MeshBasicMaterial({ map: rTex }));
+  boardFace.position.set(0, 2.08, -1.245);
   g.add(boardFace);
   const backFace = boardFace.clone();
-  backFace.position.z = -1.335;
+  backFace.position.z = -1.395;
   backFace.rotation.y = Math.PI;
   g.add(backFace);
 
   rig.raceScreens.push({ canvas: rCanvas, texture: rTex, lastPaintMs: 0, key: '' });
 
   enableShadows(g);
-  rig.colliders.push({ kind: 'box', x: wx, z: wz, hw: 2.52, hd: 1.45 });
+  rig.colliders.push({ kind: 'box', x: wx, z: wz, hw: 2.58, hd: 1.48 });
   const target: InteractTarget = {
     kind: 'station',
     station: 'minirace',
-    label: 'Ball Race Stadium (Min 100 💎)',
+    label: 'Cyber Ball Race Arena (Min 100 💎)',
     wx,
     wz,
   };
@@ -2134,10 +2232,10 @@ export function animateAvatar3D(
   const seatLift = !isSeated
     ? 0
     : seatId.includes('bar')
-      ? 0.36
+      ? 0.12
       : seatId.startsWith('cf-')
-        ? 0.27
-        : 0.18;
+        ? -0.05
+        : -0.10;
   rig.stickmanMesh.position.y = seatLift;
   rig.badgeSprite.position.y = 1.98 + seatLift;
 
@@ -2147,7 +2245,10 @@ export function animateAvatar3D(
     const total = 3800;
     const elapsed = Math.max(0, total - remaining);
     const prog = Math.min(1, elapsed / total);
-    const lift = prog < 0.3 ? prog / 0.3 : prog < 0.75 ? 1 : Math.max(0, (1 - prog) / 0.25);
+    // Smooth 2-sip curve: raise -> sip 1 -> pause -> sip 2 -> rest
+    const envelope = prog < 0.1 ? prog / 0.1 : prog > 0.9 ? Math.max(0, (1 - prog) / 0.1) : 1;
+    const twoSip = 0.32 + 0.68 * Math.pow(Math.abs(Math.sin(prog * Math.PI * 2)), 0.75);
+    const lift = Math.max(0, Math.min(1, envelope * twoSip));
     activeDrinkCup = { id: drinkState.id, lift };
   }
 

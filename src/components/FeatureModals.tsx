@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { Award, Lock, ShieldAlert, X } from 'lucide-react';
-import { ACHIEVEMENTS } from '../data/catalog';
-import type { OutfitCategory, UserProfile } from '../types/game';
+import { Award, CheckCircle2, Lock, ShieldAlert, X } from 'lucide-react';
+import { ACHIEVEMENTS, getAchievementBadgeMeta } from '../data/catalog';
+import type { AchievementBadgeTier, OutfitCategory, UserProfile } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { ItemThumb, SkinThumb } from './CharacterPreview';
@@ -9,7 +9,7 @@ import { DailyCheckInModal } from './DailyCheckInModal';
 import type { ActiveModal } from './MainMenu';
 
 interface FeatureModalsProps {
-  modal: Exclude<ActiveModal, null | 'friends' | 'shop' | 'leaderboard' | 'missions' | 'profile'>;
+  modal: Exclude<ActiveModal, null | 'friends' | 'shop' | 'leaderboard' | 'missions' | 'profile' | 'luckySpin'>;
   user: UserProfile;
   token: string;
   onUserUpdate: (u: UserProfile) => void;
@@ -39,6 +39,7 @@ export function FeatureModals({
   const [reportTarget, setReportTarget] = useState('');
   const [reportReason, setReportReason] = useState('');
   const [msg, setMsg] = useState('');
+  const [achFilter, setAchFilter] = useState<'all' | 'earned' | 'locked' | AchievementBadgeTier>('all');
 
   if (modal === 'streak') {
     return (
@@ -170,86 +171,154 @@ export function FeatureModals({
               )}
 
               <div className="rounded-xl bg-slate-950/75 border border-purple-500/40 px-3.5 py-2.5 text-center text-xs font-bold text-purple-200">
-                Mystery Packs cannot be purchased with in-game coins. Earn packs from Admin events or the upcoming Real-Money Store!
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="rounded-xl bg-slate-800/80 border border-slate-700 p-4 flex flex-col justify-between gap-3 opacity-85">
-                  <div>
-                    <div className="flex items-center justify-between">
-                      <span className="font-display text-lg font-bold">Starter Crate (1x)</span>
-                      <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-extrabold text-amber-300 uppercase">
-                        Coming Soon
-                      </span>
-                    </div>
-                    <div className="text-xs text-slate-400 mt-1">Premium Mystery Pack via Real-Money Store</div>
-                  </div>
-                  <button
-                    disabled
-                    className="w-full py-2 rounded-lg bg-slate-700 text-slate-300 font-display font-bold text-sm cursor-not-allowed"
-                  >
-                    Real-Money Store · $1.99 (Coming Soon)
-                  </button>
-                </div>
-
-                <div className="rounded-xl bg-slate-800/80 border border-slate-700 p-4 flex flex-col justify-between gap-3 opacity-85">
-                  <div>
-                    <div className="flex items-center justify-between">
-                      <span className="font-display text-lg font-bold">Ultra Crate Bundle (3x)</span>
-                      <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-extrabold text-amber-300 uppercase">
-                        Coming Soon
-                      </span>
-                    </div>
-                    <div className="text-xs text-slate-400 mt-1">Triple pack value + VIP boost bonus</div>
-                  </div>
-                  <button
-                    disabled
-                    className="w-full py-2 rounded-lg bg-slate-700 text-slate-300 font-display font-bold text-sm cursor-not-allowed"
-                  >
-                    Real-Money Store · $4.99 (Coming Soon)
-                  </button>
-                </div>
+                Earn Mystery Packs from Daily Login Streaks, Lucky Spin Wheel, or purchase bundles in Coins &amp; Shops → Prem Shop!
               </div>
             </div>
           )}
 
+          {/* ACHIEVEMENT BADGE SYSTEM */}
+          {modal === 'achievements' && (() => {
+            const earnedSet = new Set(user.achievements || []);
+            const earnedCount = ACHIEVEMENTS.filter(a => earnedSet.has(a.id)).length;
+            const totalBonusGoldEarned = ACHIEVEMENTS.filter(a => earnedSet.has(a.id)).reduce(
+              (sum, a) => sum + a.rewardGold,
+              0,
+            );
+            const totalBonusGoldAvailable = ACHIEVEMENTS.reduce((sum, a) => sum + a.rewardGold, 0);
+            const filtered = ACHIEVEMENTS.filter(a => {
+              const earned = earnedSet.has(a.id);
+              const meta = getAchievementBadgeMeta(a);
+              if (achFilter === 'earned') return earned;
+              if (achFilter === 'locked') return !earned;
+              if (achFilter !== 'all') return meta.tier === achFilter;
+              return true;
+            });
 
-          {/* ACHIEVEMENTS */}
-          {modal === 'achievements' && (
-            <div className="space-y-2">
-              {ACHIEVEMENTS.map(a => {
-                const earned = user.achievements.includes(a.id);
-                return (
-                  <div
-                    key={a.id}
-                    className={`flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 border ${
-                      earned
-                        ? 'bg-emerald-950/50 border-emerald-500/60'
-                        : 'bg-slate-800/70 border-slate-700 opacity-80'
-                    }`}
-                  >
-                    <div className="flex items-center gap-3">
+            return (
+              <div className="space-y-3">
+                <div className="rounded-2xl bg-gradient-to-br from-slate-800/90 via-slate-900 to-amber-950/35 border border-amber-400/40 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2 font-display text-base font-extrabold text-amber-300">
+                      <Award className="w-5 h-5 text-amber-400" />
+                      <span>Achievement Badges: {earnedCount} / {ACHIEVEMENTS.length}</span>
+                    </div>
+                    <div className="text-[11px] text-slate-300 mt-0.5">
+                      Unlock milestone badges automatically to earn bonus Gold Coins &amp; XP!
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Bonus Gold Earned</div>
+                    <div className="font-num text-sm font-black text-amber-300">
+                      {totalBonusGoldEarned.toLocaleString()} / {totalBonusGoldAvailable.toLocaleString()} 🪙
+                    </div>
+                  </div>
+                </div>
+
+                {/* Filter tabs */}
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'earned', label: `Earned (${earnedCount})` },
+                      { id: 'locked', label: `In Progress (${ACHIEVEMENTS.length - earnedCount})` },
+                      { id: 'diamond', label: 'Diamond' },
+                      { id: 'gold', label: 'Gold' },
+                      { id: 'silver', label: 'Silver' },
+                      { id: 'bronze', label: 'Bronze' },
+                    ] as const
+                  ).map(btn => (
+                    <button
+                      key={btn.id}
+                      type="button"
+                      onClick={() => {
+                        sound.click();
+                        setAchFilter(btn.id);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                        achFilter === btn.id
+                          ? 'bg-amber-400 text-slate-950 border-amber-300 shadow'
+                          : 'bg-slate-800/80 text-slate-300 border-slate-700 hover:bg-slate-700'
+                      }`}
+                    >
+                      {btn.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="space-y-2">
+                  {filtered.map(a => {
+                    const earned = earnedSet.has(a.id);
+                    const meta = getAchievementBadgeMeta(a);
+                    const prog = a.progress ? a.progress(user) : { current: earned ? 1 : 0, target: 1 };
+                    const clamped = Math.min(prog.target, Math.max(0, prog.current || 0));
+                    const pct = prog.target > 0 ? Math.min(100, Math.round((clamped / prog.target) * 100)) : 0;
+
+                    return (
                       <div
-                        className={`w-9 h-9 rounded-lg flex items-center justify-center ${
-                          earned ? 'bg-amber-400 text-slate-950' : 'bg-slate-700 text-slate-400'
+                        key={a.id}
+                        className={`flex items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 border transition ${
+                          earned
+                            ? 'bg-slate-950/90 border-emerald-500/50 shadow-md'
+                            : 'bg-slate-800/60 border-slate-700/80 opacity-90'
                         }`}
                       >
-                        {earned ? <Award className="w-5 h-5" /> : <Lock className="w-4 h-4" />}
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <div
+                            className={`relative w-11 h-11 rounded-xl border-2 flex items-center justify-center shrink-0 text-xl ${
+                              earned
+                                ? `${meta.bgClass} ${meta.borderClass} ${meta.glowClass}`
+                                : 'bg-slate-800 border-slate-700 text-slate-500 grayscale'
+                            }`}
+                          >
+                            <span>{meta.icon}</span>
+                            {earned ? (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-300 bg-slate-950 rounded-full absolute -bottom-1 -right-1" />
+                            ) : (
+                              <Lock className="w-3.5 h-3.5 text-slate-300 bg-slate-900 rounded-full p-0.5 absolute -bottom-1 -right-1" />
+                            )}
+                          </div>
+
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-display text-sm font-bold text-white truncate">{a.name}</span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase border ${
+                                  earned
+                                    ? `${meta.borderClass} ${meta.badgeText} bg-slate-900/90`
+                                    : 'border-slate-700 text-slate-400 bg-slate-900/60'
+                                }`}
+                              >
+                                {meta.label}
+                              </span>
+                            </div>
+                            <div className="text-xs text-slate-300">{a.desc}</div>
+                            <div className="mt-1.5 flex items-center gap-2">
+                              <div className="flex-1 h-1.5 rounded-full bg-slate-950 border border-slate-800 overflow-hidden">
+                                <div
+                                  className={`h-full transition-all ${
+                                    earned ? 'bg-emerald-400' : 'bg-amber-400/80'
+                                  }`}
+                                  style={{ width: `${earned ? 100 : pct}%` }}
+                                />
+                              </div>
+                              <span className="font-num text-[10px] font-bold text-slate-300 shrink-0">
+                                {earned ? 'UNLOCKED' : `${clamped.toLocaleString()} / ${prog.target.toLocaleString()}`}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="text-right font-num text-xs font-bold shrink-0">
+                          <div className="text-amber-300">+{a.rewardGold} 🪙</div>
+                          <div className="text-lime-400">+{a.rewardXp} XP</div>
+                        </div>
                       </div>
-                      <div>
-                        <div className="font-display text-sm font-bold">{a.name}</div>
-                        <div className="text-xs text-slate-300">{a.desc}</div>
-                      </div>
-                    </div>
-                    <div className="text-right font-num text-xs font-bold shrink-0">
-                      <div className="text-amber-300">+{a.rewardGold} 🪙</div>
-                      <div className="text-lime-400">+{a.rewardXp} XP</div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
 
 
           {/* REPORT PLAYER */}

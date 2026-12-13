@@ -1025,36 +1025,39 @@ export function buildBallRaceTrack3D(
 ): THREE.Group {
   const g = new THREE.Group();
   g.position.set(wx, 0, wz);
-  addContactShadow(g, 2.55, shadowTex);
+  addContactShadow(g, 2.7, shadowTex);
 
-  const trackW = 4.8;
-  const trackD = 2.65;
-  const startX = -1.85;
-  const finishX = 1.85;
+  const trackW = 5.2;
+  const trackD = 2.85;
+  const startX = -1.95;
+  const finishX = 1.95;
 
-  const asphaltMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.65, metalness: 0.16 });
-  const slateMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.45, metalness: 0.42 });
+  const carbonMat = new THREE.MeshStandardMaterial({ color: 0x090d16, roughness: 0.35, metalness: 0.85 });
+  const chromeMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.12, metalness: 0.95 });
+  const darkGlassMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.15, metalness: 0.9, transparent: true, opacity: 0.88 });
   const brassMat = new THREE.MeshStandardMaterial({ color: 0xc9a24d, roughness: 0.24, metalness: 0.86 });
-  const whiteMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.35, metalness: 0.1 });
 
-  // Stadium raised racetrack deck + perimeter curb
-  const basePlinth = new THREE.Mesh(new THREE.BoxGeometry(trackW + 0.24, 0.26, trackD + 0.24), slateMat);
-  basePlinth.position.y = 0.13;
+  // Futuristic Sci-Fi Arena Plinth & Holographic Deck
+  const basePlinth = new THREE.Mesh(new THREE.BoxGeometry(trackW + 0.3, 0.3, trackD + 0.3), carbonMat);
+  basePlinth.position.y = 0.15;
   g.add(basePlinth);
 
-  const deck = new THREE.Mesh(new THREE.BoxGeometry(trackW, 0.08, trackD), asphaltMat);
-  deck.position.y = 0.28;
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(trackW, 0.08, trackD), darkGlassMat);
+  deck.position.y = 0.31;
   g.add(deck);
 
-  // Brass side guard rails
-  for (const rz of [-trackD / 2 - 0.04, trackD / 2 + 0.04]) {
-    const curb = new THREE.Mesh(new THREE.BoxGeometry(trackW + 0.12, 0.14, 0.08), brassMat);
-    curb.position.set(0, 0.35, rz);
-    g.add(curb);
+  // Glowing Neon Perimeter Guard Rails
+  for (const rz of [-trackD / 2 - 0.06, trackD / 2 + 0.06]) {
+    const rail = new THREE.Mesh(
+      new THREE.BoxGeometry(trackW + 0.16, 0.18, 0.08),
+      new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0ea5e9, emissiveIntensity: 0.9, roughness: 0.2, metalness: 0.8 })
+    );
+    rail.position.set(0, 0.39, rz);
+    g.add(rail);
   }
 
-  // Painted 4 racing lanes (Red, Blue, Lime, Gold) + white lane dividers
-  const laneZCoords = [-0.72, -0.24, 0.24, 0.72];
+  // 4 Racing Lanes with Neon Glow Strips (Red, Blue, Lime, Gold)
+  const laneZCoords = [-0.78, -0.26, 0.26, 0.78];
   const ballDefs: Array<{ colorName: 'Red' | 'Blue' | 'Lime' | 'Gold'; hex: number; laneOffset: number }> = [
     { colorName: 'Red', hex: 0xef4444, laneOffset: 0 },
     { colorName: 'Blue', hex: 0x38bdf8, laneOffset: 1 },
@@ -1064,79 +1067,85 @@ export function buildBallRaceTrack3D(
 
   ballDefs.forEach((def, idx) => {
     const lz = laneZCoords[idx];
-    const laneStrip = new THREE.Mesh(
-      new THREE.PlaneGeometry(finishX - startX + 0.35, 0.34),
+    const laneGlow = new THREE.Mesh(
+      new THREE.PlaneGeometry(finishX - startX + 0.4, 0.32),
       new THREE.MeshStandardMaterial({
         color: def.hex,
         emissive: def.hex,
-        emissiveIntensity: 0.12,
-        roughness: 0.65,
+        emissiveIntensity: 0.75,
+        roughness: 0.2,
       }),
     );
-    laneStrip.rotation.x = -Math.PI / 2;
-    laneStrip.position.set((startX + finishX) / 2, 0.324, lz);
-    g.add(laneStrip);
+    laneGlow.rotation.x = -Math.PI / 2;
+    laneGlow.position.set((startX + finishX) / 2, 0.352, lz);
+    g.add(laneGlow);
   });
 
-  // White dashed-style lane divider lines
-  for (const divZ of [-0.96, -0.48, 0, 0.48, 0.96]) {
-    const line = new THREE.Mesh(new THREE.BoxGeometry(trackW - 0.35, 0.01, 0.03), whiteMat);
-    line.position.set(0, 0.326, divZ);
-    g.add(line);
+  // Cybernetic Start Gate Portal Arch at x = startX
+  for (const pz of [-1.18, 1.18]) {
+    const pMesh = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.15, 0.12), chromeMat);
+    pMesh.position.set(startX, 0.88, pz);
+    g.add(pMesh);
   }
+  const startArchTop = new THREE.Mesh(
+    new THREE.BoxGeometry(0.12, 0.12, 2.48),
+    new THREE.MeshStandardMaterial({ color: 0x0ea5e9, emissive: 0x38bdf8, emissiveIntensity: 1.0, metalness: 0.9 })
+  );
+  startArchTop.position.set(startX, 1.48, 0);
+  g.add(startArchTop);
 
-  // Starting Line white bar + Start Gate arch at x = startX
-  const startBar = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.015, 2.05), whiteMat);
-  startBar.position.set(startX + 0.16, 0.326, 0);
-  g.add(startBar);
-
-  for (const pz of [-1.08, 1.08]) {
-    const sPost = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.045, 0.95, 10), slateMat);
-    sPost.position.set(startX, 0.78, pz);
-    g.add(sPost);
-  }
-  const startBanner = makeSignBoard('START', 'GATE', '#38bdf8', '#0f172a', 1.95, 0.28, anisotropy);
+  const startBanner = makeSignBoard('QUANTUM', 'GRID', '#38bdf8', '#0f172a', 2.1, 0.32, anisotropy);
   startBanner.rotation.y = Math.PI / 2;
-  startBanner.position.set(startX, 1.24, 0);
+  startBanner.position.set(startX, 1.48, 0);
   g.add(startBanner);
 
-  // Checkered Finish Line strip + Finish Arch at x = finishX
-  const checkTex = createCheckeredLineTexture(anisotropy);
-  const finishStrip = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.24, 2.08),
-    new THREE.MeshStandardMaterial({ map: checkTex, roughness: 0.45 }),
-  );
-  finishStrip.rotation.x = -Math.PI / 2;
-  finishStrip.position.set(finishX, 0.327, 0);
-  g.add(finishStrip);
-
-  for (const pz of [-1.08, 1.08]) {
-    const fPost = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.05, 1.05, 10), brassMat);
-    fPost.position.set(finishX, 0.82, pz);
-    g.add(fPost);
+  // Futuristic Finish Line Portal Arch at x = finishX
+  for (const pz of [-1.18, 1.18]) {
+    const pMesh = new THREE.Mesh(new THREE.BoxGeometry(0.12, 1.25, 0.12), chromeMat);
+    pMesh.position.set(finishX, 0.93, pz);
+    g.add(pMesh);
   }
-  const finishBanner = makeSignBoard('FINISH', 'LINE', '#4ade80', '#052e16', 1.95, 0.28, anisotropy);
+  const finishArchTop = new THREE.Mesh(
+    new THREE.BoxGeometry(0.12, 0.12, 2.48),
+    new THREE.MeshStandardMaterial({ color: 0x22c55e, emissive: 0x16a34a, emissiveIntensity: 1.0, metalness: 0.9 })
+  );
+  finishArchTop.position.set(finishX, 1.58, 0);
+  g.add(finishArchTop);
+
+  const finishBanner = makeSignBoard('FINISH', 'PORTAL', '#4ade80', '#052e16', 2.1, 0.32, anisotropy);
   finishBanner.rotation.y = Math.PI / 2;
-  finishBanner.position.set(finishX, 1.32, 0);
+  finishBanner.position.set(finishX, 1.58, 0);
   g.add(finishBanner);
 
-  // Racing Balls parked cleanly at Start Gate along each lane
+  // Hyper-Polished Chrome Spheres with Pulsating Neon Core
   ballDefs.forEach((def, i) => {
     const lz = laneZCoords[i];
-    const ball = new THREE.Mesh(
-      new THREE.SphereGeometry(0.14, 18, 18),
+    const ballGroup = new THREE.Group();
+    ballGroup.position.set(startX, 0.5, lz);
+
+    const sphereMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(0.16, 24, 24),
       new THREE.MeshStandardMaterial({
         color: def.hex,
         emissive: def.hex,
-        emissiveIntensity: 0.16,
-        roughness: 0.14,
-        metalness: 0.48,
+        emissiveIntensity: 0.5,
+        roughness: 0.08,
+        metalness: 0.95,
       }),
     );
-    ball.position.set(startX, 0.46, lz);
-    g.add(ball);
+    ballGroup.add(sphereMesh);
+
+    // Inner glowing core
+    const coreMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(0.07, 16, 16),
+      new THREE.MeshBasicMaterial({ color: 0xffffff })
+    );
+    ballGroup.add(coreMesh);
+
+    g.add(ballGroup);
+
     rig.raceBalls.push({
-      mesh: ball,
+      mesh: ballGroup,
       color: def.colorName,
       startX,
       finishX,

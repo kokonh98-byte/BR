@@ -361,6 +361,23 @@ export interface UserProfile {
   drunkLevel?: number;
   drunkUpdatedAt?: number;
   hideInventory?: boolean;
+  lastLuckySpinTs?: number;
+  dailyDepositedGold?: number;
+  lastDepositResetTs?: string;
+}
+
+export interface PremShopItem {
+  id: string;
+  name: string;
+  description: string;
+  priceUsd: number;
+  rewardGold?: number;
+  rewardBlue?: number;
+  rewardItemKind?: string;
+  rewardItemId?: string;
+  rewardPackCount?: number;
+  imageUrl?: string;
+  badge?: string;
 }
 
 export interface SkinDef {

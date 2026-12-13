@@ -7317,6 +7317,66 @@ io.on('connection', socket => {
   });
 });
 
+// ---------- PREM SHOP, LUCKY SPIN & ADMIN PLAYER EDIT ROUTES ----------
+app.get('/api/prem/items', (_req, res) => {
+  res.json({ items: store.getPremShopItems() });
+});
+
+app.post('/api/admin/prem/items', requireAdmin, requireAdminPerm('tab_settings'), async (req, res) => {
+  const actor = getAdminActor(req);
+  const r = store.savePremShopItem(actor, req.body);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await commitAdminMutation(res);
+  if (!res.headersSent) res.json(r);
+});
+
+app.delete('/api/admin/prem/items/:id', requireAdmin, requireAdminPerm('tab_settings'), async (req, res) => {
+  const actor = getAdminActor(req);
+  const r = store.deletePremShopItem(actor, req.params.id);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await commitAdminMutation(res);
+  if (!res.headersSent) res.json(r);
+});
+
+app.post('/api/prem/purchase', requireAuth, (req, res) => {
+  const authUser = (req as express.Request & { authUser: UserProfile }).authUser;
+  const itemId = String(req.body?.itemId || '');
+  const r = store.purchasePremItem(authUser.username, itemId);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/spin-wheel', requireAuth, (req, res) => {
+  const authUser = (req as express.Request & { authUser: UserProfile }).authUser;
+  const r = store.spinLuckyWheel(authUser.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  res.json(r);
+});
+
+app.post('/api/admin/players/:username/update', requireAdmin, requireAdminPerm('tab_players'), async (req, res) => {
+  const actor = getAdminActor(req);
+  const target = req.params.username;
+  const r = store.adminUpdatePlayerProfile(actor, target, req.body);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await commitAdminMutation(res);
+  if (!res.headersSent) res.json(r);
+});
+
 // ---------- STATIC / VITE MIDDLEWARE ----------
 async function boot() {
   await store.init();

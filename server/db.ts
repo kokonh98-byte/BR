@@ -84,6 +84,7 @@ import {
   type OpenWorldStationKey,
   type OutfitCategory,
   type PowerUpKey,
+  type PremShopItem,
   type PublicAuthConfig,
   type Rarity,
   type TradeItemRef,
@@ -381,6 +382,7 @@ interface DatabaseSchema {
     { tradeCount: number; itemCount: number; lastPromptTrades: number; lastPromptItems: number }
   >;
   tradeReputationReviews: TradeReputationReview[];
+  premShopItems: PremShopItem[];
 }
 
 const DEFAULT_SETTINGS: ServerSettings = {
@@ -395,6 +397,13 @@ const DEFAULT_SETTINGS: ServerSettings = {
   ballRaceMultiplier: 4,
   lockedStations: {},
 };
+
+const DEFAULT_PREM_ITEMS: PremShopItem[] = [
+  { id: 'prem_starter', name: 'Starter Super Pack', description: '500 Gold, 10 Blue, 1 Mystery Pack & 1 Spin', priceUsd: 2.99, rewardGold: 500, rewardBlue: 10, rewardPackCount: 1, badge: 'Popular' },
+  { id: 'prem_vip', name: 'VIP Elite Pass (30 Days)', description: '1200 Gold, 25 Blue, VIP Rank & Golden Badge', priceUsd: 4.99, rewardGold: 1200, rewardBlue: 25, badge: 'Best Value' },
+  { id: 'prem_wings', name: 'Dragon Cyber Wings', description: '3000 Gold, 50 Blue, Exclusive Cyber Wings item', priceUsd: 9.99, rewardGold: 3000, rewardBlue: 50, rewardItemKind: 'wings', rewardItemId: 'xmas18skin', badge: 'Legendary' },
+  { id: 'prem_gold', name: 'Treasury Vault Gold', description: '3500 Gold Coins + 40 Blue Diamonds', priceUsd: 5.99, rewardGold: 3500, rewardBlue: 40, badge: 'Hot' },
+];
 
 const DEFAULT_ADMIN_CREDENTIAL = {
   salt: '7082c13acb555f01ea607235121c727e',
@@ -424,6 +433,7 @@ let db: DatabaseSchema = {
   botLogs: [],
   pairTradeStats: {},
   tradeReputationReviews: [],
+  premShopItems: [...DEFAULT_PREM_ITEMS],
 };
 
 function syncCatalogRegistry() {
@@ -845,6 +855,7 @@ function hydrateMemoryFromCloudRows(payload: {
     tradeReputationReviews: Array.isArray(kvMap.get('tradeReputationReviews'))
       ? (kvMap.get('tradeReputationReviews') as TradeReputationReview[])
       : [],
+    premShopItems: (kvMap.get('premShopItems') as PremShopItem[]) || [...DEFAULT_PREM_ITEMS],
   };
 
   if (payload.uploadRows.length > 0) {
@@ -2634,21 +2645,41 @@ export const store = {
     const amt = Math.floor(Number(amountRaw) || 0);
     if (amt <= 0) return { error: 'Enter a valid positive amount.' };
 
-    if (currency === 'gold') {
-      if (action === 'deposit') {
+    const today = getDayKey();
+    if (u.lastDepositResetTs !== today) {
+      u.lastDepositResetTs = today;
+      u.dailyDepositedGold = 0;
+    }
+
+    if (action === 'deposit') {
+      if (amt > 400) {
+        return { error: 'Maximum deposit amount per transaction is 400 coins.' };
+      }
+      if ((u.dailyDepositedGold || 0) >= 800) {
+        return { error: 'Daily deposit limit of 800 Gold Coins reached for today! You cannot deposit any more coins (even blue coins).' };
+      }
+      if ((u.dailyDepositedGold || 0) + amt > 800) {
+        return { error: `Daily deposit limit is 800 Gold Coins. You have already deposited ${u.dailyDepositedGold || 0} today (max allowed now: ${800 - (u.dailyDepositedGold || 0)}).` };
+      }
+
+      if (currency === 'gold') {
         if (u.gold < amt) return { error: 'Not enough Gold Coins in wallet.' };
         u.gold -= amt;
         u.bankGold += amt;
+        u.dailyDepositedGold = (u.dailyDepositedGold || 0) + amt;
       } else {
-        if (u.bankGold < amt) return { error: 'Not enough Gold Coins in Bank Account.' };
-        u.bankGold -= amt;
-        u.gold += amt;
-      }
-    } else {
-      if (action === 'deposit') {
+        if ((u.dailyDepositedGold || 0) >= 800) {
+          return { error: 'Daily deposit limit reached! You cannot deposit any more coins.' };
+        }
         if (u.blue < amt) return { error: 'Not enough Blue Coins in wallet.' };
         u.blue -= amt;
         u.bankBlue += amt;
+      }
+    } else {
+      if (currency === 'gold') {
+        if (u.bankGold < amt) return { error: 'Not enough Gold Coins in Bank Account.' };
+        u.bankGold -= amt;
+        u.gold += amt;
       } else {
         if (u.bankBlue < amt) return { error: 'Not enough Blue Coins in Bank Account.' };
         u.bankBlue -= amt;
@@ -2662,6 +2693,7 @@ export const store = {
       creditedGold: interest.creditedGold,
       creditedBlue: interest.creditedBlue,
       nextInterestAt: (u.lastBankInterestAt || Date.now()) + BANK_DAY_MS,
+      dailyDepositedGold: u.dailyDepositedGold || 0,
     };
   },
 
@@ -5374,6 +5406,151 @@ export const store = {
     return { success: true, user: toPublicUser(u) };
   },
 
+  getPremShopItems(): PremShopItem[] {
+    if (!Array.isArray(db.premShopItems)) db.premShopItems = [...DEFAULT_PREM_ITEMS];
+    return db.premShopItems;
+  },
+
+  savePremShopItem(adminUsername: string, item: PremShopItem) {
+    const admin = db.users[adminUsername.toLowerCase()];
+    if (!admin || !hasStaffPermission(admin, 'tab_settings')) return { error: 'Unauthorized admin access', items: [] };
+    if (!Array.isArray(db.premShopItems)) db.premShopItems = [...DEFAULT_PREM_ITEMS];
+    const idx = db.premShopItems.findIndex(i => i.id === item.id);
+    if (idx >= 0) {
+      db.premShopItems[idx] = { ...db.premShopItems[idx], ...item };
+    } else {
+      db.premShopItems.push(item);
+    }
+    save(true);
+    return { success: true, items: db.premShopItems };
+  },
+
+  deletePremShopItem(adminUsername: string, itemId: string) {
+    const admin = db.users[adminUsername.toLowerCase()];
+    if (!admin || !hasStaffPermission(admin, 'tab_settings')) return { error: 'Unauthorized admin access', items: [] };
+    if (!Array.isArray(db.premShopItems)) db.premShopItems = [...DEFAULT_PREM_ITEMS];
+    db.premShopItems = db.premShopItems.filter(i => i.id !== itemId);
+    save(true);
+    return { success: true, items: db.premShopItems };
+  },
+
+  purchasePremItem(username: string, itemId: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const items = this.getPremShopItems();
+    const prem = items.find(i => i.id === itemId);
+    if (!prem) return { error: 'Prem shop item not found' };
+
+    if (prem.rewardGold) u.gold += prem.rewardGold;
+    if (prem.rewardBlue) u.blue += prem.rewardBlue;
+    if (prem.rewardPackCount) u.packs = (u.packs || 0) + prem.rewardPackCount;
+    if (prem.rewardItemKind && prem.rewardItemId) {
+      incrementItemCount(u, prem.rewardItemKind, prem.rewardItemId, 1);
+    }
+    if (itemId === 'prem_vip') {
+      u.rank = 'vip';
+    }
+    save(true);
+    void syncSingleUserImmediate(u.username.toLowerCase(), u);
+    return { success: true, user: toPublicUser(u), item: prem };
+  },
+
+  adminUpdatePlayerProfile(adminUsername: string, targetUsername: string, patch: Partial<StoredUser> & { newPassword?: string }) {
+    const admin = db.users[adminUsername.toLowerCase()];
+    if (!admin || !hasStaffPermission(admin, 'tab_players')) return { error: 'Unauthorized admin access' };
+    const u = db.users[targetUsername.toLowerCase()];
+    if (!u) return { error: 'Target user not found' };
+    ensureUserShape(u);
+
+    if (patch.username && patch.username.trim() && patch.username.toLowerCase() !== u.username.toLowerCase()) {
+      const newU = patch.username.trim();
+      if (db.users[newU.toLowerCase()]) return { error: 'Username already taken' };
+      delete db.users[u.username.toLowerCase()];
+      u.username = newU;
+      db.users[newU.toLowerCase()] = u;
+    }
+    if (patch.email !== undefined) u.email = patch.email;
+    if (patch.rank !== undefined && VALID_USER_RANKS.includes(patch.rank)) u.rank = patch.rank;
+    if (patch.gold !== undefined) u.gold = Math.max(0, Math.floor(Number(patch.gold) || 0));
+    if (patch.blue !== undefined) u.blue = Math.max(0, Math.floor(Number(patch.blue) || 0));
+    if (patch.bankGold !== undefined) u.bankGold = Math.max(0, Math.floor(Number(patch.bankGold) || 0));
+    if (patch.bankBlue !== undefined) u.bankBlue = Math.max(0, Math.floor(Number(patch.bankBlue) || 0));
+    if (patch.level !== undefined) u.level = Math.max(1, Math.floor(Number(patch.level) || 1));
+    if (patch.xp !== undefined) u.xp = Math.max(0, Math.floor(Number(patch.xp) || 0));
+    if (patch.newPassword && patch.newPassword.trim().length >= 3) {
+      const h = hashPassword(patch.newPassword.trim());
+      u.salt = h.salt;
+      u.hash = h.hash;
+    }
+    if (patch.adminPermissions && Array.isArray(patch.adminPermissions)) {
+      u.adminPermissions = patch.adminPermissions;
+    }
+    if (patch.bio !== undefined) u.bio = patch.bio;
+    if (patch.skin !== undefined) u.skin = patch.skin;
+    if (patch.bg !== undefined) u.bg = patch.bg;
+
+    save(true);
+    void syncSingleUserImmediate(u.username.toLowerCase(), u);
+    return { success: true, user: toPublicUser(u) };
+  },
+
+  spinLuckyWheel(username: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+
+    const now = Date.now();
+    const cooldownMs = 24 * 60 * 60 * 1000;
+    if (u.lastLuckySpinTs && now - u.lastLuckySpinTs < cooldownMs) {
+      const remainingMs = cooldownMs - (now - u.lastLuckySpinTs);
+      const hours = Math.ceil(remainingMs / 3600000);
+      return { error: `Lucky Spin is available once every 24 hours! Please wait ~${hours}h.` };
+    }
+
+    u.lastLuckySpinTs = now;
+    const totalWeight = WHEEL_SEGMENTS.reduce((sum, s) => sum + s.weight, 0);
+    let r = Math.random() * totalWeight;
+    let chosen = WHEEL_SEGMENTS[0];
+    for (const seg of WHEEL_SEGMENTS) {
+      if (r < seg.weight) {
+        chosen = seg;
+        break;
+      }
+      r -= seg.weight;
+    }
+
+    const rewardSummary = {
+      gold: chosen.gold || 0,
+      blue: chosen.blue || 0,
+      xp: chosen.xp || 0,
+      prizeLabel: chosen.label,
+    };
+
+    if (chosen.gold) u.gold += chosen.gold;
+    if (chosen.blue) u.blue += chosen.blue;
+    if (chosen.xp) addXpAndCheckAchievements(u, chosen.xp);
+    if (chosen.randomItem) {
+      u.packs = (u.packs || 0) + 1;
+      rewardSummary.prizeLabel = 'Mystery Pack (+1 Pack)';
+    }
+    if (chosen.randomPremium) {
+      u.blue += 5;
+      rewardSummary.blue += 5;
+      rewardSummary.prizeLabel = 'Premium Bonus (5 Blue + 100 XP)';
+    }
+
+    save(true);
+    void syncSingleUserImmediate(u.username.toLowerCase(), u);
+    return {
+      success: true,
+      user: toPublicUser(u),
+      segmentId: chosen.id,
+      prizeLabel: rewardSummary.prizeLabel,
+      reward: rewardSummary,
+    };
+  },
+
   resetDB() {
     const keptAdmin =
       db.adminCredential && db.adminCredential.hash ? db.adminCredential : { ...DEFAULT_ADMIN_CREDENTIAL };
@@ -5400,6 +5577,7 @@ export const store = {
       botLogs: [],
       pairTradeStats: {},
       tradeReputationReviews: [],
+      premShopItems: [...DEFAULT_PREM_ITEMS],
     };
     syncCatalogRegistry();
     save(true);

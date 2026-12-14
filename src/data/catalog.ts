@@ -6,6 +6,8 @@ import type {
   ItemDef,
   ItemOffsetConfig,
   MissionDef,
+  MysteryPackCategory,
+  MysteryPackDef,
   MysteryPackPoolConfig,
   OutfitCategory,
   PowerUpKey,
@@ -354,9 +356,100 @@ export const WHEEL_SEGMENTS: WheelSegmentDef[] = [
   { id: 'blue10', label: '10 Blue', weight: 10, color: '#2563eb', blue: 10, gold: 0, xp: 0 },
   { id: 'gold100', label: '100 Gold', weight: 10, color: '#ea580c', blue: 0, gold: 100, xp: 0 },
   { id: 'xp250', label: '250 XP', weight: 7, color: '#16a34a', blue: 0, gold: 0, xp: 250 },
-  { id: 'item_rare', label: 'Mystery Pack', weight: 9, color: '#9333ea', blue: 0, gold: 0, xp: 50, randomItem: true },
+  { id: 'item_rare', label: 'Mystery Pack', weight: 9, color: '#9333ea', blue: 0, gold: 0, xp: 50, randomItem: true, packId: 'mystery_pack_normal' },
   { id: 'gold250', label: '250 Gold', weight: 4, color: '#d97706', blue: 0, gold: 250, xp: 0 },
   { id: 'item_prem', label: 'Rare Skin!', weight: 4, color: '#ec4899', blue: 2, gold: 0, xp: 100, randomPremium: true },
+];
+
+export const MYSTERY_PACK_CATEGORIES: Array<{ id: MysteryPackCategory; label: string; color: string }> = [
+  { id: 'normal', label: 'Normal', color: '#64748b' },
+  { id: 'prem', label: 'Prem', color: '#0ea5e9' },
+  { id: 'rare', label: 'Rare', color: '#9333ea' },
+  { id: 'event', label: 'Event', color: '#f97316' },
+  { id: 'ultra', label: 'Ultra', color: '#eab308' },
+];
+
+export const DEFAULT_MYSTERY_PACKS: MysteryPackDef[] = [
+  {
+    id: 'mystery_pack_normal',
+    name: 'Normal Mystery Pack',
+    category: 'normal',
+    description: 'Standard crate packed with classic items, gold coins & a PowerUp.',
+    price: 120,
+    currency: 'gold',
+    color: '#64748b',
+    poolMode: 'all',
+    entries: [],
+    bonusGoldMin: 25,
+    bonusGoldMax: 75,
+    bonusBlueChance: 12,
+    bonusBlueAmount: 1,
+    bonusPowerup: true,
+  },
+  {
+    id: 'mystery_pack_prem',
+    name: 'Prem Mystery Pack',
+    category: 'prem',
+    description: 'Premium crate loaded with Blue-tier items, extra gems & PowerUps.',
+    price: 8,
+    currency: 'blue',
+    color: '#0ea5e9',
+    poolMode: 'all',
+    entries: [],
+    bonusGoldMin: 60,
+    bonusGoldMax: 150,
+    bonusBlueChance: 28,
+    bonusBlueAmount: 2,
+    bonusPowerup: true,
+  },
+  {
+    id: 'mystery_pack_rare',
+    name: 'Rare Mystery Pack',
+    category: 'rare',
+    description: 'High-rarity crate featuring Rare skins, accessories & bonus Blue Diamonds.',
+    price: 14,
+    currency: 'blue',
+    color: '#9333ea',
+    poolMode: 'all',
+    entries: [],
+    bonusGoldMin: 110,
+    bonusGoldMax: 240,
+    bonusBlueChance: 40,
+    bonusBlueAmount: 3,
+    bonusPowerup: true,
+  },
+  {
+    id: 'mystery_pack_event',
+    name: 'Event Mystery Pack',
+    category: 'event',
+    description: 'Limited Event crate with festive drops, bonus coins & gems.',
+    price: 18,
+    currency: 'blue',
+    color: '#f97316',
+    poolMode: 'all',
+    entries: [],
+    bonusGoldMin: 150,
+    bonusGoldMax: 320,
+    bonusBlueChance: 50,
+    bonusBlueAmount: 4,
+    bonusPowerup: true,
+  },
+  {
+    id: 'mystery_pack_ultra',
+    name: 'Ultra Mystery Pack',
+    category: 'ultra',
+    description: 'Ultra Vault crate containing elite Skins, Wings & massive jackpot bonuses.',
+    price: 30,
+    currency: 'blue',
+    color: '#eab308',
+    poolMode: 'all',
+    entries: [],
+    bonusGoldMin: 280,
+    bonusGoldMax: 600,
+    bonusBlueChance: 65,
+    bonusBlueAmount: 6,
+    bonusPowerup: true,
+  },
 ];
 
 export const DEFAULT_MYSTERY_PACK_POOL: MysteryPackPoolConfig = {
@@ -464,9 +557,38 @@ export function countOwnedItems(u: UserProfile): number {
   return Object.values(u.ownedItems).reduce((sum, list) => sum + list.length, 0);
 }
 
+export function normalizeMysteryPackId(id?: string | null): string {
+  const clean = String(id || '').trim();
+  if (!clean || clean === 'mystery_pack') return 'mystery_pack_normal';
+  return clean;
+}
+
+export function getPackCategoryColor(cat: MysteryPackCategory): string {
+  return MYSTERY_PACK_CATEGORIES.find(c => c.id === cat)?.color || '#9333ea';
+}
+
 export function getItemCount(u: UserProfile, kind: string, id: string): number {
   if (!id || id === 'none') return 0;
-  if (kind === 'pack') return Math.max(0, Math.floor(u.packs || 0));
+  if (kind === 'pack') {
+    const nid = normalizeMysteryPackId(id);
+    const counts = u.itemCounts || {};
+    let explicitSum = 0;
+    for (const [k, v] of Object.entries(counts)) {
+      if (k.startsWith('pack:') && typeof v === 'number' && v > 0) {
+        explicitSum += Math.floor(v);
+      }
+    }
+    const direct =
+      (typeof counts[`pack:${nid}`] === 'number' ? Math.max(0, Math.floor(counts[`pack:${nid}`])) : 0) +
+      (nid === 'mystery_pack_normal' && typeof counts['pack:mystery_pack'] === 'number'
+        ? Math.max(0, Math.floor(counts['pack:mystery_pack']))
+        : 0);
+    const totalPacks = Math.max(0, Math.floor(u.packs || 0));
+    if (nid === 'mystery_pack_normal' && totalPacks > explicitSum) {
+      return direct + (totalPacks - explicitSum);
+    }
+    return direct;
+  }
   const key = `${kind}:${id}`;
   if (u.itemCounts && typeof u.itemCounts[key] === 'number') {
     return Math.max(0, Math.floor(u.itemCounts[key]));
@@ -486,10 +608,12 @@ export function xpForNextLevel(level: number): number {
 let runtimeCustomItems: CustomCatalogEntry[] = [];
 let runtimeDisabledIds = new Set<string>();
 let runtimeNotForSaleIds = new Set<string>();
+let runtimeBlacklistedTradeIds = new Set<string>();
 let runtimeOffsets: Record<string, ItemOffsetConfig> = {};
 let runtimeCustomPrices: Record<string, { price: number; currency: 'gold' | 'blue' }> = {};
 let runtimeWheelSegments: WheelSegmentDef[] | null = null;
 let runtimeMysteryPackPool: MysteryPackPoolConfig | null = null;
+let runtimeMysteryPacks: MysteryPackDef[] | null = null;
 let catalogVersion = 0;
 const catalogListeners = new Set<() => void>();
 
@@ -512,6 +636,21 @@ export function getRuntimeNotForSaleIds(): string[] {
   return [...runtimeNotForSaleIds];
 }
 
+export function getRuntimeBlacklistedTradeIds(): string[] {
+  return [...runtimeBlacklistedTradeIds];
+}
+
+export function isItemBlacklistedTrade(kind: string, id: string): boolean {
+  if (!kind || !id) return false;
+  if (runtimeBlacklistedTradeIds.has(`${kind}:${id}`)) return true;
+  if (kind === 'pack') {
+    const nid = normalizeMysteryPackId(id);
+    if (runtimeBlacklistedTradeIds.has(`pack:${nid}`)) return true;
+    if (nid === 'mystery_pack_normal' && runtimeBlacklistedTradeIds.has('pack:mystery_pack')) return true;
+  }
+  return false;
+}
+
 export function getRuntimeCustomPrices(): Record<string, { price: number; currency: 'gold' | 'blue' }> {
   return runtimeCustomPrices;
 }
@@ -528,11 +667,75 @@ export function getEffectiveMysteryPackPool(): MysteryPackPoolConfig {
   return runtimeMysteryPackPool || DEFAULT_MYSTERY_PACK_POOL;
 }
 
+export function getEffectiveMysteryPacks(includeDisabled = false): MysteryPackDef[] {
+  const map = new Map<string, MysteryPackDef>();
+  for (const d of DEFAULT_MYSTERY_PACKS) {
+    map.set(d.id, { ...d, entries: [...(d.entries || [])] });
+  }
+  if (Array.isArray(runtimeMysteryPacks)) {
+    for (const p of runtimeMysteryPacks) {
+      if (!p || !p.id) continue;
+      const nid = normalizeMysteryPackId(p.id);
+      const base = map.get(nid);
+      map.set(nid, {
+        ...(base || {}),
+        ...p,
+        id: nid,
+        entries: Array.isArray(p.entries) ? p.entries : base?.entries || [],
+      });
+    }
+  }
+  const res: MysteryPackDef[] = [];
+  for (const p of map.values()) {
+    const key = `pack:${p.id}`;
+    if (!includeDisabled && runtimeDisabledIds.has(key)) continue;
+    const priceOv = runtimeCustomPrices[key];
+    const nfs = runtimeNotForSaleIds.has(key) || Boolean(p.notForSale);
+    res.push({
+      ...p,
+      price: priceOv ? priceOv.price : p.price,
+      currency: priceOv ? priceOv.currency : p.currency,
+      notForSale: nfs,
+    });
+  }
+  return res;
+}
+
+export function getMysteryPackDef(packId?: string | null): MysteryPackDef {
+  const nid = normalizeMysteryPackId(packId);
+  const all = getEffectiveMysteryPacks(true);
+  return all.find(p => p.id === nid) || DEFAULT_MYSTERY_PACKS.find(p => p.id === nid) || DEFAULT_MYSTERY_PACKS[0];
+}
+
+export function getUserOwnedMysteryPacks(u: UserProfile): Array<{ pack: MysteryPackDef; qty: number }> {
+  const seen = new Set<string>();
+  const out: Array<{ pack: MysteryPackDef; qty: number }> = [];
+  for (const pack of getEffectiveMysteryPacks(true)) {
+    seen.add(pack.id);
+    const qty = getItemCount(u, 'pack', pack.id);
+    if (qty > 0) out.push({ pack, qty });
+  }
+  if (u.itemCounts) {
+    for (const [k, rawQty] of Object.entries(u.itemCounts)) {
+      if (!k.startsWith('pack:')) continue;
+      const nid = normalizeMysteryPackId(k.slice(5));
+      if (seen.has(nid)) continue;
+      seen.add(nid);
+      const qty = Math.max(0, Math.floor(Number(rawQty) || 0));
+      if (qty > 0) {
+        out.push({ pack: getMysteryPackDef(nid), qty });
+      }
+    }
+  }
+  return out;
+}
+
 export function applyCatalogState(payload?: Partial<CatalogSyncPayload> | null) {
   if (!payload) return;
   runtimeCustomItems = Array.isArray(payload.customItems) ? payload.customItems : [];
   runtimeDisabledIds = new Set(Array.isArray(payload.disabledIds) ? payload.disabledIds : []);
   runtimeNotForSaleIds = new Set(Array.isArray(payload.notForSaleIds) ? payload.notForSaleIds : []);
+  runtimeBlacklistedTradeIds = new Set(Array.isArray(payload.blacklistedTradeIds) ? payload.blacklistedTradeIds : []);
   runtimeOffsets = payload.itemOffsets && typeof payload.itemOffsets === 'object' ? payload.itemOffsets : {};
   runtimeCustomPrices = payload.customPrices && typeof payload.customPrices === 'object' ? payload.customPrices : {};
   runtimeWheelSegments =
@@ -542,6 +745,10 @@ export function applyCatalogState(payload?: Partial<CatalogSyncPayload> | null) 
   runtimeMysteryPackPool =
     payload.mysteryPackPool && typeof payload.mysteryPackPool === 'object'
       ? payload.mysteryPackPool
+      : null;
+  runtimeMysteryPacks =
+    Array.isArray(payload.mysteryPacks) && payload.mysteryPacks.length > 0
+      ? payload.mysteryPacks
       : null;
   catalogVersion += 1;
   for (const fn of catalogListeners) {
@@ -724,33 +931,43 @@ export function getItemDef(category: OutfitCategory, id: string): ItemDef | unde
   return all[category]?.find(i => i.id === id) || ITEMS[category]?.find(i => i.id === id);
 }
 
-export function getUserOwnedTradeableItems(u: UserProfile): TradeItemRef[] {
+export function getUserOwnedTradeableItems(
+  u: UserProfile,
+  opts?: { includeBlacklisted?: boolean },
+): TradeItemRef[] {
   const result: TradeItemRef[] = [];
+  const includeBlacklisted = Boolean(opts?.includeBlacklisted);
   const allSkins = getEffectiveSkins();
   const allItems = getEffectiveItems();
   const allBgs = getEffectiveBgs();
   for (const sId of u.ownedSkins) {
     if (sId === u.skin && u.ownedSkins.length <= 1 && getItemCount(u, 'skin', sId) <= 1) continue;
+    if (!includeBlacklisted && isItemBlacklistedTrade('skin', sId)) continue;
     const def = allSkins.find(s => s.id === sId) || SKINS.find(s => s.id === sId);
     if (def) result.push({ kind: 'skin', id: sId, name: def.name });
   }
   for (const cat of Object.keys(allItems) as OutfitCategory[]) {
     for (const iId of u.ownedItems[cat] || []) {
+      if (!includeBlacklisted && isItemBlacklistedTrade(cat, iId)) continue;
       const def = allItems[cat].find(i => i.id === iId) || ITEMS[cat].find(i => i.id === iId);
       if (def) result.push({ kind: cat, id: iId, name: def.name });
     }
   }
   for (const bId of u.ownedBgs) {
     if (bId === 'default' && getItemCount(u, 'bg', bId) <= 1) continue;
+    if (!includeBlacklisted && isItemBlacklistedTrade('bg', bId)) continue;
     const def = allBgs.find(b => b.id === bId) || BACKGROUNDS.find(b => b.id === bId);
     if (def) result.push({ kind: 'bg', id: bId, name: def.name });
   }
   for (const dId of u.dog.owned) {
+    if (!includeBlacklisted && isItemBlacklistedTrade('dog', dId)) continue;
     const def = DOGS.find(d => d.id === dId);
     if (def) result.push({ kind: 'dog', id: dId, name: def.name });
   }
-  if ((u.packs || 0) > 0) {
-    result.push({ kind: 'pack', id: 'mystery_pack', name: 'Mystery Pack' });
+  for (const { pack, qty } of getUserOwnedMysteryPacks(u)) {
+    if (qty <= 0) continue;
+    if (!includeBlacklisted && isItemBlacklistedTrade('pack', pack.id)) continue;
+    result.push({ kind: 'pack', id: pack.id, name: pack.name });
   }
   return result;
 }

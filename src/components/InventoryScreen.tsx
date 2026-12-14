@@ -9,7 +9,9 @@ import {
   getEffectiveSkins,
   getItemCount,
   getEquippedBonuses,
+  getPackCategoryColor,
   getSkinDef,
+  getUserOwnedMysteryPacks,
   subscribeCatalog,
 } from '../data/catalog';
 import type { OutfitCategory, PowerUpKey, Rarity, UserProfile } from '../types/game';
@@ -444,36 +446,47 @@ export function InventoryScreen({
             </div>
           </div>
 
-          <div className="bg-slate-950/70 backdrop-blur-md border border-amber-400/35 rounded-3xl p-3.5 flex items-center justify-between gap-3 shadow-xl">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="relative w-12 h-12 rounded-2xl border-2 border-amber-400 overflow-hidden shrink-0 bg-slate-900">
-                <img
-                  src={MYSTERY_PACK_IMAGE_URL}
-                  alt="Mystery Pack"
-                  className="w-full h-full object-cover"
-                />
-                {user.packs > 0 && (
-                  <span className="absolute bottom-0 right-0 px-1 bg-black/85 text-amber-300 font-num text-[10px] font-extrabold rounded-tl">
-                    ×{user.packs}
+          {(() => {
+            const ownedPacks = getUserOwnedMysteryPacks(user);
+            return (
+              <div className="bg-slate-950/70 backdrop-blur-md border border-amber-400/35 rounded-3xl p-3.5 flex items-center justify-between gap-3 shadow-xl">
+                <div className="min-w-0 flex-1">
+                  <span className="font-display text-base font-bold text-amber-300 block truncate">
+                    Mystery Packs ({user.packs})
                   </span>
-                )}
+                  {ownedPacks.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5 mt-1.5">
+                      {ownedPacks.map(({ pack, qty }) => (
+                        <div
+                          key={pack.id}
+                          style={{ borderColor: pack.color || getPackCategoryColor(pack.category) }}
+                          className="relative flex items-center gap-1.5 px-2 py-1 rounded-xl bg-slate-900 border"
+                        >
+                          <img
+                            src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+                            alt={pack.name}
+                            className="w-6 h-6 rounded object-cover"
+                          />
+                          <span className="text-[11px] font-bold text-white truncate max-w-[110px]">{pack.name}</span>
+                          <span className="font-num text-[11px] font-extrabold text-amber-300">×{qty}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="text-[11px] text-slate-300 block mt-1">
+                      Buy in Shop, win from Lucky Spin, or trade
+                    </span>
+                  )}
+                </div>
+                <button
+                  onClick={() => { sound.click(); onOpenPacks(); }}
+                  className="arcade-btn px-3.5 py-2 rounded-xl bg-gradient-to-b from-amber-300 to-amber-500 border-2 border-slate-950 text-slate-950 font-display font-bold text-xs shadow cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {user.packs > 0 ? 'Open Packs' : 'View'}
+                </button>
               </div>
-              <div className="min-w-0">
-                <span className="font-display text-base font-bold text-amber-300 block truncate">
-                  Mystery Pack
-                </span>
-                <span className="text-[11px] text-slate-300 block">
-                  {user.packs > 0 ? `${user.packs} ready to open or trade` : 'Win from Lucky Spin or trade'}
-                </span>
-              </div>
-            </div>
-            <button
-              onClick={() => { sound.click(); onOpenPacks(); }}
-              className="arcade-btn px-3.5 py-2 rounded-xl bg-gradient-to-b from-amber-300 to-amber-500 border-2 border-slate-950 text-slate-950 font-display font-bold text-xs shadow cursor-pointer whitespace-nowrap shrink-0"
-            >
-              {user.packs > 0 ? 'Open Pack' : 'View'}
-            </button>
-          </div>
+            );
+          })()}
 
           <div className="bg-slate-950/70 backdrop-blur-md border border-white/15 rounded-3xl p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xl">
             <div>

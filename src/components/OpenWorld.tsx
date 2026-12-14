@@ -63,6 +63,7 @@ import {
   animateAvatar3D,
   animateBartenders,
   animateFountainDroplets,
+  getSeatCameraYaw,
   buildBallRaceTrack3D,
   buildCasinoFountain3D,
   buildCoinFlipTable3D,
@@ -294,8 +295,9 @@ export function OpenWorld({
   const playerDrinksRef = useRef<Record<string, { id: string; untilMs: number; expiresPropMs: number; x: number; y: number }>>({});
   const drunkRef = useRef(0);
   const [drunkNow, setDrunkNow] = useState(() => Math.min(6, Math.max(0, user.drunkLevel || 0)));
+  const seatedCoinFlipActiveRef = useRef(false);
   const rigRef = useRef<AnimatedWorldRig | null>(null);
-  const ownTradeables = useMemo(() => getUserOwnedTradeableItems(user), [user]);
+  const ownTradeables = useMemo(() => getUserOwnedTradeableItems(user, { includeBlacklisted: true }), [user]);
 
   function computeLocalDrunk(u: UserProfile): number {
     const raw = Math.max(0, Math.min(6, Math.floor(u.drunkLevel || 0)));
@@ -772,7 +774,7 @@ export function OpenWorld({
       const py = wp ? wp.y : d.y ?? myPosRef.current.y;
       playerDrinksRef.current[d.id] = {
         id: d.drinkId,
-        untilMs: d.drinkingUntil,
+        untilMs: Date.now() + 5200,
         expiresPropMs: Date.now() + 14_000,
         x: px,
         y: py,
@@ -1185,7 +1187,12 @@ export function OpenWorld({
         if (Math.hypot(dx, dy) > 6) {
           dragStart.moved = true;
         }
-        if (dragStart.moved) {
+        const isSeatedNow = Boolean(
+          seatedAtRef.current ||
+            seatedCoinFlipActiveRef.current ||
+            (socketRef.current?.id && playersRef.current[socketRef.current.id]?.sittingAt),
+        );
+        if (dragStart.moved && !isSeatedNow) {
           camYawRef.current = dragStart.yaw - dx * 0.0065;
           camPitchRef.current = Math.max(0.26, Math.min(0.92, dragStart.pitch + dy * 0.0045));
         }
@@ -1401,7 +1408,21 @@ export function OpenWorld({
         }
       }
 
-      // 1b. Update Chase Camera FIRST (slid laterally near walls so it never crushes into the player or flips 180°)
+      // 1b. Update Chase Camera FIRST (locked straight forward when seated, slid laterally near walls when walking)
+      const mySidPre = socketRef.current?.id;
+      const activeSeatId =
+        seatedAtRef.current?.id ||
+        (mySidPre && playersRef.current[mySidPre]?.sittingAt) ||
+        null;
+      if (activeSeatId) {
+        const targetSeatYaw = getSeatCameraYaw(activeSeatId);
+        const yawDiff = Math.atan2(
+          Math.sin(targetSeatYaw - camYawRef.current),
+          Math.cos(targetSeatYaw - camYawRef.current),
+        );
+        camYawRef.current += yawDiff * Math.min(1, dt * 11);
+        camPitchRef.current = THREE.MathUtils.damp(camPitchRef.current, 0.36, 11, dt);
+      }
       const dist = 8.4 / Math.max(0.72, Math.min(1.35, zoomRef.current));
       const yaw = camYawRef.current;
       const pitch = Math.max(0.26, Math.min(0.92, camPitchRef.current));
@@ -1516,10 +1537,10 @@ export function OpenWorld({
         const moving = Math.hypot(p.targetX - p.x, p.targetY - p.y) > 0.07 || (isSelf && inputMag > 0.05);
         const seated = Boolean(p.sittingAt) || (isSelf && Boolean(seatedAtRef.current));
         const dr = playerDrinksRef.current[p.id];
-        const activeSip = dr && dr.untilMs > dateNow ? { id: dr.id, untilMs: dr.untilMs } : null;
+        const activeSip = dr && dr.expiresPropMs > dateNow ? { id: dr.id, untilMs: dr.untilMs, expiresPropMs: dr.expiresPropMs } : null;
         const playerDrunk = isSelf ? drunkRef.current : p.drunkLevel || 0;
         const faceYaw = Math.atan2(camera.position.x - p.x, camera.position.z - p.y);
-        animateAvatar3D(av, p, faceYaw, nowMs, nowSec, moving, seated, activeSip, playerDrunk);
+        animateAvatar3D(av, p, faceYaw, nowMs, nowSec, moving, seated, activeSip, playerDrunk, dateNow);
 
         const bubble = bubblesRef.current[p.username];
         const chatStr = bubble && bubble.until > dateNow ? bubble.text : undefined;
@@ -1919,6 +1940,7 @@ export function OpenWorld({
     const hasPopup = Boolean(selectedPlayer || showEmotes || showPhone);
     modalOpenRef.current = hasModal;
     popupOpenRef.current = hasPopup;
+    seatedCoinFlipActiveRef.current = Boolean(seatedCoinFlipTable);
     const locked = Boolean(seatedAt || hasModal || hasPopup);
     movementLockedRef.current = locked;
     if (locked) {
@@ -2036,8 +2058,12 @@ export function OpenWorld({
         </button>
         <button
           onClick={() => {
-            camYawRef.current = 0;
-            camPitchRef.current = 0.56;
+            const seatIdNow =
+              seatedAtRef.current?.id ||
+              (socket?.id && playersRef.current[socket.id]?.sittingAt) ||
+              null;
+            camYawRef.current = seatIdNow ? getSeatCameraYaw(seatIdNow) : 0;
+            camPitchRef.current = seatIdNow ? 0.36 : 0.56;
             setZoom(1.0);
           }}
           className="arcade-btn w-9 h-9 rounded-xl bg-slate-900/92 border-2 border-slate-700 text-slate-200 flex items-center justify-center shadow cursor-pointer"
@@ -2911,6 +2937,8 @@ export function OpenWorld({
                 y: myPosRef.current.y,
               };
             }
+            setStationModal(null);
+            flash('🍻 Cheers! Enjoying your drink at the bar!');
           }}
           onClose={() => setStationModal(null)}
         />

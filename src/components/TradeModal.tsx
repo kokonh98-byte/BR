@@ -6,6 +6,7 @@ import {
   getBgDef,
   getItemCount,
   getItemDef,
+  getMysteryPackDef,
   getSkinDef,
   getUserOwnedTradeableItems,
   subscribeCatalog,
@@ -34,7 +35,14 @@ interface TradeModalProps {
 }
 
 function getTradeRarity(item: TradeItemRef): Rarity {
-  if (item.kind === 'pack') return 'event';
+  if (item.kind === 'pack') {
+    const cat = getMysteryPackDef(item.id).category;
+    if (cat === 'ultra') return 'legendary';
+    if (cat === 'event') return 'event';
+    if (cat === 'rare') return 'rare';
+    if (cat === 'prem') return 'epic';
+    return 'normal';
+  }
   if (item.kind === 'skin') return getSkinDef(item.id)?.rarity || 'normal';
   if (item.kind === 'bg') return getBgDef(item.id)?.rarity || 'rare';
   if (item.kind === 'dog') return 'event';
@@ -48,10 +56,11 @@ function raritySquareStyle(r: Rarity): string {
 
 function TradeItemBadge({ item }: { item: TradeItemRef }) {
   if (item.kind === 'pack') {
+    const pack = getMysteryPackDef(item.id);
     return (
       <img
-        src={MYSTERY_PACK_IMAGE_URL}
-        alt={item.name || 'Mystery Pack'}
+        src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+        alt={item.name || pack.name || 'Mystery Pack'}
         className="w-8 h-8 rounded-lg border border-amber-400/80 object-cover shrink-0"
       />
     );

@@ -10,8 +10,10 @@ import {
   DOGS,
   getEffectiveBgs,
   getEffectiveItems,
+  getEffectiveMysteryPacks,
   getEffectiveSkins,
   ITEMS,
+  MYSTERY_PACK_CATEGORIES,
   POWERUP_INFO,
   SKINS,
 } from './src/data/catalog.ts';
@@ -383,6 +385,7 @@ app.get('/api/shop', (_req, res) => {
     skins: getEffectiveSkins(),
     items: getEffectiveItems(),
     bgs: getEffectiveBgs(),
+    mysteryPacks: getEffectiveMysteryPacks(false),
     dogs: DOGS,
     powerups: POWERUP_INFO,
     customPrices: store.getShopPrices(),
@@ -451,11 +454,14 @@ app.post('/api/pack/buy', requireAuth, (req, res) => {
 
 app.post('/api/pack/open', requireAuth, (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
-  const r = store.openPack(user.username);
+  const packId = String(req.body?.packId || '').trim() || undefined;
+  const r = store.openPack(user.username, packId);
   if ('error' in r) {
     res.status(400).json(r);
     return;
   }
+  pushUpdatedUserToSockets(r.user.username, r.user);
+  syncUserIntoLiveWorld(r.user.username);
   res.json(r);
 });
 
@@ -5909,10 +5915,18 @@ io.on('connection', socket => {
       const u = store.userByUsername(side.username);
       if (!u) return;
 
-      const safeItems = Array.isArray(payload.items) ? payload.items.slice(0, 6) : [];
-      side.items = safeItems;
-      side.gold = Math.max(0, Math.min(u.gold, Math.floor(Number(payload.gold) || 0)));
-      side.blue = Math.max(0, Math.min(u.blue, Math.floor(Number(payload.blue) || 0)));
+      const rawItems = Array.isArray(payload.items) ? payload.items.slice(0, 6) : [];
+      const safeGold = Math.max(0, Math.min(u.gold, Math.floor(Number(payload.gold) || 0)));
+      const safeBlue = Math.max(0, Math.min(u.blue, Math.floor(Number(payload.blue) || 0)));
+      const stakeCheck = store.validateEscrowStake(side.username, rawItems, safeGold, safeBlue);
+      if ('error' in stakeCheck) {
+        socket.emit('trade:error', { message: stakeCheck.error });
+        return;
+      }
+
+      side.items = stakeCheck.items;
+      side.gold = stakeCheck.gold;
+      side.blue = stakeCheck.blue;
 
       tr.a.locked = false;
       tr.a.accepted = false;
@@ -7323,31 +7337,31 @@ io.on('connection', socket => {
   });
 });
 
-// ---------- PREM SHOP, PAYPAL CHECKOUT, LUCKY SPIN & ADMIN PLAYER EDIT ROUTES ----------
-const pendingPayPalOrders = new Map<
+// ---------- PREM SHOP, STRIPE CHECKOUT, LUCKY SPIN, MYSTERY PACKS & BLACKLIST ROUTES ----------
+const pendingStripeSessions = new Map<
   string,
-  { username: string; itemId: string; amountStr: string; currency: string; mode: 'sandbox' | 'live'; isDemo: boolean; createdAt: number }
+  { username: string; itemId: string; amountCents: number; currency: string; mode: 'test' | 'live'; isDemo: boolean; createdAt: number }
 >();
+const consumedStripeSessions = new Set<string>();
 
-function getPayPalApiBase(mode: 'sandbox' | 'live'): string {
-  return mode === 'live' ? 'https://api-m.paypal.com' : 'https://api-m.sandbox.paypal.com';
-}
-
-async function fetchPayPalAccessToken(clientId: string, clientSecret: string, mode: 'sandbox' | 'live'): Promise<string> {
-  const auth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-  const res = await fetch(`${getPayPalApiBase(mode)}/v1/oauth2/token`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${auth}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: 'grant_type=client_credentials',
-  });
-  const data = (await res.json().catch(() => ({}))) as { access_token?: string; error_description?: string };
-  if (!res.ok || !data.access_token) {
-    throw new Error(data.error_description || 'Failed to authenticate with PayPal API.');
+function resolveClientOriginUrl(req: express.Request): string {
+  const candidates = [
+    String(req.headers.origin || '').trim(),
+    String(process.env.APP_URL || '').trim(),
+    `${req.protocol}://${req.get('host') || 'localhost:3000'}`,
+  ];
+  for (const cand of candidates) {
+    if (!cand) continue;
+    try {
+      const parsed = new URL(cand);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return `${parsed.protocol}//${parsed.host}`;
+      }
+    } catch {
+      // skip invalid URL candidate
+    }
   }
-  return data.access_token;
+  return 'http://localhost:3000';
 }
 
 function renameLiveUsername(oldUsername: string, newUsername: string) {
@@ -7380,20 +7394,20 @@ app.get('/api/prem/items', (_req, res) => {
 });
 
 app.get('/api/prem/config', (_req, res) => {
-  res.json({ config: store.getPublicPayPalConfig() });
+  res.json({ config: store.getPublicStripeConfig() });
 });
 
-app.post('/api/admin/paypal/config', requireAdmin, requireAdminPerm('tab_settings'), async (req, res) => {
+app.post('/api/admin/stripe/config', requireAdmin, requireAdminPerm('tab_settings'), async (req, res) => {
   const actor = getAdminActor(req);
-  const r = store.savePayPalConfig(actor, req.body || {});
+  const r = store.saveStripeConfig(actor, req.body || {});
   if ('error' in r) {
     res.status(400).json(r);
     return;
   }
   store.recordAdminAudit(
-    'paypal.config',
+    'stripe.config',
     actor,
-    `Updated PayPal Prem Shop settings (mode=${r.config.mode}, enabled=${r.config.enabled}, currency=${r.config.currency})`,
+    `Updated Stripe Prem Shop settings (mode=${r.config.mode}, enabled=${r.config.enabled}, currency=${r.config.currency})`,
   );
   await commitAdminMutation(res);
   if (!res.headersSent) res.json(r);
@@ -7423,7 +7437,7 @@ app.delete('/api/admin/prem/items/:id', requireAdmin, requireAdminPerm('tab_sett
   if (!res.headersSent) res.json(r);
 });
 
-app.post('/api/prem/paypal/create-order', requireAuth, async (req, res) => {
+app.post('/api/prem/stripe/create-session', requireAuth, async (req, res) => {
   const authUser = (req as express.Request & { authUser: UserProfile }).authUser;
   const itemId = String(req.body?.itemId || '').trim();
   const prem = store.getPremShopItemById(itemId);
@@ -7431,138 +7445,188 @@ app.post('/api/prem/paypal/create-order', requireAuth, async (req, res) => {
     res.status(404).json({ error: 'Prem shop bundle not found.' });
     return;
   }
-  const cfg = store.getPublicPayPalConfig();
+  const cfg = store.getPublicStripeConfig();
   if (!cfg.enabled) {
-    res.status(400).json({ error: 'PayPal Prem Shop checkout is currently disabled by Administrator.' });
+    res.status(400).json({ error: 'Stripe Prem Shop checkout is currently disabled by Administrator.' });
     return;
   }
-  const amountStr = Number(prem.priceUsd || 1.99).toFixed(2);
-  const clientSecret = String(process.env.PAYPAL_CLIENT_SECRET || '').trim();
 
-  // Prune stale pending orders (> 30 min)
-  const cutoff = Date.now() - 30 * 60 * 1000;
-  for (const [oid, o] of pendingPayPalOrders.entries()) {
-    if (o.createdAt < cutoff) pendingPayPalOrders.delete(oid);
+  const amountNum = Math.max(0.5, Number(prem.priceUsd || 1.99));
+  const amountStr = amountNum.toFixed(2);
+  const amountCents = Math.max(50, Math.round(amountNum * 100));
+  const currency = (cfg.currency || 'USD').toLowerCase();
+  const secretKey = String(process.env.STRIPE_SECRET_KEY || '').trim();
+
+  // Prune stale pending checkout sessions (> 60 min)
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  for (const [sid, s] of pendingStripeSessions.entries()) {
+    if (s.createdAt < cutoff) pendingStripeSessions.delete(sid);
   }
 
-  if (cfg.clientId && clientSecret) {
+  if (secretKey) {
     try {
-      const accessToken = await fetchPayPalAccessToken(cfg.clientId, clientSecret, cfg.mode);
-      const orderRes = await fetch(`${getPayPalApiBase(cfg.mode)}/v2/checkout/orders`, {
+      const originUrl = resolveClientOriginUrl(req);
+      const params = new URLSearchParams();
+      params.set('mode', 'payment');
+      params.set('success_url', `${originUrl}/?stripe_session_id={CHECKOUT_SESSION_ID}&prem_item=${encodeURIComponent(prem.id)}`);
+      params.set('cancel_url', `${originUrl}/?stripe_cancelled=1`);
+      params.set('line_items[0][price_data][currency]', currency);
+      params.set('line_items[0][price_data][product_data][name]', `${cfg.merchantLabel} — ${prem.name}`);
+      if (prem.description) {
+        params.set('line_items[0][price_data][product_data][description]', prem.description.slice(0, 200));
+      }
+      params.set('line_items[0][price_data][unit_amount]', String(amountCents));
+      params.set('line_items[0][quantity]', '1');
+      params.set('client_reference_id', `${authUser.username}:${prem.id}`);
+      params.set('metadata[username]', authUser.username);
+      params.set('metadata[itemId]', prem.id);
+
+      const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
+          Authorization: `Bearer ${secretKey}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
         },
-        body: JSON.stringify({
-          intent: 'CAPTURE',
-          purchase_units: [
-            {
-              reference_id: prem.id,
-              description: `${cfg.merchantLabel} — ${prem.name}`,
-              custom_id: `${authUser.username}:${prem.id}`,
-              amount: {
-                currency_code: cfg.currency || 'USD',
-                value: amountStr,
-              },
-            },
-          ],
-        }),
+        body: params.toString(),
       });
-      const orderData = (await orderRes.json().catch(() => ({}))) as {
+      const stripeData = (await stripeRes.json().catch(() => ({}))) as {
         id?: string;
-        message?: string;
-        links?: Array<{ rel?: string; href?: string }>;
+        url?: string;
+        error?: { message?: string };
       };
-      if (!orderRes.ok || !orderData.id) {
-        res.status(502).json({ error: orderData.message || 'PayPal order creation failed.' });
+      if (!stripeRes.ok || !stripeData.id) {
+        res.status(502).json({ error: stripeData.error?.message || 'Stripe Checkout session creation failed.' });
         return;
       }
-      pendingPayPalOrders.set(orderData.id, {
+      pendingStripeSessions.set(stripeData.id, {
         username: authUser.username,
         itemId: prem.id,
-        amountStr,
-        currency: cfg.currency || 'USD',
+        amountCents,
+        currency: currency.toUpperCase(),
         mode: cfg.mode,
         isDemo: false,
         createdAt: Date.now(),
       });
-      const approveUrl = orderData.links?.find(l => l.rel === 'approve')?.href || '';
-      res.json({ orderId: orderData.id, mode: cfg.mode, isDemo: false, approveUrl, amountStr, currency: cfg.currency });
+      res.json({
+        sessionId: stripeData.id,
+        checkoutUrl: stripeData.url || '',
+        mode: cfg.mode,
+        isDemo: false,
+        amountStr,
+        currency: currency.toUpperCase(),
+      });
       return;
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : 'PayPal API error.' });
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Stripe API error.' });
       return;
     }
   }
 
   if (cfg.mode === 'live') {
-    res.status(400).json({ error: 'PayPal Live mode requires Client ID and server PAYPAL_CLIENT_SECRET.' });
+    res.status(400).json({ error: 'Stripe Live mode requires server STRIPE_SECRET_KEY environment variable.' });
     return;
   }
 
-  const demoOrderId = `SANDBOX-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
-  pendingPayPalOrders.set(demoOrderId, {
+  const demoSessionId = `STRIPE-TEST-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+  pendingStripeSessions.set(demoSessionId, {
     username: authUser.username,
     itemId: prem.id,
-    amountStr,
-    currency: cfg.currency || 'USD',
-    mode: 'sandbox',
+    amountCents,
+    currency: currency.toUpperCase(),
+    mode: 'test',
     isDemo: true,
     createdAt: Date.now(),
   });
   res.json({
-    orderId: demoOrderId,
-    mode: 'sandbox',
+    sessionId: demoSessionId,
+    checkoutUrl: '',
+    mode: 'test',
     isDemo: true,
-    approveUrl: '',
     amountStr,
-    currency: cfg.currency || 'USD',
+    currency: currency.toUpperCase(),
   });
 });
 
-app.post('/api/prem/paypal/capture-order', requireAuth, async (req, res) => {
+app.post('/api/prem/stripe/verify-session', requireAuth, async (req, res) => {
   const authUser = (req as express.Request & { authUser: UserProfile }).authUser;
-  const orderId = String(req.body?.orderId || '').trim();
-  if (!orderId) {
-    res.status(400).json({ error: 'Missing PayPal orderId.' });
+  const sessionId = String(req.body?.sessionId || '').trim();
+  if (!sessionId) {
+    res.status(400).json({ error: 'Missing Stripe sessionId.' });
     return;
   }
-  const pending = pendingPayPalOrders.get(orderId);
-  if (!pending || pending.username.toLowerCase() !== authUser.username.toLowerCase()) {
-    res.status(400).json({ error: 'Invalid, expired, or unauthorized PayPal order.' });
+  if (consumedStripeSessions.has(sessionId)) {
+    res.status(400).json({ error: 'This Stripe Checkout session has already been claimed.' });
     return;
   }
 
-  if (!pending.isDemo) {
-    const cfg = store.getPublicPayPalConfig();
-    const clientSecret = String(process.env.PAYPAL_CLIENT_SECRET || '').trim();
-    if (!cfg.clientId || !clientSecret) {
-      res.status(500).json({ error: 'Server PayPal credentials are missing.' });
+  const pending = pendingStripeSessions.get(sessionId);
+  let targetItemId = '';
+  let isDemo = false;
+
+  if (pending?.isDemo) {
+    if (pending.username.toLowerCase() !== authUser.username.toLowerCase()) {
+      res.status(403).json({ error: 'Unauthorized Stripe test session.' });
+      return;
+    }
+    const cfg = store.getPublicStripeConfig();
+    if (cfg.mode !== 'test') {
+      res.status(400).json({ error: 'Test checkout sessions are disabled in Live mode.' });
+      return;
+    }
+    targetItemId = pending.itemId;
+    isDemo = true;
+  } else {
+    const secretKey = String(process.env.STRIPE_SECRET_KEY || '').trim();
+    if (!secretKey) {
+      res.status(400).json({ error: 'Server STRIPE_SECRET_KEY is missing or session is invalid.' });
       return;
     }
     try {
-      const accessToken = await fetchPayPalAccessToken(cfg.clientId, clientSecret, pending.mode);
-      const capRes = await fetch(`${getPayPalApiBase(pending.mode)}/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, {
-        method: 'POST',
+      const stripeRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'GET',
         headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
+          Authorization: `Bearer ${secretKey}`,
         },
       });
-      const capData = (await capRes.json().catch(() => ({}))) as { status?: string; message?: string };
-      if (!capRes.ok || capData.status !== 'COMPLETED') {
-        res.status(400).json({ error: capData.message || `PayPal payment not completed (${capData.status || capRes.status}).` });
+      const stripeData = (await stripeRes.json().catch(() => ({}))) as {
+        id?: string;
+        payment_status?: string;
+        status?: string;
+        amount_total?: number;
+        metadata?: { username?: string; itemId?: string };
+        error?: { message?: string };
+      };
+      if (!stripeRes.ok || !stripeData.id) {
+        res.status(400).json({ error: stripeData.error?.message || 'Unable to verify Stripe session.' });
         return;
       }
+      if (stripeData.payment_status !== 'paid') {
+        res.status(400).json({
+          error: `Stripe payment not completed yet (status: ${stripeData.payment_status || stripeData.status || 'unpaid'}).`,
+        });
+        return;
+      }
+      const ownerMeta = String(stripeData.metadata?.username || pending?.username || '').trim();
+      if (!ownerMeta || ownerMeta.toLowerCase() !== authUser.username.toLowerCase()) {
+        res.status(403).json({ error: 'This Stripe session does not belong to your account.' });
+        return;
+      }
+      targetItemId = String(stripeData.metadata?.itemId || pending?.itemId || '').trim();
     } catch (err) {
-      res.status(502).json({ error: err instanceof Error ? err.message : 'PayPal capture failed.' });
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Stripe verification failed.' });
       return;
     }
   }
 
-  pendingPayPalOrders.delete(orderId);
-  const r = store.purchasePremItem(authUser.username, pending.itemId);
+  if (!targetItemId) {
+    res.status(400).json({ error: 'Missing Prem bundle reference in Stripe session.' });
+    return;
+  }
+
+  pendingStripeSessions.delete(sessionId);
+  consumedStripeSessions.add(sessionId);
+
+  const r = store.purchasePremItem(authUser.username, targetItemId);
   if ('error' in r) {
     res.status(400).json(r);
     return;
@@ -7570,19 +7634,19 @@ app.post('/api/prem/paypal/capture-order', requireAuth, async (req, res) => {
   await store.flushPendingSave();
   pushUpdatedUserToSockets(r.user.username, r.user);
   syncUserIntoLiveWorld(r.user.username);
-  res.json({ ...r, orderId, isDemo: pending.isDemo });
+  res.json({ ...r, sessionId, isDemo });
 });
 
 app.post('/api/prem/purchase', requireAuth, async (req, res) => {
   const authUser = (req as express.Request & { authUser: UserProfile }).authUser;
-  const cfg = store.getPublicPayPalConfig();
-  const clientSecret = String(process.env.PAYPAL_CLIENT_SECRET || '').trim();
+  const cfg = store.getPublicStripeConfig();
+  const secretKey = String(process.env.STRIPE_SECRET_KEY || '').trim();
   if (!cfg.enabled) {
     res.status(400).json({ error: 'Prem Shop checkout is currently disabled.' });
     return;
   }
-  if (cfg.mode === 'live' || (cfg.clientId && clientSecret)) {
-    res.status(400).json({ error: 'Use PayPal Checkout to complete this purchase.' });
+  if (cfg.mode === 'live' || secretKey) {
+    res.status(400).json({ error: 'Use Stripe Checkout to complete this purchase.' });
     return;
   }
   const itemId = String(req.body?.itemId || '');
@@ -7642,6 +7706,63 @@ app.post('/api/admin/mystery-pack/pool', requireAdmin, requireAnyAdminPerm(['tab
     'mystery_pack.pool',
     actor,
     `Updated Mystery Pack drop pool (mode=${r.pool.mode}, entries=${r.pool.entries.length})`,
+  );
+  io.emit('catalog:sync', r.catalog);
+  await commitAdminMutation(res);
+  if (!res.headersSent) res.json(r);
+});
+
+app.get('/api/admin/mystery-packs', requireAdmin, requireAnyAdminPerm(['tab_settings', 'tab_items']), (_req, res) => {
+  res.json({ packs: store.getMysteryPacksConfig(), categories: MYSTERY_PACK_CATEGORIES });
+});
+
+app.post('/api/admin/mystery-packs', requireAdmin, requireAnyAdminPerm(['tab_settings', 'tab_items']), async (req, res) => {
+  const actor = getAdminActor(req);
+  const r = store.saveMysteryPackDef(actor, req.body?.pack || req.body);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit(
+    'mystery_pack.save',
+    actor,
+    `Saved Mystery Pack "${r.pack.name}" (${r.pack.category}, mode=${r.pack.poolMode}, entries=${r.pack.entries.length})`,
+  );
+  io.emit('catalog:sync', r.catalog);
+  await commitAdminMutation(res);
+  if (!res.headersSent) res.json(r);
+});
+
+app.delete('/api/admin/mystery-packs/:id', requireAdmin, requireAnyAdminPerm(['tab_settings', 'tab_items']), async (req, res) => {
+  const actor = getAdminActor(req);
+  const r = store.deleteMysteryPackDef(actor, req.params.id);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('mystery_pack.delete', actor, `Deleted Mystery Pack "${req.params.id}"`);
+  io.emit('catalog:sync', r.catalog);
+  await commitAdminMutation(res);
+  if (!res.headersSent) res.json(r);
+});
+
+app.get('/api/admin/blacklist', requireAdmin, requireAnyAdminPerm(['tab_settings', 'tab_items']), (_req, res) => {
+  res.json({ blacklistedTradeIds: store.getBlacklistedTradeIds() });
+});
+
+app.post('/api/admin/blacklist', requireAdmin, requireAnyAdminPerm(['tab_settings', 'tab_items']), async (req, res) => {
+  const actor = getAdminActor(req);
+  const r = Array.isArray(req.body?.blacklistedTradeIds)
+    ? store.setBlacklistedTradeIds(req.body.blacklistedTradeIds)
+    : store.toggleBlacklistedTradeId(String(req.body?.kind || ''), String(req.body?.id || ''), req.body?.blacklisted);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit(
+    'blacklist.update',
+    actor,
+    `Updated Trade Blacklist (${r.blacklistedTradeIds.length} blocked items)`,
   );
   io.emit('catalog:sync', r.catalog);
   await commitAdminMutation(res);

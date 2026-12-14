@@ -380,10 +380,10 @@ export interface PremShopItem {
   badge?: string;
 }
 
-export interface PayPalPublicConfig {
+export interface StripePublicConfig {
   enabled: boolean;
-  mode: 'sandbox' | 'live';
-  clientId: string;
+  mode: 'test' | 'live';
+  publishableKey: string;
   currency: string;
   merchantLabel: string;
   secretConfigured?: boolean;
@@ -503,12 +503,34 @@ export interface WheelSegmentDef {
   xp: number;
   randomItem?: boolean;
   randomPremium?: boolean;
+  packId?: string;
 }
+
+export type MysteryPackCategory = 'normal' | 'prem' | 'rare' | 'event' | 'ultra';
 
 export interface MysteryPackPoolEntry {
   kind: 'skin' | 'bg' | 'dog' | OutfitCategory;
   id: string;
   weight: number;
+}
+
+export interface MysteryPackDef {
+  id: string;
+  name: string;
+  category: MysteryPackCategory;
+  description?: string;
+  price: number;
+  currency: 'gold' | 'blue';
+  color?: string;
+  imageUrl?: string;
+  notForSale?: boolean;
+  poolMode: 'all' | 'custom';
+  entries: MysteryPackPoolEntry[];
+  bonusGoldMin?: number;
+  bonusGoldMax?: number;
+  bonusBlueChance?: number;
+  bonusBlueAmount?: number;
+  bonusPowerup?: boolean;
 }
 
 export interface MysteryPackPoolConfig {
@@ -525,10 +547,12 @@ export interface CatalogSyncPayload {
   customItems: CustomCatalogEntry[];
   disabledIds: string[];
   notForSaleIds?: string[];
+  blacklistedTradeIds?: string[];
   itemOffsets: Record<string, ItemOffsetConfig>;
   customPrices: Record<string, { price: number; currency: 'gold' | 'blue' }>;
   wheelSegments?: WheelSegmentDef[];
   mysteryPackPool?: MysteryPackPoolConfig;
+  mysteryPacks?: MysteryPackDef[];
 }
 
 export type AchievementBadgeTier = 'bronze' | 'silver' | 'gold' | 'diamond';

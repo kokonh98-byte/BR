@@ -3,6 +3,7 @@ import { Sparkles, X } from 'lucide-react';
 import type { UserProfile } from '../types/game';
 import {
   getEffectiveWheelSegments,
+  getMysteryPackDef,
   MYSTERY_PACK_IMAGE_URL,
   subscribeCatalog,
 } from '../data/catalog';
@@ -22,6 +23,8 @@ interface SpinRewardSummary {
   blue: number;
   xp: number;
   pack: number;
+  packId?: string;
+  packName?: string;
   skinId?: string;
   skinName?: string;
   duplicate?: boolean;
@@ -142,21 +145,26 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
         {resultMessage && (
           <div className="mb-4 p-3 rounded-2xl bg-gradient-to-r from-amber-500/20 via-yellow-500/20 to-emerald-500/20 border border-amber-400 text-center space-y-2">
             <div className="text-sm font-extrabold text-amber-200">🎉 {resultMessage}</div>
-            {rewardDetail && rewardDetail.pack > 0 && (
-              <div className="flex items-center justify-center gap-2.5 bg-slate-900/80 rounded-xl p-2 border border-amber-400/50">
-                <img
-                  src={MYSTERY_PACK_IMAGE_URL}
-                  alt="Mystery Pack"
-                  className="w-11 h-11 rounded-xl border border-amber-300 object-cover shrink-0"
-                />
-                <div className="text-left">
-                  <div className="text-xs font-extrabold text-amber-300">+{rewardDetail.pack} Mystery Pack</div>
-                  <div className="text-[10px] text-slate-300">
-                    Open in Packs or trade it with other players!
+            {rewardDetail && rewardDetail.pack > 0 && (() => {
+              const pDef = getMysteryPackDef(rewardDetail.packId);
+              return (
+                <div className="flex items-center justify-center gap-2.5 bg-slate-900/80 rounded-xl p-2 border border-amber-400/50">
+                  <img
+                    src={pDef.imageUrl || MYSTERY_PACK_IMAGE_URL}
+                    alt={rewardDetail.packName || pDef.name}
+                    className="w-11 h-11 rounded-xl border border-amber-300 object-cover shrink-0"
+                  />
+                  <div className="text-left">
+                    <div className="text-xs font-extrabold text-amber-300">
+                      +{rewardDetail.pack} {rewardDetail.packName || pDef.name}
+                    </div>
+                    <div className="text-[10px] text-slate-300">
+                      Open in Packs or trade it with other players!
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
+              );
+            })()}
             {rewardDetail?.skinId && (
               <div className="flex items-center justify-center gap-2.5 bg-slate-900/80 rounded-xl p-2 border border-pink-400/40">
                 <SkinThumb skinId={rewardDetail.skinId} size={46} />

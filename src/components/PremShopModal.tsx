@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { CheckCircle2, CreditCard, ExternalLink, ShieldCheck } from 'lucide-react';
-import type { PayPalPublicConfig, PremShopItem, UserProfile } from '../types/game';
+import type { PremShopItem, StripePublicConfig, UserProfile } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 
@@ -13,30 +13,19 @@ interface Props {
 
 export const PremShopModal: React.FC<Props> = ({ token, onClose, onUpdateUser }) => {
   const [items, setItems] = useState<PremShopItem[]>([]);
-  const [config, setConfig] = useState<PayPalPublicConfig | null>(null);
+  const [config, setConfig] = useState<StripePublicConfig | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [activeOrder, setActiveOrder] = useState<{
-    orderId: string;
+  const [activeSession, setActiveSession] = useState<{
+    sessionId: string;
     item: PremShopItem;
-    approveUrl: string;
+    checkoutUrl: string;
+    isDemo: boolean;
     amountStr: string;
     currency: string;
   } | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  useEffect(() => {
-    Promise.all([
-      apiFetch<{ items: PremShopItem[] }>('/api/prem/items').catch(() => ({ items: [] })),
-      apiFetch<{ config: PayPalPublicConfig }>('/api/prem/config').catch(() => ({ config: null })),
-    ])
-      .then(([it, cfg]) => {
-        if (it.items) setItems(it.items);
-        if (cfg?.config) setConfig(cfg.config);
-      })
-      .finally(() => setLoading(false));
-  }, []);
 
   const authToken = token || (() => {
     try {
@@ -46,56 +35,101 @@ export const PremShopModal: React.FC<Props> = ({ token, onClose, onUpdateUser })
     }
   })();
 
-  const handleStartOrder = async (item: PremShopItem) => {
+  useEffect(() => {
+    Promise.all([
+      apiFetch<{ items: PremShopItem[] }>('/api/prem/items').catch(() => ({ items: [] })),
+      apiFetch<{ config: StripePublicConfig }>('/api/prem/config').catch(() => ({ config: null })),
+    ])
+      .then(([it, cfg]) => {
+        if (it.items) setItems(it.items);
+        if (cfg?.config) setConfig(cfg.config);
+      })
+      .finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => {
+    if (!authToken || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const returnedSessionId = params.get('stripe_session_id');
+    if (!returnedSessionId) return;
+
+    window.history.replaceState({}, document.title, window.location.pathname);
+    setBusy(true);
+    apiFetch<{ success: boolean; user: UserProfile; item?: PremShopItem }>(
+      '/api/prem/stripe/verify-session',
+      {
+        method: 'POST',
+        token: authToken,
+        body: { sessionId: returnedSessionId },
+      },
+    )
+      .then(res => {
+        if (res.user) {
+          onUpdateUser(res.user);
+          setSuccessMsg(
+            `Stripe payment confirmed! Unlocked "${res.item?.name || 'Prem Bundle'}"!`,
+          );
+          sound.victory();
+        }
+      })
+      .catch(err => {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to verify Stripe payment');
+      })
+      .finally(() => setBusy(false));
+  }, [authToken, onUpdateUser]);
+
+  const handleStartCheckout = async (item: PremShopItem) => {
     setBusy(true);
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      const order = await apiFetch<{
-        orderId: string;
-        approveUrl: string;
+      const session = await apiFetch<{
+        sessionId: string;
+        checkoutUrl: string;
+        isDemo: boolean;
         amountStr: string;
         currency: string;
-      }>('/api/prem/paypal/create-order', {
+      }>('/api/prem/stripe/create-session', {
         method: 'POST',
         token: authToken,
         body: { itemId: item.id },
       });
-      setActiveOrder({
-        orderId: order.orderId,
+      setActiveSession({
+        sessionId: session.sessionId,
         item,
-        approveUrl: order.approveUrl || '',
-        amountStr: order.amountStr,
-        currency: order.currency || 'USD',
+        checkoutUrl: session.checkoutUrl || '',
+        isDemo: Boolean(session.isDemo),
+        amountStr: session.amountStr,
+        currency: session.currency || 'USD',
       });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Checkout failed');
+      setErrorMsg(err instanceof Error ? err.message : 'Stripe Checkout failed');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleCaptureOrder = async () => {
-    if (!activeOrder) return;
+  const handleVerifySession = async () => {
+    if (!activeSession) return;
     setBusy(true);
     setErrorMsg(null);
     try {
       const res = await apiFetch<{ success: boolean; user: UserProfile; item: PremShopItem }>(
-        '/api/prem/paypal/capture-order',
+        '/api/prem/stripe/verify-session',
         {
           method: 'POST',
           token: authToken,
-          body: { orderId: activeOrder.orderId },
+          body: { sessionId: activeSession.sessionId },
         },
       );
       if (res.user) {
         onUpdateUser(res.user);
-        setSuccessMsg(`Successfully purchased "${activeOrder.item.name}" via PayPal!`);
+        setSuccessMsg(`Successfully purchased "${activeSession.item.name}" via Stripe!`);
         sound.victory();
       }
-      setActiveOrder(null);
+      setActiveSession(null);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'PayPal capture failed');
+      setErrorMsg(err instanceof Error ? err.message : 'Stripe payment verification failed');
     } finally {
       setBusy(false);
     }
@@ -103,7 +137,7 @@ export const PremShopModal: React.FC<Props> = ({ token, onClose, onUpdateUser })
 
   return (
     <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl rounded-3xl bg-slate-950 border-2 border-sky-400/60 p-6 shadow-2xl text-white relative">
+      <div className="w-full max-w-2xl rounded-3xl bg-slate-950 border-2 border-indigo-400/60 p-6 shadow-2xl text-white relative">
         <button
           onClick={onClose}
           className="absolute top-4 right-4 w-9 h-9 rounded-full bg-slate-800 hover:bg-slate-700 flex items-center justify-center text-slate-300 font-bold cursor-pointer"
@@ -112,15 +146,15 @@ export const PremShopModal: React.FC<Props> = ({ token, onClose, onUpdateUser })
         </button>
 
         <div className="flex items-center gap-3 mb-4">
-          <div className="w-12 h-12 rounded-2xl bg-[#0070ba]/25 border border-sky-400 flex items-center justify-center">
-            <ShieldCheck className="w-6 h-6 text-sky-300" />
+          <div className="w-12 h-12 rounded-2xl bg-[#635bff]/25 border border-indigo-400 flex items-center justify-center">
+            <ShieldCheck className="w-6 h-6 text-indigo-300" />
           </div>
           <div>
-            <h2 className="text-2xl font-black font-display text-sky-300">
-              {config?.merchantLabel || 'Prem Shop'} (PayPal)
+            <h2 className="text-2xl font-black font-display text-indigo-300">
+              {config?.merchantLabel || 'Prem Shop'} (Stripe)
             </h2>
             <p className="text-xs text-slate-400">
-              Instant rewards powered by server-verified PayPal checkout ({config?.mode?.toUpperCase() || 'SANDBOX'}).
+              Instant rewards powered by server-verified Stripe Checkout ({config?.mode?.toUpperCase() || 'TEST'}).
             </p>
           </div>
         </div>
@@ -137,30 +171,35 @@ export const PremShopModal: React.FC<Props> = ({ token, onClose, onUpdateUser })
           </div>
         )}
 
-        {activeOrder && (
-          <div className="mb-4 rounded-2xl bg-slate-900 border-2 border-[#0070ba] p-4 space-y-2.5">
+        {activeSession && (
+          <div className="mb-4 rounded-2xl bg-slate-900 border-2 border-[#635bff] p-4 space-y-2.5">
             <div className="flex items-center justify-between text-xs font-bold">
-              <span className="text-sky-300">Order {activeOrder.orderId}</span>
-              <span className="text-emerald-300">${activeOrder.amountStr} {activeOrder.currency}</span>
+              <span className="text-indigo-300 truncate">Session {activeSession.sessionId}</span>
+              <span className="text-emerald-300 shrink-0">${activeSession.amountStr} {activeSession.currency}</span>
             </div>
             <div className="flex flex-wrap gap-2">
-              {activeOrder.approveUrl && (
+              {activeSession.checkoutUrl && (
                 <a
-                  href={activeOrder.approveUrl}
+                  href={activeSession.checkoutUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="flex-1 py-2 px-3 rounded-xl bg-[#0070ba] text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                  className="flex-1 py-2 px-3 rounded-xl bg-[#635bff] hover:bg-[#5249e8] text-white text-xs font-bold flex items-center justify-center gap-1.5"
                 >
-                  <ExternalLink className="w-4 h-4" /> 1. Approve in PayPal
+                  <ExternalLink className="w-4 h-4" /> 1. Pay with Stripe
                 </a>
               )}
               <button
                 type="button"
                 disabled={busy}
-                onClick={handleCaptureOrder}
-                className="flex-1 py-2 px-3 rounded-xl bg-emerald-500 text-slate-950 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer"
+                onClick={handleVerifySession}
+                className="flex-1 py-2 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer"
               >
-                <CheckCircle2 className="w-4 h-4" /> {busy ? 'Processing...' : 'Confirm & Claim'}
+                <CheckCircle2 className="w-4 h-4" />{' '}
+                {busy
+                  ? 'Verifying...'
+                  : activeSession.checkoutUrl
+                    ? '2. Verify & Claim Bundle'
+                    : 'Confirm Test Stripe Purchase'}
               </button>
             </div>
           </div>
@@ -173,7 +212,7 @@ export const PremShopModal: React.FC<Props> = ({ token, onClose, onUpdateUser })
             {items.map(item => (
               <div
                 key={item.id}
-                className="rounded-2xl bg-slate-900 border border-slate-800 p-4 flex flex-col justify-between hover:border-sky-400/50 transition-all"
+                className="rounded-2xl bg-slate-900 border border-slate-800 p-4 flex flex-col justify-between hover:border-indigo-400/50 transition-all"
               >
                 <div>
                   <div className="flex items-center justify-between mb-2">
@@ -193,10 +232,10 @@ export const PremShopModal: React.FC<Props> = ({ token, onClose, onUpdateUser })
                   </span>
                   <button
                     disabled={busy || config?.enabled === false}
-                    onClick={() => handleStartOrder(item)}
-                    className="px-4 py-2 rounded-xl bg-[#0070ba] hover:bg-[#003087] text-white font-display text-xs font-extrabold shadow cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+                    onClick={() => handleStartCheckout(item)}
+                    className="px-4 py-2 rounded-xl bg-[#635bff] hover:bg-[#5249e8] text-white font-display text-xs font-extrabold shadow cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
                   >
-                    <CreditCard className="w-3.5 h-3.5" /> PayPal Buy
+                    <CreditCard className="w-3.5 h-3.5" /> Pay with Stripe
                   </button>
                 </div>
               </div>

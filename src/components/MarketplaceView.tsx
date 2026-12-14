@@ -21,6 +21,7 @@ import {
   getBgDef,
   getItemCount,
   getItemDef,
+  getMysteryPackDef,
   getSkinCardTheme,
   getSkinDef,
   getUserOwnedTradeableItems,
@@ -82,7 +83,14 @@ const SECTORS: Array<{ id: MarketplaceSectorId; label: string }> = [
 ];
 
 function getItemRarity(item: TradeItemRef): Rarity {
-  if (item.kind === 'pack') return 'event';
+  if (item.kind === 'pack') {
+    const cat = getMysteryPackDef(item.id).category;
+    if (cat === 'ultra') return 'legendary';
+    if (cat === 'event') return 'event';
+    if (cat === 'rare') return 'rare';
+    if (cat === 'prem') return 'epic';
+    return 'normal';
+  }
   if (item.kind === 'skin') return getSkinDef(item.id)?.rarity || 'normal';
   if (item.kind === 'bg') return getBgDef(item.id)?.rarity || 'rare';
   if (item.kind === 'dog') return 'event';
@@ -96,10 +104,11 @@ function getRarityTileBorder(rarity: Rarity): string {
 
 function ItemBadgeIcon({ item, size = 34 }: { item: TradeItemRef; size?: number }) {
   if (item.kind === 'pack') {
+    const pack = getMysteryPackDef(item.id);
     return (
       <img
-        src={MYSTERY_PACK_IMAGE_URL}
-        alt={item.name || 'Mystery Pack'}
+        src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+        alt={item.name || pack.name || 'Mystery Pack'}
         style={{ width: size, height: size }}
         className="rounded-lg object-cover border border-amber-400/80 shrink-0"
       />

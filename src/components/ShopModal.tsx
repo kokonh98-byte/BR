@@ -1,20 +1,24 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Coins, CreditCard, ExternalLink, Gem, ShieldCheck, Sparkles, X } from 'lucide-react';
 import {
+  MYSTERY_PACK_CATEGORIES,
+  MYSTERY_PACK_IMAGE_URL,
   POWERUP_INFO,
   applyCatalogState,
   getEffectiveBgs,
   getEffectiveItems,
+  getEffectiveMysteryPacks,
   getEffectiveSkins,
   getItemCount,
+  getPackCategoryColor,
   subscribeCatalog,
 } from '../data/catalog';
 import type {
   CatalogSyncPayload,
   OutfitCategory,
-  PayPalPublicConfig,
   PowerUpKey,
   PremShopItem,
+  StripePublicConfig,
   UserProfile,
 } from '../types/game';
 import { apiFetch } from '../utils/api';
@@ -31,10 +35,11 @@ interface ShopModalProps {
 
 type ShopMode = 'normal' | 'prem';
 type CurrencyFilter = 'all' | 'gold' | 'blue';
-type ShopTab = 'all' | 'skin' | OutfitCategory | 'bg' | 'powerup';
+type ShopTab = 'all' | 'pack' | 'skin' | OutfitCategory | 'bg' | 'powerup';
 
 const TABS: Array<{ id: ShopTab; label: string }> = [
   { id: 'all', label: 'All' },
+  { id: 'pack', label: 'Mystery Packs' },
   { id: 'skin', label: 'Skins' },
   { id: 'head', label: 'Headwear' },
   { id: 'eyes', label: 'Eyes' },
@@ -55,15 +60,15 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
   const [msg, setMsg] = useState('');
   const [, setCatRev] = useState(0);
 
-  // Prem Shop & PayPal state
+  // Prem Shop & Stripe state
   const [premItems, setPremItems] = useState<PremShopItem[]>([]);
-  const [paypalConfig, setPaypalConfig] = useState<PayPalPublicConfig | null>(null);
+  const [stripeConfig, setStripeConfig] = useState<StripePublicConfig | null>(null);
   const [premLoading, setPremLoading] = useState(false);
-  const [activeOrder, setActiveOrder] = useState<{
-    orderId: string;
+  const [activeSession, setActiveSession] = useState<{
+    sessionId: string;
     item: PremShopItem;
     isDemo: boolean;
-    approveUrl: string;
+    checkoutUrl: string;
     amountStr: string;
     currency: string;
   } | null>(null);
@@ -81,11 +86,11 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
     setPremLoading(true);
     Promise.all([
       apiFetch<{ items: PremShopItem[] }>('/api/prem/items').catch(() => ({ items: [] })),
-      apiFetch<{ config: PayPalPublicConfig }>('/api/prem/config').catch(() => ({ config: null })),
+      apiFetch<{ config: StripePublicConfig }>('/api/prem/config').catch(() => ({ config: null })),
     ])
       .then(([itRes, cfgRes]) => {
         setPremItems(itRes.items || []);
-        if (cfgRes?.config) setPaypalConfig(cfgRes.config);
+        if (cfgRes?.config) setStripeConfig(cfgRes.config);
       })
       .finally(() => setPremLoading(false));
 
@@ -153,55 +158,55 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
     }
   }
 
-  async function startPayPalCheckout(item: PremShopItem) {
+  async function startStripeCheckout(item: PremShopItem) {
     if (checkoutBusy) return;
     setCheckoutBusy(true);
     sound.click();
     try {
-      const order = await apiFetch<{
-        orderId: string;
+      const session = await apiFetch<{
+        sessionId: string;
         isDemo: boolean;
-        approveUrl: string;
+        checkoutUrl: string;
         amountStr: string;
         currency: string;
-      }>('/api/prem/paypal/create-order', {
+      }>('/api/prem/stripe/create-session', {
         method: 'POST',
         token,
         body: { itemId: item.id },
       });
-      setActiveOrder({
-        orderId: order.orderId,
+      setActiveSession({
+        sessionId: session.sessionId,
         item,
-        isDemo: order.isDemo,
-        approveUrl: order.approveUrl || '',
-        amountStr: order.amountStr,
-        currency: order.currency || 'USD',
+        isDemo: Boolean(session.isDemo),
+        checkoutUrl: session.checkoutUrl || '',
+        amountStr: session.amountStr,
+        currency: session.currency || 'USD',
       });
     } catch (err) {
-      flash(err instanceof Error ? err.message : 'Unable to start PayPal checkout');
+      flash(err instanceof Error ? err.message : 'Unable to start Stripe checkout');
     } finally {
       setCheckoutBusy(false);
     }
   }
 
-  async function completePayPalOrder() {
-    if (!activeOrder || checkoutBusy) return;
+  async function completeStripeSession() {
+    if (!activeSession || checkoutBusy) return;
     setCheckoutBusy(true);
     try {
       const res = await apiFetch<{ success: boolean; user: UserProfile; item: PremShopItem }>(
-        '/api/prem/paypal/capture-order',
+        '/api/prem/stripe/verify-session',
         {
           method: 'POST',
           token,
-          body: { orderId: activeOrder.orderId },
+          body: { sessionId: activeSession.sessionId },
         },
       );
       if (res.user) onUserUpdate(res.user);
       sound.victory();
-      flash(`✅ PayPal order complete! Unlocked "${activeOrder.item.name}".`);
-      setActiveOrder(null);
+      flash(`✅ Stripe payment complete! Unlocked "${activeSession.item.name}".`);
+      setActiveSession(null);
     } catch (err) {
-      flash(err instanceof Error ? err.message : 'Payment capture failed or not yet approved in PayPal.');
+      flash(err instanceof Error ? err.message : 'Payment not completed or verification failed.');
     } finally {
       setCheckoutBusy(false);
     }
@@ -210,9 +215,16 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
   const effectiveSkins = getEffectiveSkins();
   const effectiveItems = getEffectiveItems();
   const effectiveBgs = getEffectiveBgs();
+  const effectivePacks = getEffectiveMysteryPacks(false);
 
   const showSection = (id: ShopTab) => tab === 'all' || tab === id;
   const isPrem = shopMode === 'prem';
+
+  const hasVisiblePacks = showSection('pack') && effectivePacks.some(p => {
+    if (p.notForSale) return false;
+    const eff = resolvePrice('pack', p.id, p.price, p.currency);
+    return eff.price > 0 && matchesCurrency(eff.currency);
+  });
 
   const hasVisibleOutfit = (['head', 'eyes', 'mouth', 'neck', 'hands', 'shoes', 'wings'] as OutfitCategory[]).some(cat => {
     if (!showSection(cat)) return false;
@@ -236,7 +248,7 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
   });
 
   const hasVisiblePowerups = showSection('powerup') && matchesCurrency('gold');
-  const nothingVisible = !hasVisibleOutfit && !hasVisibleSkins && !hasVisibleBgs && !hasVisiblePowerups;
+  const nothingVisible = !hasVisiblePacks && !hasVisibleOutfit && !hasVisibleSkins && !hasVisibleBgs && !hasVisiblePowerups;
 
   return (
     <div className="fixed inset-0 z-40 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-2 sm:p-6">
@@ -290,7 +302,7 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
             onClick={() => {
               sound.tab();
               setShopMode('normal');
-              setActiveOrder(null);
+              setActiveSession(null);
             }}
             className={`arcade-btn flex-1 py-2 rounded-xl border font-display text-sm font-bold flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap ${
               shopMode === 'normal'
@@ -308,12 +320,12 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
             }}
             className={`arcade-btn flex-1 py-2 rounded-xl border font-display text-sm font-bold flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap ${
               shopMode === 'prem'
-                ? 'bg-gradient-to-b from-[#0070ba] to-[#003087] border-sky-300 text-white shadow'
+                ? 'bg-gradient-to-b from-[#635bff] to-[#4338ca] border-indigo-300 text-white shadow'
                 : 'bg-slate-800/80 border-white/10 text-slate-300 hover:bg-slate-800'
             }`}
           >
-            <Gem className="w-4 h-4 text-sky-200" />
-            <span>Prem Shop ($ USD · PayPal)</span>
+            <Gem className="w-4 h-4 text-indigo-200" />
+            <span>Prem Shop ($ USD · Stripe)</span>
           </button>
         </div>
 
@@ -384,6 +396,88 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
                   </p>
                 </div>
               )}
+
+              {/* Mystery Packs (All Categories) */}
+              {showSection('pack') &&
+                (() => {
+                  const list = effectivePacks.filter(p => {
+                    if (p.notForSale) return false;
+                    const eff = resolvePrice('pack', p.id, p.price, p.currency);
+                    return eff.price > 0 && matchesCurrency(eff.currency);
+                  });
+                  if (list.length === 0) return null;
+                  return (
+                    <div>
+                      <h3 className="text-xs font-extrabold uppercase tracking-wider mb-1.5 px-1 text-purple-300">
+                        Mystery Packs ({list.length})
+                      </h3>
+                      <div className="space-y-2">
+                        {list.map(pack => {
+                          const eff = resolvePrice('pack', pack.id, pack.price, pack.currency);
+                          const count = getItemCount(user, 'pack', pack.id);
+                          const catMeta = MYSTERY_PACK_CATEGORIES.find(c => c.id === pack.category);
+                          const accent = pack.color || getPackCategoryColor(pack.category);
+                          return (
+                            <div
+                              key={pack.id}
+                              style={{ borderColor: accent }}
+                              className="flex items-center justify-between gap-3 bg-[#242938]/95 rounded-2xl p-2.5 border-2 shadow text-white"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <div
+                                  style={{ borderColor: accent }}
+                                  className="relative w-12 h-12 rounded-xl bg-slate-900 border-2 flex items-center justify-center shrink-0 overflow-hidden"
+                                >
+                                  <img
+                                    src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+                                    alt={pack.name}
+                                    className="w-full h-full object-cover"
+                                  />
+                                  {count > 0 && (
+                                    <span className="absolute bottom-0 right-0 px-1 bg-black/85 text-amber-300 font-num text-[10px] font-extrabold rounded-tl">
+                                      ×{count}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-display text-base font-bold truncate">{pack.name}</span>
+                                    <span
+                                      style={{ backgroundColor: `${accent}33`, borderColor: accent, color: '#fff' }}
+                                      className="px-1.5 py-0.5 rounded border text-[9px] font-black uppercase"
+                                    >
+                                      {catMeta?.label || pack.category}
+                                    </span>
+                                  </div>
+                                  <div className="text-[11px] text-slate-300 truncate">
+                                    {pack.description || 'Open in Mystery Packs or trade with players!'}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0">
+                                <span
+                                  className={`flex items-center gap-1 font-num text-sm font-bold ${
+                                    eff.currency === 'blue' ? 'text-sky-300' : 'text-amber-300'
+                                  }`}
+                                >
+                                  {eff.currency === 'blue' ? '💎' : '🪙'} {eff.price}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => buyExtra('pack', pack.id)}
+                                  className="arcade-btn px-3.5 py-1.5 rounded-lg border-2 border-slate-950 bg-[#22c55e] hover:bg-emerald-400 text-white font-display text-sm font-bold cursor-pointer whitespace-nowrap"
+                                >
+                                  Buy Pack
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
 
               {/* Skins */}
               {showSection('skin') &&
@@ -713,7 +807,7 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
             </div>
           </>
         ) : (
-          /* PREM SHOP (REAL-MONEY USD + PAYPAL CHECKOUT) */
+          /* PREM SHOP (REAL-MONEY USD + STRIPE CHECKOUT) */
           <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-4 game-scroll bg-slate-950/75">
             {msg && (
               <div className="sticky top-0 z-20 mx-auto w-fit px-4 py-1.5 rounded-full bg-slate-900 border border-emerald-400 text-emerald-300 font-display text-xs font-bold shadow">
@@ -721,46 +815,46 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
               </div>
             )}
 
-            <div className="rounded-2xl bg-gradient-to-r from-[#003087]/50 via-slate-900 to-indigo-950/70 border border-sky-400/35 p-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="rounded-2xl bg-gradient-to-r from-[#312e81]/60 via-slate-900 to-indigo-950/70 border border-indigo-400/35 p-3.5 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5">
-                <ShieldCheck className="w-5 h-5 text-sky-300 shrink-0" />
+                <ShieldCheck className="w-5 h-5 text-indigo-300 shrink-0" />
                 <div>
                   <div className="font-display text-sm font-bold text-white flex items-center gap-2">
-                    <span>{paypalConfig?.merchantLabel || 'Ball Run Prem Shop'} · PayPal Verified Checkout</span>
+                    <span>{stripeConfig?.merchantLabel || 'Ball Run Prem Shop'} · Stripe Verified Checkout</span>
                     <span
                       className={`px-2 py-0.5 rounded text-[10px] font-black uppercase ${
-                        paypalConfig?.mode === 'live'
+                        stripeConfig?.mode === 'live'
                           ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
                           : 'bg-amber-400/20 text-amber-200 border border-amber-400/40'
                       }`}
                     >
-                      {paypalConfig?.mode === 'live' ? 'LIVE PAYPAL' : 'SANDBOX'}
+                      {stripeConfig?.mode === 'live' ? 'LIVE STRIPE' : 'TEST MODE'}
                     </span>
                   </div>
                   <div className="text-[11px] text-slate-300">
-                    Managed in Supabase · Instant account credit for Gold, Blue Diamonds, Mystery Packs &amp; Ranks.
+                    Server-verified Stripe Checkout · Instant credit for Gold, Blue Diamonds, Mystery Packs &amp; Ranks.
                   </div>
                 </div>
               </div>
-              {paypalConfig && !paypalConfig.enabled && (
+              {stripeConfig && !stripeConfig.enabled && (
                 <span className="px-2.5 py-1 rounded-lg bg-rose-500/20 border border-rose-400 text-rose-200 text-xs font-bold">
                   Checkout Paused
                 </span>
               )}
             </div>
 
-            {activeOrder && (
-              <div className="rounded-2xl bg-slate-900 border-2 border-[#0070ba] p-4 space-y-3 shadow-xl">
+            {activeSession && (
+              <div className="rounded-2xl bg-slate-900 border-2 border-[#635bff] p-4 space-y-3 shadow-xl">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <Sparkles className="w-5 h-5 text-sky-300" />
+                    <Sparkles className="w-5 h-5 text-indigo-300" />
                     <span className="font-display text-base font-bold text-white">
-                      PayPal Order Created: {activeOrder.item.name}
+                      Stripe Checkout Ready: {activeSession.item.name}
                     </span>
                   </div>
                   <button
                     type="button"
-                    onClick={() => setActiveOrder(null)}
+                    onClick={() => setActiveSession(null)}
                     className="text-xs text-slate-400 hover:text-white cursor-pointer"
                   >
                     Cancel
@@ -768,47 +862,47 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs bg-slate-950/80 border border-slate-800 rounded-xl p-3">
                   <div>
-                    <div className="text-slate-400 text-[10px] uppercase font-bold">Order Reference</div>
-                    <div className="font-mono font-bold text-sky-300 truncate">{activeOrder.orderId}</div>
+                    <div className="text-slate-400 text-[10px] uppercase font-bold">Checkout Session</div>
+                    <div className="font-mono font-bold text-indigo-300 truncate">{activeSession.sessionId}</div>
                   </div>
                   <div>
                     <div className="text-slate-400 text-[10px] uppercase font-bold">Amount</div>
                     <div className="font-num font-extrabold text-emerald-300">
-                      ${activeOrder.amountStr} {activeOrder.currency}
+                      ${activeSession.amountStr} {activeSession.currency}
                     </div>
                   </div>
                   <div className="col-span-2 sm:col-span-1">
                     <div className="text-slate-400 text-[10px] uppercase font-bold">Mode</div>
                     <div className="font-bold text-amber-300">
-                      {activeOrder.isDemo ? 'Sandbox Test Flow' : 'PayPal Live / REST'}
+                      {activeSession.isDemo ? 'Stripe Test Simulator' : 'Stripe Checkout Hosted'}
                     </div>
                   </div>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {activeOrder.approveUrl && (
+                  {activeSession.checkoutUrl && (
                     <a
-                      href={activeOrder.approveUrl}
+                      href={activeSession.checkoutUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="flex-1 min-w-[180px] py-2.5 px-4 rounded-xl bg-[#0070ba] hover:bg-[#005ea6] text-white font-display font-bold text-xs flex items-center justify-center gap-1.5"
+                      className="flex-1 min-w-[180px] py-2.5 px-4 rounded-xl bg-[#635bff] hover:bg-[#5249e8] text-white font-display font-bold text-xs flex items-center justify-center gap-1.5"
                     >
                       <ExternalLink className="w-4 h-4" />
-                      <span>1. Approve in PayPal</span>
+                      <span>1. Pay in Stripe</span>
                     </a>
                   )}
                   <button
                     type="button"
                     disabled={checkoutBusy}
-                    onClick={completePayPalOrder}
+                    onClick={completeStripeSession}
                     className="arcade-btn flex-1 min-w-[180px] py-2.5 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 border-2 border-slate-950 text-slate-950 font-display font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
                   >
                     <CheckCircle2 className="w-4 h-4" />
                     <span>
                       {checkoutBusy
                         ? 'Verifying Payment...'
-                        : activeOrder.approveUrl
+                        : activeSession.checkoutUrl
                           ? '2. Verify & Claim Bundle'
-                          : 'Confirm Sandbox PayPal Purchase'}
+                          : 'Confirm Test Stripe Purchase'}
                     </span>
                   </button>
                 </div>
@@ -828,7 +922,7 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
                 {premItems.map(item => (
                   <div
                     key={item.id}
-                    className="rounded-2xl bg-slate-900 border-2 border-slate-800 hover:border-sky-400/60 p-4 flex flex-col justify-between gap-3 transition shadow-lg"
+                    className="rounded-2xl bg-slate-900 border-2 border-slate-800 hover:border-indigo-400/60 p-4 flex flex-col justify-between gap-3 transition shadow-lg"
                   >
                     <div className="space-y-2">
                       <div className="flex items-start justify-between gap-2">
@@ -870,17 +964,17 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
                       <div className="font-num text-xl font-black text-emerald-300">
                         ${Number(item.priceUsd).toFixed(2)}{' '}
                         <span className="text-[11px] text-slate-400 font-bold">
-                          {paypalConfig?.currency || 'USD'}
+                          {stripeConfig?.currency || 'USD'}
                         </span>
                       </div>
                       <button
                         type="button"
-                        disabled={checkoutBusy || paypalConfig?.enabled === false}
-                        onClick={() => startPayPalCheckout(item)}
-                        className="arcade-btn px-4 py-2 rounded-xl bg-[#0070ba] hover:bg-[#005ea6] border-2 border-slate-950 text-white font-display text-xs font-extrabold cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
+                        disabled={checkoutBusy || stripeConfig?.enabled === false}
+                        onClick={() => startStripeCheckout(item)}
+                        className="arcade-btn px-4 py-2 rounded-xl bg-[#635bff] hover:bg-[#5249e8] border-2 border-slate-950 text-white font-display text-xs font-extrabold cursor-pointer disabled:opacity-50 flex items-center gap-1.5"
                       >
                         <CreditCard className="w-3.5 h-3.5" />
-                        <span>PayPal Buy</span>
+                        <span>Pay with Stripe</span>
                       </button>
                     </div>
                   </div>

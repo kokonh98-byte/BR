@@ -32,17 +32,23 @@ import {
   BAR_DRINKS,
   DAILY_QUEST_POOL,
   DEFAULT_MYSTERY_PACK_POOL,
+  DEFAULT_MYSTERY_PACKS,
   DOGS,
   getBgDef,
   getEffectiveBgs,
   getEffectiveItems,
   getEffectiveMysteryPackPool,
+  getEffectiveMysteryPacks,
   getEffectiveSkins,
   getEffectiveWheelSegments,
   getItemDef,
+  getMysteryPackDef,
   getSkinDef,
+  isItemBlacklistedTrade,
   ITEMS,
   MISSIONS,
+  MYSTERY_PACK_CATEGORIES,
+  normalizeMysteryPackId,
   POWERUP_INFO,
   SKINS,
   STREAK_REWARDS,
@@ -84,15 +90,17 @@ import {
   type MarketBotConfig,
   type MiniGameBotEntryConfig,
   type MiniGameKind,
+  type MysteryPackCategory,
+  type MysteryPackDef,
   type MysteryPackPoolConfig,
   type MysteryPackPoolEntry,
   type OpenWorldStationKey,
   type OutfitCategory,
-  type PayPalPublicConfig,
   type PowerUpKey,
   type PremShopItem,
   type PublicAuthConfig,
   type Rarity,
+  type StripePublicConfig,
   type TradeItemRef,
   type TradeLogEntry,
   type TradeReputationReview,
@@ -390,9 +398,11 @@ interface DatabaseSchema {
   >;
   tradeReputationReviews: TradeReputationReview[];
   premShopItems: PremShopItem[];
-  paypalConfig: PayPalPublicConfig;
+  stripeConfig: StripePublicConfig;
   wheelSegments: WheelSegmentDef[];
   mysteryPackPool: MysteryPackPoolConfig;
+  mysteryPacks: MysteryPackDef[];
+  blacklistedTradeIds: string[];
 }
 
 const DEFAULT_SETTINGS: ServerSettings = {
@@ -415,10 +425,10 @@ const DEFAULT_PREM_ITEMS: PremShopItem[] = [
   { id: 'prem_gold', name: 'Treasury Vault Gold', description: '3500 Gold Coins + 40 Blue Diamonds', priceUsd: 5.99, rewardGold: 3500, rewardBlue: 40, badge: 'Hot' },
 ];
 
-const DEFAULT_PAYPAL_CONFIG: PayPalPublicConfig = {
+const DEFAULT_STRIPE_CONFIG: StripePublicConfig = {
   enabled: true,
-  mode: 'sandbox',
-  clientId: '',
+  mode: 'test',
+  publishableKey: '',
   currency: 'USD',
   merchantLabel: 'Ball Run Prem Shop',
 };
@@ -452,9 +462,11 @@ let db: DatabaseSchema = {
   pairTradeStats: {},
   tradeReputationReviews: [],
   premShopItems: [...DEFAULT_PREM_ITEMS],
-  paypalConfig: { ...DEFAULT_PAYPAL_CONFIG },
+  stripeConfig: { ...DEFAULT_STRIPE_CONFIG },
   wheelSegments: WHEEL_SEGMENTS.map(s => ({ ...s })),
   mysteryPackPool: { ...DEFAULT_MYSTERY_PACK_POOL, entries: [] },
+  mysteryPacks: DEFAULT_MYSTERY_PACKS.map(p => ({ ...p, entries: [...p.entries] })),
+  blacklistedTradeIds: [],
 };
 
 function syncCatalogRegistry() {
@@ -462,6 +474,7 @@ function syncCatalogRegistry() {
     customItems: db.customItems || [],
     disabledIds: db.disabledCatalogIds || [],
     notForSaleIds: db.notForSaleIds || [],
+    blacklistedTradeIds: db.blacklistedTradeIds || [],
     itemOffsets: db.itemOffsets || {},
     customPrices: db.customPrices || {},
     wheelSegments:
@@ -469,6 +482,10 @@ function syncCatalogRegistry() {
         ? db.wheelSegments
         : WHEEL_SEGMENTS,
     mysteryPackPool: db.mysteryPackPool || DEFAULT_MYSTERY_PACK_POOL,
+    mysteryPacks:
+      Array.isArray(db.mysteryPacks) && db.mysteryPacks.length > 0
+        ? db.mysteryPacks
+        : DEFAULT_MYSTERY_PACKS,
   });
 }
 
@@ -563,6 +580,7 @@ const KV_KEYS = [
   'customItems',
   'disabledCatalogIds',
   'notForSaleIds',
+  'blacklistedTradeIds',
   'itemOffsets',
   'customLevels',
   'tradeLogs',
@@ -576,9 +594,10 @@ const KV_KEYS = [
   'pairTradeStats',
   'tradeReputationReviews',
   'premShopItems',
-  'paypalConfig',
+  'stripeConfig',
   'wheelSegments',
   'mysteryPackPool',
+  'mysteryPacks',
 ] as const;
 
 const streakMetaMap = new Map<string, StreakMetaRecord>();
@@ -888,10 +907,26 @@ function hydrateMemoryFromCloudRows(payload: {
     premShopItems: Array.isArray(kvMap.get('premShopItems'))
       ? (kvMap.get('premShopItems') as PremShopItem[])
       : [...DEFAULT_PREM_ITEMS],
-    paypalConfig: {
-      ...DEFAULT_PAYPAL_CONFIG,
-      ...((kvMap.get('paypalConfig') as Partial<PayPalPublicConfig>) || {}),
-    },
+    stripeConfig: (() => {
+      const rawStripe = kvMap.get('stripeConfig') as Partial<StripePublicConfig> | undefined;
+      const legacyPayPal = kvMap.get('paypalConfig') as { currency?: string; merchantLabel?: string; enabled?: boolean } | undefined;
+      if (rawStripe && typeof rawStripe === 'object') {
+        return {
+          ...DEFAULT_STRIPE_CONFIG,
+          ...rawStripe,
+          mode: rawStripe.mode === 'live' ? 'live' : 'test',
+        };
+      }
+      if (legacyPayPal && typeof legacyPayPal === 'object') {
+        return {
+          ...DEFAULT_STRIPE_CONFIG,
+          enabled: typeof legacyPayPal.enabled === 'boolean' ? legacyPayPal.enabled : DEFAULT_STRIPE_CONFIG.enabled,
+          currency: legacyPayPal.currency || DEFAULT_STRIPE_CONFIG.currency,
+          merchantLabel: legacyPayPal.merchantLabel || DEFAULT_STRIPE_CONFIG.merchantLabel,
+        };
+      }
+      return { ...DEFAULT_STRIPE_CONFIG };
+    })(),
     wheelSegments:
       Array.isArray(kvMap.get('wheelSegments')) && (kvMap.get('wheelSegments') as WheelSegmentDef[]).length >= 2
         ? (kvMap.get('wheelSegments') as WheelSegmentDef[])
@@ -903,6 +938,13 @@ function hydrateMemoryFromCloudRows(payload: {
             ...(kvMap.get('mysteryPackPool') as Partial<MysteryPackPoolConfig>),
           }
         : { ...DEFAULT_MYSTERY_PACK_POOL, entries: [] },
+    mysteryPacks:
+      Array.isArray(kvMap.get('mysteryPacks')) && (kvMap.get('mysteryPacks') as MysteryPackDef[]).length > 0
+        ? (kvMap.get('mysteryPacks') as MysteryPackDef[])
+        : DEFAULT_MYSTERY_PACKS.map(p => ({ ...p, entries: [...p.entries] })),
+    blacklistedTradeIds: Array.isArray(kvMap.get('blacklistedTradeIds'))
+      ? Array.from(new Set((kvMap.get('blacklistedTradeIds') as string[]).map(x => String(x || '').trim()).filter(Boolean)))
+      : [],
   };
 
   if (payload.uploadRows.length > 0) {
@@ -1337,11 +1379,52 @@ function syncUserItemCounts(u: StoredUser) {
     const k = `dog:${dId}`;
     clean[k] = Math.max(1, Math.floor(Number(u.itemCounts[k]) || 1));
   }
+  let explicitPackSum = 0;
+  for (const [rawKey, rawVal] of Object.entries(u.itemCounts || {})) {
+    if (!rawKey.startsWith('pack:')) continue;
+    const qty = Math.max(0, Math.floor(Number(rawVal) || 0));
+    if (qty <= 0) continue;
+    const nid = normalizeMysteryPackId(rawKey.slice(5));
+    const normKey = `pack:${nid}`;
+    clean[normKey] = (clean[normKey] || 0) + qty;
+    explicitPackSum += qty;
+  }
+  const legacyPacks = Math.max(0, Math.floor(u.packs || 0));
+  if (legacyPacks > explicitPackSum) {
+    clean['pack:mystery_pack_normal'] = (clean['pack:mystery_pack_normal'] || 0) + (legacyPacks - explicitPackSum);
+    explicitPackSum = legacyPacks;
+  }
+  u.packs = explicitPackSum;
   u.itemCounts = clean;
 }
 
+function setUserPacksTotal(u: StoredUser, nextTotalRaw: number) {
+  syncUserItemCounts(u);
+  const nextTotal = Math.max(0, Math.floor(Number(nextTotalRaw) || 0));
+  const curTotal = Math.max(0, Math.floor(u.packs || 0));
+  if (nextTotal > curTotal) {
+    u.itemCounts!['pack:mystery_pack_normal'] = (u.itemCounts!['pack:mystery_pack_normal'] || 0) + (nextTotal - curTotal);
+  } else if (nextTotal < curTotal) {
+    let toRemove = curTotal - nextTotal;
+    const packKeys = Object.keys(u.itemCounts!).filter(k => k.startsWith('pack:'));
+    packKeys.sort((a, b) => (a === 'pack:mystery_pack_normal' ? -1 : b === 'pack:mystery_pack_normal' ? 1 : a.localeCompare(b)));
+    for (const pk of packKeys) {
+      if (toRemove <= 0) break;
+      const cur = Math.max(0, Math.floor(u.itemCounts![pk] || 0));
+      const take = Math.min(cur, toRemove);
+      if (cur - take <= 0) delete u.itemCounts![pk];
+      else u.itemCounts![pk] = cur - take;
+      toRemove -= take;
+    }
+  }
+  syncUserItemCounts(u);
+}
+
 function getUserItemCount(u: StoredUser, kind: string, id: string): number {
-  if (kind === 'pack') return Math.max(0, Math.floor(u.packs || 0));
+  if (kind === 'pack') {
+    const nid = normalizeMysteryPackId(id);
+    return Math.max(0, Math.floor(Number(u.itemCounts?.[`pack:${nid}`]) || 0));
+  }
   const k = `${kind}:${id}`;
   if (typeof u.itemCounts?.[k] === 'number' && u.itemCounts[k] > 0) {
     return Math.floor(u.itemCounts[k]);
@@ -1357,7 +1440,10 @@ function incrementItemCount(u: StoredUser, kind: string, id: string, delta = 1) 
   ensureUserShape(u);
   const amt = Math.max(1, Math.floor(delta));
   if (kind === 'pack') {
-    u.packs = Math.max(0, Math.floor(u.packs || 0)) + amt;
+    const nid = normalizeMysteryPackId(id);
+    const key = `pack:${nid}`;
+    u.itemCounts![key] = Math.max(0, Math.floor(Number(u.itemCounts?.[key]) || 0)) + amt;
+    syncUserItemCounts(u);
     return;
   }
   const key = `${kind}:${id}`;
@@ -1377,7 +1463,12 @@ function incrementItemCount(u: StoredUser, kind: string, id: string, delta = 1) 
 function decrementItemCount(u: StoredUser, kind: string, id: string) {
   ensureUserShape(u);
   if (kind === 'pack') {
-    u.packs = Math.max(0, Math.floor(u.packs || 0) - 1);
+    const nid = normalizeMysteryPackId(id);
+    const key = `pack:${nid}`;
+    const cur = getUserItemCount(u, 'pack', nid);
+    if (cur <= 1) delete u.itemCounts![key];
+    else u.itemCounts![key] = cur - 1;
+    syncUserItemCounts(u);
     return;
   }
   const key = `${kind}:${id}`;
@@ -1613,6 +1704,87 @@ function resolveCatalogDropMeta(
   return item ? { kind, id: item.id, name: item.name, price: item.price, rarity: item.rarity } : null;
 }
 
+function grantPackPoolItem(u: StoredUser, packDef: MysteryPackDef) {
+  if (packDef.poolMode === 'custom' && Array.isArray(packDef.entries) && packDef.entries.length > 0) {
+    const resolvedPool: Array<{
+      kind: 'skin' | 'bg' | 'dog' | OutfitCategory;
+      id: string;
+      name: string;
+      price: number;
+      rarity: string;
+      weight: number;
+    }> = [];
+    for (const e of packDef.entries) {
+      const meta = resolveCatalogDropMeta(e.kind, e.id);
+      if (meta) {
+        resolvedPool.push({ ...meta, weight: Math.max(1, Number(e.weight) || 1) });
+      }
+    }
+    if (resolvedPool.length > 0) {
+      const totalW = resolvedPool.reduce((sum, x) => sum + x.weight, 0);
+      let r = Math.random() * totalW;
+      let chosen = resolvedPool[0];
+      for (const item of resolvedPool) {
+        r -= item.weight;
+        if (r <= 0) {
+          chosen = item;
+          break;
+        }
+      }
+      incrementItemCount(u, chosen.kind, chosen.id, 1);
+      const stackedCount = getUserItemCount(u, chosen.kind, chosen.id);
+      return {
+        kind: chosen.kind,
+        id: chosen.id,
+        name: chosen.name,
+        price: chosen.price,
+        rarity: chosen.rarity,
+        duplicate: false,
+        stackedCount,
+        bonusGold: 0,
+      };
+    }
+  }
+
+  const allPool: Array<{ kind: 'skin' | 'bg' | 'dog' | OutfitCategory; id: string; name: string; price: number; rarity: string; currency: 'gold' | 'blue' }> = [];
+  for (const s of getEffectiveSkins()) {
+    if (s.notForSale || s.price <= 0) continue;
+    allPool.push({ kind: 'skin', id: s.id, name: s.name, price: s.price, rarity: s.rarity, currency: s.currency });
+  }
+  for (const [cat, list] of Object.entries(getEffectiveItems())) {
+    for (const item of list) {
+      if (item.notForSale) continue;
+      allPool.push({ kind: cat as OutfitCategory, id: item.id, name: item.name, price: item.price, rarity: item.rarity, currency: item.currency });
+    }
+  }
+
+  let filtered = allPool;
+  if (packDef.category === 'prem') {
+    const sub = allPool.filter(i => i.currency === 'blue' || i.rarity === 'premium' || i.rarity === 'rare' || i.rarity === 'cash');
+    if (sub.length > 0) filtered = sub;
+  } else if (packDef.category === 'rare') {
+    const sub = allPool.filter(i => i.rarity === 'rare' || i.rarity === 'event' || i.rarity === 'ultra' || i.currency === 'blue');
+    if (sub.length > 0) filtered = sub;
+  } else if (packDef.category === 'event') {
+    const sub = allPool.filter(i => i.rarity === 'event' || i.rarity === 'rare' || i.rarity === 'ultra');
+    if (sub.length > 0) filtered = sub;
+  } else if (packDef.category === 'ultra') {
+    const sub = allPool.filter(i => i.rarity === 'ultra' || i.rarity === 'cash' || i.rarity === 'event' || i.rarity === 'rare');
+    if (sub.length > 0) filtered = sub;
+  }
+
+  const pick = filtered[Math.floor(Math.random() * filtered.length)] || {
+    kind: 'skin' as const,
+    id: 'gold',
+    name: 'Golden Skin',
+    price: 20,
+    rarity: 'ultra',
+  };
+  incrementItemCount(u, pick.kind, pick.id, 1);
+  const stackedCount = getUserItemCount(u, pick.kind, pick.id);
+  return { ...pick, duplicate: false, stackedCount, bonusGold: 0 };
+}
+
 function grantRandomPoolItem(u: StoredUser, premiumOnly = false, useCustomMysteryPool = false) {
   if (useCustomMysteryPool) {
     const cfg = getEffectiveMysteryPackPool();
@@ -1687,8 +1859,9 @@ function grantRandomPoolItem(u: StoredUser, premiumOnly = false, useCustomMyster
 
 function getTradeableCopies(u: StoredUser, ref: TradeItemRef): number {
   if (!ref || !ref.kind || !ref.id) return 0;
+  if (isItemBlacklistedTrade(ref.kind, ref.id)) return 0;
   if (ref.kind === 'pack') {
-    return Math.max(0, Math.floor(u.packs || 0));
+    return getUserItemCount(u, 'pack', normalizeMysteryPackId(ref.id));
   }
   if (ref.kind === 'skin') {
     const cnt = getUserItemCount(u, 'skin', ref.id);
@@ -2212,6 +2385,20 @@ export const store = {
       }
       incrementItemCount(u, 'bg', itemId, 1);
       u.bg = itemId;
+    } else if (category === 'pack') {
+      const nid = normalizeMysteryPackId(itemId);
+      const def = getEffectiveMysteryPacks(false).find(p => p.id === nid);
+      if (!def) return { error: 'Invalid Mystery Pack' };
+      if (def.notForSale) return { error: 'Exclusive / Event pack — not sold in shop.' };
+      const { price, currency } = getEffectivePrice('pack', def.id, def.price, def.currency);
+      if (currency === 'blue') {
+        if (u.blue < price) return { error: `Need ${price} Blue Coins` };
+        u.blue -= price;
+      } else {
+        if (u.gold < price) return { error: `Need ${price} Gold Coins` };
+        u.gold -= price;
+      }
+      incrementItemCount(u, 'pack', def.id, 1);
     } else if (category in effItems) {
       const cat = category as OutfitCategory;
       const def = effItems[cat].find(i => i.id === itemId);
@@ -2251,29 +2438,48 @@ export const store = {
     return { user: toPublicUser(u), refund };
   },
 
-  buyPack(_username: string, _tier: 'standard' | 'premium') {
-    return { error: 'Mystery Packs are only available via Real-Money Store (Coming Soon) or Admin events.' };
+  buyPack(username: string, tierOrPackId?: string) {
+    const packId =
+      tierOrPackId === 'premium'
+        ? 'mystery_pack_prem'
+        : tierOrPackId === 'standard' || !tierOrPackId
+          ? 'mystery_pack_normal'
+          : normalizeMysteryPackId(tierOrPackId);
+    return this.buyItem(username, 'pack', packId);
   },
 
-  openPack(username: string) {
+  openPack(username: string, requestedPackId?: string) {
     const u = db.users[username.toLowerCase()];
     if (!u) return { error: 'User not found' };
     ensureUserShape(u);
     if (u.packs <= 0) return { error: 'No Mystery Packs left!' };
-    u.packs -= 1;
 
-    const poolCfg = getEffectiveMysteryPackPool();
-    const pick = grantRandomPoolItem(u, false, true);
+    let targetPackId = '';
+    if (requestedPackId && requestedPackId.trim()) {
+      const nid = normalizeMysteryPackId(requestedPackId);
+      if (getUserItemCount(u, 'pack', nid) <= 0) {
+        return { error: `You do not own any ${getMysteryPackDef(nid).name}.` };
+      }
+      targetPackId = nid;
+    } else {
+      const ownedPackEntry = Object.entries(u.itemCounts || {}).find(([k, v]) => k.startsWith('pack:') && (v || 0) > 0);
+      targetPackId = ownedPackEntry ? normalizeMysteryPackId(ownedPackEntry[0].slice(5)) : 'mystery_pack_normal';
+    }
+
+    const packDef = getMysteryPackDef(targetPackId);
+    decrementItemCount(u, 'pack', targetPackId);
+
+    const pick = grantPackPoolItem(u, packDef);
     let pKey: PowerUpKey | null = null;
-    if (poolCfg.bonusPowerup !== false) {
+    if (packDef.bonusPowerup !== false) {
       const bonusPowerUpKeys: PowerUpKey[] = ['rocket', 'speed', 'shield', 'dash', 'magnet', 'doubleCoins'];
       pKey = bonusPowerUpKeys[Math.floor(Math.random() * bonusPowerUpKeys.length)];
       u.powerups[pKey] += 1;
     }
 
     let extraGold = 0;
-    const minG = Math.max(0, Math.floor(Number(poolCfg.bonusGoldMin) || 0));
-    const maxG = Math.max(minG, Math.floor(Number(poolCfg.bonusGoldMax) || 0));
+    const minG = Math.max(0, Math.floor(Number(packDef.bonusGoldMin) || 0));
+    const maxG = Math.max(minG, Math.floor(Number(packDef.bonusGoldMax) || 0));
     if (maxG > 0) {
       extraGold = minG + Math.floor(Math.random() * (maxG - minG + 1));
       u.gold += extraGold;
@@ -2281,8 +2487,8 @@ export const store = {
     }
 
     let extraBlue = 0;
-    const blueChance = Math.max(0, Math.min(100, Number(poolCfg.bonusBlueChance) || 0));
-    const blueAmt = Math.max(0, Math.floor(Number(poolCfg.bonusBlueAmount) || 0));
+    const blueChance = Math.max(0, Math.min(100, Number(packDef.bonusBlueChance) || 0));
+    const blueAmt = Math.max(0, Math.floor(Number(packDef.bonusBlueAmount) || 0));
     if (blueChance > 0 && blueAmt > 0 && Math.random() * 100 < blueChance) {
       extraBlue = blueAmt;
       u.blue += extraBlue;
@@ -2298,6 +2504,7 @@ export const store = {
         bonusPowerUp: pKey || 'xp',
         bonusGold: (pick.bonusGold || 0) + extraGold,
         bonusBlue: extraBlue,
+        openedPack: { id: packDef.id, name: packDef.name, category: packDef.category },
       },
     };
   },
@@ -2455,7 +2662,9 @@ export const store = {
     u.lastStreakClaimDate = today;
     u.gold += reward.gold;
     u.blue += reward.blue;
-    u.packs += reward.packs;
+    if (reward.packs > 0) {
+      incrementItemCount(u, 'pack', 'mystery_pack_normal', reward.packs);
+    }
     u.wheelSpins += reward.spins;
     let rewardItem: { kind: string; id: string; name: string; rarity: string } | null = null;
     if (reward.bonusItem) {
@@ -2580,8 +2789,9 @@ export const store = {
     u.blue += seg.blue || 0;
     let grantedItem: string | null = null;
     if ('randomItem' in seg && seg.randomItem) {
-      u.packs = (u.packs || 0) + 1;
-      grantedItem = 'Mystery Pack';
+      const packDef = getMysteryPackDef(seg.packId || 'mystery_pack_normal');
+      incrementItemCount(u, 'pack', packDef.id, 1);
+      grantedItem = packDef.name;
     } else if ('randomPremium' in seg && seg.randomPremium) {
       grantedItem = grantRandomPoolItem(u, true).name;
     }
@@ -3089,6 +3299,9 @@ export const store = {
     const reqCounts: Record<string, number> = {};
     for (const item of cleanItems) {
       if (!item || !item.kind || !item.id) return { error: 'Invalid item reference.' };
+      if (isItemBlacklistedTrade(item.kind, item.id)) {
+        return { error: `${item.name || item.id} is blacklisted and cannot be traded, offered, or wagered.` };
+      }
       const k = `${item.kind}:${item.id}`;
       reqCounts[k] = (reqCounts[k] || 0) + 1;
       const avail = getTradeableCopies(u, item);
@@ -3334,6 +3547,9 @@ export const store = {
 
     const reqA: Record<string, number> = {};
     for (const item of offerA.items) {
+      if (isItemBlacklistedTrade(item.kind, item.id)) {
+        return { error: `${item.name || item.id} is blacklisted and cannot be traded.` };
+      }
       const k = `${item.kind}:${item.id}`;
       reqA[k] = (reqA[k] || 0) + 1;
       const avail = getTradeableCopies(userA, item);
@@ -3344,6 +3560,9 @@ export const store = {
 
     const reqB: Record<string, number> = {};
     for (const item of offerB.items) {
+      if (isItemBlacklistedTrade(item.kind, item.id)) {
+        return { error: `${item.name || item.id} is blacklisted and cannot be traded.` };
+      }
       const k = `${item.kind}:${item.id}`;
       reqB[k] = (reqB[k] || 0) + 1;
       const avail = getTradeableCopies(userB, item);
@@ -3435,6 +3654,9 @@ export const store = {
     const counts: Record<string, number> = {};
     for (const item of items) {
       if (!item || !item.kind || !item.id) return { error: 'Invalid item reference.' };
+      if (isItemBlacklistedTrade(item.kind, item.id)) {
+        return { error: `${item.name || item.id} is blacklisted and cannot be listed or offered.` };
+      }
       const k = `${item.kind}:${item.id}`;
       counts[k] = (counts[k] || 0) + 1;
       const avail = getTradeableCopies(u, item);
@@ -3558,8 +3780,13 @@ export const store = {
           if (qty > 0) items.push({ kind: cat as OutfitCategory, id: itemId, name: def?.name || itemId, qty });
         }
       }
-      if ((u.packs || 0) > 0) {
-        items.push({ kind: 'pack', id: 'mystery_pack', name: 'Mystery Pack', qty: u.packs });
+      for (const [k, rawQty] of Object.entries(u.itemCounts || {})) {
+        if (!k.startsWith('pack:')) continue;
+        const qty = Math.max(0, Math.floor(Number(rawQty) || 0));
+        if (qty <= 0) continue;
+        const pid = normalizeMysteryPackId(k.slice(5));
+        const pDef = getMysteryPackDef(pid);
+        items.push({ kind: 'pack', id: pDef.id, name: pDef.name, qty });
       }
     }
     return {
@@ -4378,8 +4605,11 @@ export const store = {
     if (!qNorm) return null;
 
     const candidates: Array<{ kind: 'skin' | 'bg' | 'dog' | 'pack' | OutfitCategory; id: string; name: string }> = [
-      { kind: 'pack', id: 'mystery_pack', name: 'Mystery Pack' },
+      { kind: 'pack', id: 'mystery_pack_normal', name: 'Mystery Pack' },
     ];
+    for (const pack of getEffectiveMysteryPacks(true)) {
+      candidates.push({ kind: 'pack', id: pack.id, name: pack.name });
+    }
     for (const s of getEffectiveSkins()) {
       if (s.id === 'stick_white') continue;
       candidates.push({ kind: 'skin', id: s.id, name: s.name || s.id });
@@ -4459,7 +4689,7 @@ export const store = {
     if (typeof data.loginStreak === 'number' && Number.isFinite(data.loginStreak)) {
       u.loginStreak = Math.max(1, Math.floor(data.loginStreak));
     }
-    if (typeof data.packs === 'number' && Number.isFinite(data.packs)) u.packs = Math.max(0, Math.floor(data.packs));
+    if (typeof data.packs === 'number' && Number.isFinite(data.packs)) setUserPacksTotal(u, data.packs);
     if (typeof data.wheelSpins === 'number' && Number.isFinite(data.wheelSpins)) {
       u.wheelSpins = Math.max(0, Math.floor(data.wheelSpins));
     }
@@ -4512,7 +4742,11 @@ export const store = {
     const effItems = getEffectiveItems();
 
     if (kind === 'pack') {
-      incrementItemCount(u, 'pack', 'mystery_pack', qty);
+      const nid = normalizeMysteryPackId(itemId || 'mystery_pack_normal');
+      if (!getEffectiveMysteryPacks(true).some(p => p.id === nid)) {
+        return { error: 'Unknown Mystery Pack' };
+      }
+      incrementItemCount(u, 'pack', nid, qty);
     } else if (kind === 'skin') {
       if (!effSkins.some(s => s.id === itemId)) return { error: 'Unknown skin' };
       incrementItemCount(u, 'skin', itemId, qty);
@@ -4540,19 +4774,20 @@ export const store = {
     const qty = Math.max(1, Math.min(100, Math.floor(Number(qtyRaw) || 1)));
     let removed = 0;
 
+    const cleanId = kind === 'pack' ? normalizeMysteryPackId(itemId || 'mystery_pack_normal') : itemId;
     for (let i = 0; i < qty; i += 1) {
-      const cur = getUserItemCount(u, kind, itemId);
+      const cur = getUserItemCount(u, kind, cleanId);
       if (cur <= 0) break;
       if (kind === 'skin' && u.ownedSkins.length <= 1 && cur <= 1) {
         if (removed === 0) return { error: 'Cannot remove player last skin' };
         break;
       }
-      if (kind === 'bg' && itemId === 'default' && cur <= 1) {
+      if (kind === 'bg' && cleanId === 'default' && cur <= 1) {
         if (removed === 0) return { error: 'Cannot remove default background' };
         break;
       }
       if (kind === 'pack' || kind === 'skin' || kind === 'bg' || kind === 'dog' || kind in u.ownedItems) {
-        decrementItemCount(u, kind, itemId);
+        decrementItemCount(u, kind, cleanId);
         removed += 1;
       } else {
         break;
@@ -4680,10 +4915,15 @@ export const store = {
       customItems: db.customItems || [],
       disabledIds: db.disabledCatalogIds || [],
       notForSaleIds: db.notForSaleIds || [],
+      blacklistedTradeIds: db.blacklistedTradeIds || [],
       itemOffsets: db.itemOffsets || {},
       customPrices: db.customPrices || {},
       wheelSegments: getEffectiveWheelSegments(),
       mysteryPackPool: getEffectiveMysteryPackPool(),
+      mysteryPacks:
+        Array.isArray(db.mysteryPacks) && db.mysteryPacks.length > 0
+          ? db.mysteryPacks
+          : DEFAULT_MYSTERY_PACKS,
     };
   },
 
@@ -5128,6 +5368,7 @@ export const store = {
       ...data,
       disabledCatalogIds: data.disabledCatalogIds || [],
       notForSaleIds: data.notForSaleIds || [],
+      blacklistedTradeIds: Array.isArray(data.blacklistedTradeIds) ? data.blacklistedTradeIds : [],
       itemOffsets: data.itemOffsets || {},
       gameLogs: data.gameLogs || [],
       adminAuditLogs: data.adminAuditLogs || [],
@@ -5135,6 +5376,11 @@ export const store = {
       bannedIps: Array.isArray(data.bannedIps) ? data.bannedIps : [],
       pairTradeStats: data.pairTradeStats || {},
       tradeReputationReviews: Array.isArray(data.tradeReputationReviews) ? data.tradeReputationReviews : [],
+      stripeConfig: (data as Partial<DatabaseSchema>).stripeConfig || { ...DEFAULT_STRIPE_CONFIG },
+      mysteryPacks:
+        Array.isArray((data as Partial<DatabaseSchema>).mysteryPacks) && (data as Partial<DatabaseSchema>).mysteryPacks!.length > 0
+          ? (data as Partial<DatabaseSchema>).mysteryPacks!
+          : DEFAULT_MYSTERY_PACKS.map(p => ({ ...p, entries: [...p.entries] })),
     };
     syncCatalogRegistry();
     save(true);
@@ -5231,7 +5477,7 @@ export const store = {
       ensureUserShape(u);
       u.gold += gold;
       u.blue += blue;
-      u.packs += packs;
+      if (packs > 0) incrementItemCount(u, 'pack', 'mystery_pack_normal', packs);
       addEarnings(u, gold, blue);
       updated[u.username] = toPublicUser(u);
     }
@@ -5520,11 +5766,17 @@ export const store = {
         }
       }
     }
-    if ((u.packs || 0) > 0) {
-      const ref: TradeItemRef = { kind: 'pack', id: 'mystery_pack', name: 'Mystery Pack' };
-      inventory.push({ ...ref, qty: u.packs });
-      itemCount += u.packs;
-      for (let i = 0; i < u.packs; i++) tradeable.push(ref);
+    for (const [k, rawQty] of Object.entries(u.itemCounts || {})) {
+      if (!k.startsWith('pack:')) continue;
+      const qty = Math.max(0, Math.floor(Number(rawQty) || 0));
+      if (qty <= 0) continue;
+      const pid = normalizeMysteryPackId(k.slice(5));
+      const pDef = getMysteryPackDef(pid);
+      const ref: TradeItemRef = { kind: 'pack', id: pDef.id, name: pDef.name };
+      inventory.push({ ...ref, qty });
+      itemCount += qty;
+      const tCopies = getTradeableCopies(u, ref);
+      for (let i = 0; i < tCopies; i++) tradeable.push(ref);
     }
     return { gold: u.gold, blue: u.blue, itemCount, inventory, tradeable };
   },
@@ -5614,28 +5866,29 @@ export const store = {
     return this.getPremShopItems().find(i => i.id === itemId);
   },
 
-  getPublicPayPalConfig(): PayPalPublicConfig {
-    const cfg = db.paypalConfig || DEFAULT_PAYPAL_CONFIG;
+  getPublicStripeConfig(): StripePublicConfig {
+    const cfg = db.stripeConfig || DEFAULT_STRIPE_CONFIG;
     return {
       enabled: cfg.enabled !== false,
-      mode: cfg.mode === 'live' ? 'live' : 'sandbox',
-      clientId: String(cfg.clientId || '').trim(),
+      mode: cfg.mode === 'live' ? 'live' : 'test',
+      publishableKey: String(cfg.publishableKey || '').trim(),
       currency: String(cfg.currency || 'USD').trim().toUpperCase() || 'USD',
       merchantLabel: String(cfg.merchantLabel || 'Ball Run Prem Shop').trim() || 'Ball Run Prem Shop',
-      secretConfigured: Boolean(String(process.env.PAYPAL_CLIENT_SECRET || '').trim()),
+      secretConfigured: Boolean(String(process.env.STRIPE_SECRET_KEY || '').trim()),
     };
   },
 
-  savePayPalConfig(adminUsername: string, patch: Partial<PayPalPublicConfig>) {
+  saveStripeConfig(adminUsername: string, patch: Partial<StripePublicConfig>) {
     const admin = adminUsername === 'ADMIN' ? null : db.users[adminUsername.toLowerCase()];
     if (adminUsername !== 'ADMIN' && (!admin || !hasStaffPermission(admin, 'tab_settings'))) {
       return { error: 'Unauthorized admin access' };
     }
-    const prev = this.getPublicPayPalConfig();
-    db.paypalConfig = {
+    const prev = this.getPublicStripeConfig();
+    db.stripeConfig = {
       enabled: typeof patch.enabled === 'boolean' ? patch.enabled : prev.enabled,
-      mode: patch.mode === 'live' ? 'live' : patch.mode === 'sandbox' ? 'sandbox' : prev.mode,
-      clientId: patch.clientId !== undefined ? String(patch.clientId).trim() : prev.clientId,
+      mode: patch.mode === 'live' ? 'live' : patch.mode === 'test' ? 'test' : prev.mode,
+      publishableKey:
+        patch.publishableKey !== undefined ? String(patch.publishableKey).trim() : prev.publishableKey,
       currency:
         patch.currency !== undefined
           ? String(patch.currency).trim().toUpperCase().slice(0, 6) || 'USD'
@@ -5646,7 +5899,7 @@ export const store = {
           : prev.merchantLabel,
     };
     save(true);
-    return { success: true, config: this.getPublicPayPalConfig() };
+    return { success: true, config: this.getPublicStripeConfig() };
   },
 
   savePremShopItem(adminUsername: string, item: PremShopItem) {
@@ -5705,7 +5958,7 @@ export const store = {
       u.blue += prem.rewardBlue;
       addEarnings(u, 0, prem.rewardBlue);
     }
-    if (prem.rewardPackCount) u.packs = (u.packs || 0) + prem.rewardPackCount;
+    if (prem.rewardPackCount) incrementItemCount(u, 'pack', 'mystery_pack_normal', prem.rewardPackCount);
     if (prem.rewardItemKind && prem.rewardItemId) {
       incrementItemCount(u, prem.rewardItemKind, prem.rewardItemId, 1);
     }
@@ -5771,7 +6024,7 @@ export const store = {
     if (patch.roundsWon !== undefined) u.roundsWon = Math.max(0, Math.floor(Number(patch.roundsWon) || 0));
     if (patch.roundsLost !== undefined) u.roundsLost = Math.max(0, Math.floor(Number(patch.roundsLost) || 0));
     if (patch.loginStreak !== undefined) u.loginStreak = Math.max(1, Math.floor(Number(patch.loginStreak) || 1));
-    if (patch.packs !== undefined) u.packs = Math.max(0, Math.floor(Number(patch.packs) || 0));
+    if (patch.packs !== undefined) setUserPacksTotal(u, patch.packs);
     if (patch.wheelSpins !== undefined) u.wheelSpins = Math.max(0, Math.floor(Number(patch.wheelSpins) || 0));
     if (patch.trustPoints !== undefined) u.trustPoints = Math.max(0, Math.floor(Number(patch.trustPoints) || 0));
     if (patch.scamPoints !== undefined) u.scamPoints = Math.max(0, Math.floor(Number(patch.scamPoints) || 0));
@@ -5847,6 +6100,8 @@ export const store = {
       blue: number;
       xp: number;
       pack: number;
+      packId?: string;
+      packName?: string;
       skinId?: string;
       skinName?: string;
       duplicate?: boolean;
@@ -5868,9 +6123,12 @@ export const store = {
       addEarnings(u, 0, chosen.blue);
     }
     if (chosen.randomItem) {
-      u.packs = (u.packs || 0) + 1;
+      const packDef = getMysteryPackDef(chosen.packId || 'mystery_pack_normal');
+      incrementItemCount(u, 'pack', packDef.id, 1);
       rewardSummary.pack = 1;
-      rewardSummary.prizeLabel = `${chosen.label} (+1 Pack${chosen.xp ? ` & +${chosen.xp} XP` : ''})`;
+      rewardSummary.packId = packDef.id;
+      rewardSummary.packName = packDef.name;
+      rewardSummary.prizeLabel = `${packDef.name} (+1 Pack${chosen.xp ? ` & +${chosen.xp} XP` : ''})`;
     }
     if (chosen.randomPremium) {
       const rareSkins = getEffectiveSkins().filter(
@@ -5923,6 +6181,8 @@ export const store = {
     const clean: WheelSegmentDef[] = segmentsRaw.map((raw, idx) => {
       const obj = (raw || {}) as Partial<WheelSegmentDef>;
       const rawId = String(obj.id || `seg_${idx + 1}`).trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+      const isPack = Boolean(obj.randomItem);
+      const packId = isPack ? normalizeMysteryPackId(String(obj.packId || 'mystery_pack_normal')) : undefined;
       return {
         id: rawId || `seg_${idx + 1}`,
         label: String(obj.label || `Slice ${idx + 1}`).trim().slice(0, 24) || `Slice ${idx + 1}`,
@@ -5931,8 +6191,9 @@ export const store = {
         blue: Math.max(0, Math.min(100000, Math.floor(Number(obj.blue) || 0))),
         gold: Math.max(0, Math.min(1000000, Math.floor(Number(obj.gold) || 0))),
         xp: Math.max(0, Math.min(100000, Math.floor(Number(obj.xp) || 0))),
-        randomItem: Boolean(obj.randomItem),
+        randomItem: isPack,
         randomPremium: Boolean(obj.randomPremium),
+        ...(packId ? { packId } : {}),
       };
     });
     db.wheelSegments = clean;
@@ -5976,9 +6237,196 @@ export const store = {
       bonusPowerup: obj.bonusPowerup !== false,
     };
     db.mysteryPackPool = cleanCfg;
+    if (!Array.isArray(db.mysteryPacks) || db.mysteryPacks.length === 0) {
+      db.mysteryPacks = DEFAULT_MYSTERY_PACKS.map(p => ({ ...p, entries: [...p.entries] }));
+    }
+    const normIdx = db.mysteryPacks.findIndex(p => p.id === 'mystery_pack_normal');
+    if (normIdx >= 0) {
+      db.mysteryPacks[normIdx] = {
+        ...db.mysteryPacks[normIdx],
+        poolMode: cleanCfg.mode,
+        entries: cleanCfg.entries,
+        bonusGoldMin: cleanCfg.bonusGoldMin,
+        bonusGoldMax: cleanCfg.bonusGoldMax,
+        bonusBlueChance: cleanCfg.bonusBlueChance,
+        bonusBlueAmount: cleanCfg.bonusBlueAmount,
+        bonusPowerup: cleanCfg.bonusPowerup,
+      };
+    }
     syncCatalogRegistry();
     save(true);
-    return { success: true, pool: cleanCfg, catalog: this.getCatalogSync() };
+    return { success: true, pool: cleanCfg, packs: getEffectiveMysteryPacks(false), catalog: this.getCatalogSync() };
+  },
+
+  getMysteryPacksConfig(): MysteryPackDef[] {
+    return getEffectiveMysteryPacks(false);
+  },
+
+  saveMysteryPackDef(adminUsername: string, raw: unknown) {
+    const admin = adminUsername === 'ADMIN' ? null : db.users[adminUsername.toLowerCase()];
+    if (adminUsername !== 'ADMIN' && (!admin || !hasStaffPermission(admin, 'tab_settings') && !hasStaffPermission(admin, 'tab_items'))) {
+      return { error: 'Unauthorized admin access' };
+    }
+    const obj = (raw || {}) as Partial<MysteryPackDef>;
+    const rawId = String(obj.id || `pack_${Date.now()}`)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '_');
+    const cleanId = normalizeMysteryPackId(rawId);
+    if (!cleanId || cleanId.length < 3) {
+      return { error: 'Mystery Pack ID must be at least 3 characters.' };
+    }
+    const name = String(obj.name || '').trim().slice(0, 40);
+    if (!name) return { error: 'Mystery Pack name is required.' };
+
+    const validCats = new Set<MysteryPackCategory>(MYSTERY_PACK_CATEGORIES.map(c => c.id));
+    const category: MysteryPackCategory = validCats.has(obj.category as MysteryPackCategory)
+      ? (obj.category as MysteryPackCategory)
+      : 'normal';
+
+    const validKinds = new Set(['skin', 'bg', 'dog', 'head', 'eyes', 'mouth', 'neck', 'hands', 'shoes', 'wings']);
+    const rawEntries = Array.isArray(obj.entries) ? obj.entries : [];
+    const cleanEntries: MysteryPackPoolEntry[] = [];
+    for (const item of rawEntries) {
+      if (!item || typeof item !== 'object') continue;
+      const kind = String(item.kind || '').trim() as MysteryPackPoolEntry['kind'];
+      const id = String(item.id || '').trim();
+      if (!validKinds.has(kind) || !id) continue;
+      if (!resolveCatalogDropMeta(kind, id)) continue;
+      if (cleanEntries.some(e => e.kind === kind && e.id === id)) continue;
+      cleanEntries.push({
+        kind,
+        id,
+        weight: Math.max(1, Math.min(500, Math.round(Number(item.weight) || 1))),
+      });
+    }
+
+    const poolMode: 'all' | 'custom' = obj.poolMode === 'custom' && cleanEntries.length > 0 ? 'custom' : 'all';
+    const minG = Math.max(0, Math.min(100000, Math.floor(Number(obj.bonusGoldMin) || 0)));
+    const maxG = Math.max(minG, Math.min(100000, Math.floor(Number(obj.bonusGoldMax) || minG)));
+    const cleanPack: MysteryPackDef = {
+      id: cleanId,
+      name,
+      category,
+      description: String(obj.description || '').trim().slice(0, 120) || undefined,
+      price: Math.max(0, Math.floor(Number(obj.price) || 0)),
+      currency: obj.currency === 'blue' ? 'blue' : 'gold',
+      color: /^#[0-9a-fA-F]{3,8}$/.test(String(obj.color || ''))
+        ? String(obj.color)
+        : MYSTERY_PACK_CATEGORIES.find(c => c.id === category)?.color || '#9333ea',
+      imageUrl: typeof obj.imageUrl === 'string' && obj.imageUrl.trim() ? obj.imageUrl.trim() : undefined,
+      notForSale: Boolean(obj.notForSale),
+      poolMode,
+      entries: cleanEntries,
+      bonusGoldMin: minG,
+      bonusGoldMax: maxG,
+      bonusBlueChance: Math.max(0, Math.min(100, Math.round(Number(obj.bonusBlueChance) || 0))),
+      bonusBlueAmount: Math.max(0, Math.min(1000, Math.floor(Number(obj.bonusBlueAmount) || 0))),
+      bonusPowerup: obj.bonusPowerup !== false,
+    };
+
+    if (!Array.isArray(db.mysteryPacks) || db.mysteryPacks.length === 0) {
+      db.mysteryPacks = DEFAULT_MYSTERY_PACKS.map(p => ({ ...p, entries: [...p.entries] }));
+    }
+    const idx = db.mysteryPacks.findIndex(p => p.id === cleanId);
+    if (idx >= 0) db.mysteryPacks[idx] = cleanPack;
+    else db.mysteryPacks.push(cleanPack);
+
+    const composite = `pack:${cleanId}`;
+    db.disabledCatalogIds = (db.disabledCatalogIds || []).filter(k => k !== composite);
+    if (!db.notForSaleIds) db.notForSaleIds = [];
+    if (cleanPack.notForSale) {
+      if (!db.notForSaleIds.includes(composite)) db.notForSaleIds.push(composite);
+    } else {
+      db.notForSaleIds = db.notForSaleIds.filter(k => k !== composite);
+    }
+    delete db.customPrices[composite];
+
+    syncCatalogRegistry();
+    save(true);
+    return { success: true, pack: cleanPack, packs: getEffectiveMysteryPacks(false), catalog: this.getCatalogSync() };
+  },
+
+  deleteMysteryPackDef(adminUsername: string, packIdRaw: string) {
+    const admin = adminUsername === 'ADMIN' ? null : db.users[adminUsername.toLowerCase()];
+    if (adminUsername !== 'ADMIN' && (!admin || !hasStaffPermission(admin, 'tab_settings') && !hasStaffPermission(admin, 'tab_items'))) {
+      return { error: 'Unauthorized admin access' };
+    }
+    const cleanId = normalizeMysteryPackId(packIdRaw);
+    if (!cleanId) return { error: 'Pack ID required.' };
+    const remaining = getEffectiveMysteryPacks(false).filter(p => p.id !== cleanId);
+    if (remaining.length === 0) {
+      return { error: 'At least 1 active Mystery Pack must remain.' };
+    }
+
+    if (!Array.isArray(db.mysteryPacks)) {
+      db.mysteryPacks = DEFAULT_MYSTERY_PACKS.map(p => ({ ...p, entries: [...p.entries] }));
+    }
+    db.mysteryPacks = db.mysteryPacks.filter(p => p.id !== cleanId);
+
+    const isBuiltinDefault = DEFAULT_MYSTERY_PACKS.some(p => p.id === cleanId);
+    const composite = `pack:${cleanId}`;
+    if (isBuiltinDefault) {
+      if (!db.disabledCatalogIds) db.disabledCatalogIds = [];
+      if (!db.disabledCatalogIds.includes(composite)) db.disabledCatalogIds.push(composite);
+    }
+    delete db.customPrices[composite];
+    if (db.notForSaleIds) db.notForSaleIds = db.notForSaleIds.filter(k => k !== composite);
+
+    const fallbackPackId = remaining[0].id;
+    if (Array.isArray(db.wheelSegments)) {
+      db.wheelSegments = db.wheelSegments.map(seg =>
+        seg.packId && normalizeMysteryPackId(seg.packId) === cleanId
+          ? { ...seg, packId: fallbackPackId }
+          : seg,
+      );
+    }
+
+    syncCatalogRegistry();
+    save(true);
+    return { success: true, packs: getEffectiveMysteryPacks(false), catalog: this.getCatalogSync() };
+  },
+
+  getBlacklistedTradeIds(): string[] {
+    return [...(db.blacklistedTradeIds || [])];
+  },
+
+  setBlacklistedTradeIds(idsRaw: unknown) {
+    const arr = Array.isArray(idsRaw) ? idsRaw : [];
+    const clean = Array.from(
+      new Set(
+        arr
+          .map(x => String(x || '').trim())
+          .filter(x => x.includes(':') && x.length >= 3),
+      ),
+    );
+    db.blacklistedTradeIds = clean;
+    syncCatalogRegistry();
+    save(true);
+    return { success: true, blacklistedTradeIds: clean, catalog: this.getCatalogSync() };
+  },
+
+  toggleBlacklistedTradeId(kind: string, id: string, forceState?: boolean) {
+    if (!kind || !id) return { error: 'Category and Item ID required.' };
+    const cleanKind = String(kind).trim();
+    const cleanId = cleanKind === 'pack' ? normalizeMysteryPackId(id) : String(id).trim();
+    const composite = `${cleanKind}:${cleanId}`;
+    if (!Array.isArray(db.blacklistedTradeIds)) db.blacklistedTradeIds = [];
+    const exists = db.blacklistedTradeIds.includes(composite);
+    const nextBlocked = typeof forceState === 'boolean' ? forceState : !exists;
+    if (!nextBlocked) {
+      db.blacklistedTradeIds = db.blacklistedTradeIds.filter(k => k !== composite);
+    } else if (!exists) {
+      db.blacklistedTradeIds.push(composite);
+    }
+    syncCatalogRegistry();
+    save(true);
+    return {
+      success: true,
+      blacklisted: nextBlocked,
+      blacklistedTradeIds: [...db.blacklistedTradeIds],
+      catalog: this.getCatalogSync(),
+    };
   },
 
   resetDB() {
@@ -5995,6 +6443,7 @@ export const store = {
       customItems: [],
       disabledCatalogIds: [],
       notForSaleIds: [],
+      blacklistedTradeIds: [],
       itemOffsets: {},
       customLevels: {},
       tradeLogs: [],
@@ -6008,9 +6457,10 @@ export const store = {
       pairTradeStats: {},
       tradeReputationReviews: [],
       premShopItems: [...DEFAULT_PREM_ITEMS],
-      paypalConfig: { ...DEFAULT_PAYPAL_CONFIG },
+      stripeConfig: { ...DEFAULT_STRIPE_CONFIG },
       wheelSegments: WHEEL_SEGMENTS.map(s => ({ ...s })),
       mysteryPackPool: { ...DEFAULT_MYSTERY_PACK_POOL, entries: [] },
+      mysteryPacks: DEFAULT_MYSTERY_PACKS.map(p => ({ ...p, entries: [...p.entries] })),
     };
     syncCatalogRegistry();
     save(true);

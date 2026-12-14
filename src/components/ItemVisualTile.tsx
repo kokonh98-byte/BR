@@ -4,6 +4,7 @@ import {
   MYSTERY_PACK_IMAGE_URL,
   getBgDef,
   getItemDef,
+  getMysteryPackDef,
   getSkinDef,
   subscribeCatalog,
 } from '../data/catalog';
@@ -12,7 +13,14 @@ import { getRarityMeta } from '../utils/rarity';
 import { ItemThumb, SkinThumb } from './CharacterPreview';
 
 export function resolveTradeItemRarity(item: TradeItemRef): Rarity {
-  if (item.kind === 'pack') return 'event';
+  if (item.kind === 'pack') {
+    const cat = getMysteryPackDef(item.id).category;
+    if (cat === 'ultra') return 'legendary';
+    if (cat === 'event') return 'event';
+    if (cat === 'rare') return 'rare';
+    if (cat === 'prem') return 'epic';
+    return 'normal';
+  }
   if (item.kind === 'skin') return getSkinDef(item.id).rarity || 'normal';
   if (item.kind === 'bg') return getBgDef(item.id).rarity || 'normal';
   if (item.kind === 'dog') {
@@ -57,10 +65,11 @@ export function ItemVisualTile({
 
   const renderArtwork = () => {
     if (item.kind === 'pack') {
+      const pack = getMysteryPackDef(item.id);
       return (
         <img
-          src={MYSTERY_PACK_IMAGE_URL}
-          alt={item.name || 'Mystery Pack'}
+          src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+          alt={item.name || pack.name || 'Mystery Pack'}
           className="w-full h-full object-cover pointer-events-none"
         />
       );

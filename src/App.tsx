@@ -267,6 +267,40 @@ export default function App() {
     setGiveawaySubmitting(false);
   }, [screen, worldRoomId, marketSectorId, raceLobbyId, miniGameKind]);
 
+  // Verify returned Stripe Checkout session after external redirect
+  useEffect(() => {
+    if (!token || !user || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const stripeSessionId = params.get('stripe_session_id');
+    const stripeCancelled = params.get('stripe_cancelled');
+    if (!stripeSessionId && !stripeCancelled) return;
+    window.history.replaceState({}, document.title, window.location.pathname);
+    if (stripeCancelled) {
+      showToast('Stripe checkout was cancelled.');
+      return;
+    }
+    if (stripeSessionId) {
+      apiFetch<{ success: boolean; user: UserProfile; item?: { name?: string } }>(
+        '/api/prem/stripe/verify-session',
+        {
+          method: 'POST',
+          token,
+          body: { sessionId: stripeSessionId },
+        },
+      )
+        .then(res => {
+          if (res.user) {
+            setUser(res.user);
+            sound.victory();
+            showToast(`Stripe purchase confirmed! Unlocked "${res.item?.name || 'Prem Bundle'}".`);
+          }
+        })
+        .catch(err => {
+          showToast(err instanceof Error ? err.message : 'Unable to verify Stripe payment.');
+        });
+    }
+  }, [token, Boolean(user), showToast]);
+
   useEffect(() => {
     if (!token) {
       if (friendBadgeTimerRef.current) {

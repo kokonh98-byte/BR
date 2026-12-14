@@ -2110,6 +2110,8 @@ export function CoinFlipTableHud({
 }: CoinFlipHudProps) {
   const [showHowItWorks, setShowHowItWorks] = useState(false);
   const [showPicker, setShowPicker] = useState(false);
+  const [, setCatRev] = useState(0);
+  useEffect(() => subscribeCatalog(() => setCatRev(v => v + 1)), []);
 
   const mySide =
     table.heads.socketId === mySocketId

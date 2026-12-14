@@ -2205,6 +2205,32 @@ export function syncAvatarBadge3D(
   rig.badgeTexture.needsUpdate = true;
 }
 
+export function getSeatCameraYaw(seatId?: string | null): number {
+  const sid = String(seatId || '');
+  if (!sid) return 0;
+  // CoinFlip tables: heads sits West of table looking East (+X => camYaw = -PI/2); tails sits East looking West (-X => camYaw = +PI/2)
+  if (sid.startsWith('cf-')) {
+    return sid.endsWith(':heads') ? -Math.PI / 2 : Math.PI / 2;
+  }
+  // Bar stools face North (-Z) toward bartender & bar counter => camera sits South (+Z) => camYaw = 0
+  if (sid.includes('bar')) return 0;
+  // South lounge chairs face North (-Z) toward glass table => camYaw = 0
+  if (sid === 'c4' || sid === 'c5' || sid === 'c8' || sid === 'c9') return 0;
+  // North lounge chairs & casino lounge chairs face South (+Z) toward glass table => camYaw = PI
+  if (
+    sid === 'c1' ||
+    sid === 'c2' ||
+    sid === 'c3' ||
+    sid === 'c6' ||
+    sid === 'c7' ||
+    sid === 'cl1' ||
+    sid === 'cl2'
+  ) {
+    return Math.PI;
+  }
+  return 0;
+}
+
 export function animateAvatar3D(
   rig: AvatarRig3D,
   p: WorldPlayerState,
@@ -2213,22 +2239,27 @@ export function animateAvatar3D(
   nowSec: number,
   isMoving: boolean,
   isSeated: boolean,
-  drinkState?: { id: string; untilMs: number } | null,
+  drinkState?: { id: string; untilMs: number; expiresPropMs?: number } | null,
   drunkLevel = 0,
+  dateNowMs = Date.now(),
 ) {
-  const dx = rig.root.position.x - rig.lastX;
-  const dz = rig.root.position.z - rig.lastZ;
-  if (Math.hypot(dx, dz) > 0.016) {
-    const camRightDot = dx * Math.cos(camYaw) - dz * Math.sin(camYaw);
-    if (Math.abs(camRightDot) > 0.01) {
-      rig.facingSide = camRightDot >= 0 ? 1 : -1;
+  const seatId = p.sittingAt || '';
+  if (isSeated) {
+    rig.facingSide = seatId.startsWith('cf-') && seatId.endsWith(':tails') ? -1 : 1;
+  } else {
+    const dx = rig.root.position.x - rig.lastX;
+    const dz = rig.root.position.z - rig.lastZ;
+    if (Math.hypot(dx, dz) > 0.016) {
+      const camRightDot = dx * Math.cos(camYaw) - dz * Math.sin(camYaw);
+      if (Math.abs(camRightDot) > 0.01) {
+        rig.facingSide = camRightDot >= 0 ? 1 : -1;
+      }
     }
   }
   rig.lastX = rig.root.position.x;
   rig.lastZ = rig.root.position.z;
 
   rig.stickmanMesh.rotation.y = camYaw;
-  const seatId = p.sittingAt || '';
   const seatLift = !isSeated
     ? 0
     : seatId.includes('bar')
@@ -2240,19 +2271,24 @@ export function animateAvatar3D(
   rig.badgeSprite.position.y = 1.98 + seatLift;
 
   let activeDrinkCup: { id: string; lift: number } | undefined;
-  if (drinkState && drinkState.untilMs > nowMs) {
-    const remaining = drinkState.untilMs - nowMs;
-    const total = 3800;
-    const elapsed = Math.max(0, total - remaining);
-    const prog = Math.min(1, elapsed / total);
-    // Smooth 2-sip curve: raise -> sip 1 -> pause -> sip 2 -> rest
-    const envelope = prog < 0.1 ? prog / 0.1 : prog > 0.9 ? Math.max(0, (1 - prog) / 0.1) : 1;
-    const twoSip = 0.32 + 0.68 * Math.pow(Math.abs(Math.sin(prog * Math.PI * 2)), 0.75);
-    const lift = Math.max(0, Math.min(1, envelope * twoSip));
-    activeDrinkCup = { id: drinkState.id, lift };
+  if (drinkState) {
+    if (drinkState.untilMs > dateNowMs) {
+      const remaining = drinkState.untilMs - dateNowMs;
+      const total = 4400;
+      const elapsed = Math.max(0, total - remaining);
+      const prog = Math.min(1, elapsed / total);
+      // Smooth 2-sip curve: raise -> sip 1 -> pause -> sip 2 -> rest
+      const envelope = prog < 0.12 ? prog / 0.12 : prog > 0.88 ? Math.max(0, (1 - prog) / 0.12) : 1;
+      const twoSip = 0.25 + 0.75 * Math.pow(Math.abs(Math.sin(prog * Math.PI * 2)), 0.7);
+      const lift = Math.max(0.12, Math.min(1, envelope * twoSip));
+      activeDrinkCup = { id: drinkState.id, lift };
+    } else if (drinkState.expiresPropMs && drinkState.expiresPropMs > dateNowMs) {
+      // Casual held drink cup between sips after finishing main sip animation
+      activeDrinkCup = { id: drinkState.id, lift: 0.12 };
+    }
   }
 
-  const redrawInterval = isMoving || activeDrinkCup || drunkLevel >= 3 ? 42 : 95;
+  const redrawInterval = isMoving || (drinkState && drinkState.untilMs > dateNowMs) || drunkLevel >= 3 ? 42 : 95;
   if (nowMs - rig.lastStickDrawMs >= redrawInterval) {
     rig.lastStickDrawMs = nowMs;
     paintStickmanBillboard(

@@ -1,6 +1,15 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Award, CheckCircle2, Lock, ShieldAlert, X } from 'lucide-react';
-import { ACHIEVEMENTS, MYSTERY_PACK_IMAGE_URL, getAchievementBadgeMeta } from '../data/catalog';
+import {
+  ACHIEVEMENTS,
+  MYSTERY_PACK_CATEGORIES,
+  MYSTERY_PACK_IMAGE_URL,
+  getAchievementBadgeMeta,
+  getEffectiveMysteryPacks,
+  getPackCategoryColor,
+  getUserOwnedMysteryPacks,
+  subscribeCatalog,
+} from '../data/catalog';
 import type { AchievementBadgeTier, TradeItemRef, UserProfile } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
@@ -36,11 +45,15 @@ export function FeatureModals({
     bonusGold: number;
     bonusBlue?: number;
     bonusPowerUp: string;
+    openedPack?: { id: string; name: string; category: string };
   } | null>(null);
   const [reportTarget, setReportTarget] = useState('');
   const [reportReason, setReportReason] = useState('');
   const [msg, setMsg] = useState('');
   const [achFilter, setAchFilter] = useState<'all' | 'earned' | 'locked' | AchievementBadgeTier>('all');
+  const [, setCatTick] = useState(0);
+
+  useEffect(() => subscribeCatalog(() => setCatTick(v => v + 1)), []);
 
   if (modal === 'streak') {
     return (
@@ -58,7 +71,7 @@ export function FeatureModals({
     window.setTimeout(() => setMsg(prev => (prev === text ? '' : prev)), 2600);
   }
 
-  async function handleOpenPack() {
+  async function handleOpenPack(packId?: string) {
     try {
       const res = await apiFetch<{
         user: UserProfile;
@@ -71,10 +84,12 @@ export function FeatureModals({
           bonusGold: number;
           bonusBlue?: number;
           bonusPowerUp: string;
+          openedPack?: { id: string; name: string; category: string };
         };
       }>('/api/pack/open', {
         method: 'POST',
         token,
+        body: packId ? { packId } : {},
       });
       sound.powerup();
       onUserUpdate(res.user);
@@ -131,65 +146,123 @@ export function FeatureModals({
             </div>
           )}
 
-          {/* MYSTERY PACKS (Open owned packs, Tradeable Inventory Item) */}
-          {modal === 'packs' && (
-            <div className="space-y-4">
-              <div className="rounded-2xl bg-gradient-to-br from-purple-900/70 to-indigo-950 border-2 border-purple-400 p-5 text-center">
-                <img
-                  src={MYSTERY_PACK_IMAGE_URL}
-                  alt="Mystery Pack"
-                  className="w-24 h-24 mx-auto mb-3 rounded-2xl border-2 border-amber-300 shadow-[0_0_24px_rgba(251,191,36,0.45)] object-cover"
-                />
-                <div className="font-display text-xl font-bold">
-                  Owned Mystery Packs: <span className="font-num text-amber-300">{user.packs}</span>
+          {/* MYSTERY PACKS (Multi-Category Open & Tradeable Inventory Packs) */}
+          {modal === 'packs' && (() => {
+            const ownedPacks = getUserOwnedMysteryPacks(user);
+            const allPacks = getEffectiveMysteryPacks(false);
+            return (
+              <div className="space-y-4">
+                <div className="rounded-2xl bg-gradient-to-br from-purple-900/70 to-indigo-950 border-2 border-purple-400 p-4 text-center">
+                  <div className="font-display text-xl font-bold">
+                    Total Owned Mystery Packs: <span className="font-num text-amber-300">{user.packs}</span>
+                  </div>
+                  <p className="text-xs text-purple-200 mt-1">
+                    Open category crates to win Skins, Outfits, Backgrounds, Pets &amp; PowerUps — or trade Mystery Packs with players!
+                  </p>
                 </div>
-                <p className="text-xs text-purple-200 mt-1 mb-4">
-                  Open to win Skins, Outfits, Backgrounds, Pets &amp; PowerUps — or trade Mystery Packs with players!
-                </p>
-                <button
-                  onClick={handleOpenPack}
-                  disabled={user.packs <= 0}
-                  className="arcade-btn px-7 py-2.5 rounded-xl bg-gradient-to-b from-amber-300 to-amber-500 border-2 border-slate-950 text-slate-950 font-display text-lg font-bold cursor-pointer disabled:opacity-45"
-                >
-                  {user.packs > 0 ? 'Open 1 Pack' : 'No Packs in Inventory'}
-                </button>
-              </div>
 
-              {packReward && (
-                <div className="rounded-2xl bg-slate-800 border-2 border-amber-400 p-4 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-3">
-                    <ItemVisualTile
-                      item={{
-                        kind: packReward.kind as TradeItemRef['kind'],
-                        id: packReward.id,
-                        name: packReward.name,
-                      }}
-                      size="md"
+                {ownedPacks.length > 0 ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {ownedPacks.map(({ pack, qty }) => {
+                      const catMeta = MYSTERY_PACK_CATEGORIES.find(c => c.id === pack.category);
+                      const accent = pack.color || getPackCategoryColor(pack.category);
+                      return (
+                        <div
+                          key={pack.id}
+                          style={{ borderColor: accent }}
+                          className="rounded-2xl bg-slate-950/85 border-2 p-3.5 flex items-center justify-between gap-3 shadow-lg"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div
+                              style={{ borderColor: accent }}
+                              className="relative w-14 h-14 rounded-xl border-2 overflow-hidden bg-slate-900 shrink-0"
+                            >
+                              <img
+                                src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+                                alt={pack.name}
+                                className="w-full h-full object-cover"
+                              />
+                              <span className="absolute bottom-0 right-0 px-1 bg-black/85 text-amber-300 font-num text-[10px] font-extrabold rounded-tl">
+                                ×{qty}
+                              </span>
+                            </div>
+                            <div className="min-w-0">
+                              <div className="font-display text-sm font-bold text-white truncate">{pack.name}</div>
+                              <span
+                                style={{ backgroundColor: `${accent}33`, borderColor: accent }}
+                                className="inline-block mt-0.5 px-1.5 py-0.5 rounded border text-[9px] font-black uppercase text-white"
+                              >
+                                {catMeta?.label || pack.category}
+                              </span>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleOpenPack(pack.id)}
+                            className="arcade-btn px-3.5 py-2 rounded-xl bg-gradient-to-b from-amber-300 to-amber-500 border-2 border-slate-950 text-slate-950 font-display text-xs font-extrabold cursor-pointer shrink-0 whitespace-nowrap"
+                          >
+                            Open 1
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-slate-950/75 border border-slate-700 p-5 text-center space-y-2">
+                    <img
+                      src={MYSTERY_PACK_IMAGE_URL}
+                      alt="Mystery Pack"
+                      className="w-16 h-16 mx-auto rounded-xl border border-amber-400/60 object-cover opacity-75"
                     />
-                    <div>
-                      <div className="font-display text-lg font-bold text-amber-300">{packReward.name}</div>
-                      <div className="text-xs text-slate-300 capitalize">
-                        {packReward.rarity} {packReward.kind}
-                        {packReward.bonusPowerUp ? ` · +1 ${packReward.bonusPowerUp}` : ''}
-                        {packReward.bonusBlue ? ` · +${packReward.bonusBlue} 💎` : ''}
-                      </div>
+                    <div className="font-display text-base font-bold text-slate-300">No Mystery Packs in Inventory</div>
+                    <div className="text-[11px] text-slate-400">
+                      Available crate tiers ({allPacks.length}):{' '}
+                      {MYSTERY_PACK_CATEGORIES.map(c => c.label).join(' · ')}
                     </div>
                   </div>
-                  <div className="text-xs font-bold text-emerald-400 shrink-0 text-right">
-                    {packReward.duplicate
-                      ? `Duplicate! +${packReward.bonusGold} 🪙`
-                      : packReward.bonusGold > 0
-                        ? `NEW UNLOCK! +${packReward.bonusGold} 🪙`
-                        : 'NEW UNLOCK!'}
-                  </div>
-                </div>
-              )}
+                )}
 
-              <div className="rounded-xl bg-slate-950/75 border border-purple-500/40 px-3.5 py-2.5 text-center text-xs font-bold text-purple-200">
-                Earn Mystery Packs from Daily Login Streaks, Lucky Spin Wheel, Player Trades, or Prem Shop bundles!
+                {packReward && (
+                  <div className="rounded-2xl bg-slate-800 border-2 border-amber-400 p-4 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-3">
+                      <ItemVisualTile
+                        item={{
+                          kind: packReward.kind as TradeItemRef['kind'],
+                          id: packReward.id,
+                          name: packReward.name,
+                        }}
+                        size="md"
+                      />
+                      <div>
+                        {packReward.openedPack && (
+                          <div className="text-[10px] font-bold uppercase text-purple-300">
+                            Opened {packReward.openedPack.name} ({packReward.openedPack.category})
+                          </div>
+                        )}
+                        <div className="font-display text-lg font-bold text-amber-300">{packReward.name}</div>
+                        <div className="text-xs text-slate-300 capitalize">
+                          {packReward.rarity} {packReward.kind}
+                          {packReward.bonusPowerUp && packReward.bonusPowerUp !== 'xp' ? ` · +1 ${packReward.bonusPowerUp}` : ''}
+                          {packReward.bonusBlue ? ` · +${packReward.bonusBlue} 💎` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-xs font-bold text-emerald-400 shrink-0 text-right">
+                      {packReward.duplicate
+                        ? `Duplicate! +${packReward.bonusGold} 🪙`
+                        : packReward.bonusGold > 0
+                          ? `NEW UNLOCK! +${packReward.bonusGold} 🪙`
+                          : 'NEW UNLOCK!'}
+                    </div>
+                  </div>
+                )}
+
+                <div className="rounded-xl bg-slate-950/75 border border-purple-500/40 px-3.5 py-2.5 text-center text-xs font-bold text-purple-200">
+                  Buy Normal, Prem, Rare, Event &amp; Ultra Mystery Packs in Shop, or win them from Lucky Spin &amp; Trades!
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* ACHIEVEMENT BADGE SYSTEM */}
           {modal === 'achievements' && (() => {

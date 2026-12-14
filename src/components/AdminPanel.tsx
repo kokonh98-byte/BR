@@ -46,15 +46,20 @@ import {
 import { io, type Socket } from 'socket.io-client';
 import {
   applyCatalogState,
-  DEFAULT_MYSTERY_PACK_POOL,
+  DEFAULT_MYSTERY_PACKS,
   DOGS,
   getEffectiveBgs,
   getEffectiveItems,
-  getEffectiveMysteryPackPool,
+  getEffectiveMysteryPacks,
   getEffectiveSkins,
   getEffectiveWheelSegments,
   getItemOffset,
+  getMysteryPackDef,
+  getPackCategoryColor,
+  getRuntimeBlacklistedTradeIds,
+  MYSTERY_PACK_CATEGORIES,
   MYSTERY_PACK_IMAGE_URL,
+  normalizeMysteryPackId,
   SKINS,
   subscribeCatalog,
   WHEEL_SEGMENTS,
@@ -80,14 +85,15 @@ import {
   type MarketplaceOffer,
   type MarketplaceTrader,
   type MiniGameKind,
-  type MysteryPackPoolConfig,
+  type MysteryPackCategory,
+  type MysteryPackDef,
   type MysteryPackPoolEntry,
   type OpenWorldStationKey,
   type OutfitCategory,
-  type PayPalPublicConfig,
   type PremShopItem,
   type Rarity,
   type RoomCountsResponse,
+  type StripePublicConfig,
   type TradeItemRef,
   type TradeLogEntry,
   type TradeReputationReview,
@@ -309,6 +315,7 @@ export function AdminPanel({
     | 'dashboard'
     | 'players'
     | 'items'
+    | 'spin-packs'
     | 'trades'
     | 'levels'
     | 'world'
@@ -463,12 +470,12 @@ export function AdminPanel({
     lockedStations: {},
   });
 
-  // Prem Shop & PayPal Settings state
+  // Prem Shop & Stripe Settings state
   const [premItems, setPremItems] = useState<PremShopItem[]>([]);
-  const [paypalConfig, setPaypalConfig] = useState<PayPalPublicConfig>({
+  const [stripeConfig, setStripeConfig] = useState<StripePublicConfig>({
     enabled: true,
-    mode: 'sandbox',
-    clientId: '',
+    mode: 'test',
+    publishableKey: '',
     currency: 'USD',
     merchantLabel: 'Ball Run Prem Shop',
     secretConfigured: false,
@@ -493,19 +500,46 @@ export function AdminPanel({
     badge: 'Popular',
   });
 
-  // Daily Lucky Spin & Mystery Pack Pool Editors
+  // Daily Lucky Spin, Multi-Category Mystery Packs & Trade Blacklist Editors
+  const makeFreshPackDraft = (cat: MysteryPackCategory = 'normal'): MysteryPackDef => ({
+    id: `mystery_pack_${cat}_${Date.now().toString(36)}`,
+    name: '',
+    category: cat,
+    description: '',
+    price: cat === 'normal' ? 120 : 12,
+    currency: cat === 'normal' ? 'gold' : 'blue',
+    color: getPackCategoryColor(cat),
+    imageUrl: '',
+    notForSale: false,
+    poolMode: 'custom',
+    entries: [],
+    bonusGoldMin: 25,
+    bonusGoldMax: 100,
+    bonusBlueChance: 25,
+    bonusBlueAmount: 2,
+    bonusPowerup: true,
+  });
   const [wheelDraft, setWheelDraft] = useState<WheelSegmentDef[]>(() =>
     getEffectiveWheelSegments().map(s => ({ ...s })),
   );
   const [wheelSaving, setWheelSaving] = useState(false);
-  const [packPoolDraft, setPackPoolDraft] = useState<MysteryPackPoolConfig>(() => {
-    const p = getEffectiveMysteryPackPool();
-    return { ...p, entries: [...(p.entries || [])] };
+  const [mysteryPacksList, setMysteryPacksList] = useState<MysteryPackDef[]>(() =>
+    getEffectiveMysteryPacks(false).map(p => ({ ...p, entries: [...(p.entries || [])] })),
+  );
+  const [packCatFilter, setPackCatFilter] = useState<'all' | MysteryPackCategory>('all');
+  const [packDraft, setPackDraft] = useState<MysteryPackDef>(() => {
+    const first = getEffectiveMysteryPacks(false)[0] || DEFAULT_MYSTERY_PACKS[0];
+    return { ...first, entries: [...(first.entries || [])] };
   });
-  const [packPoolSaving, setPackPoolSaving] = useState(false);
+  const [packSaving, setPackSaving] = useState(false);
   const [poolPickKind, setPoolPickKind] = useState<MysteryPackPoolEntry['kind']>('skin');
   const [poolPickId, setPoolPickId] = useState<string>(SKINS[0]?.id || 'ember');
   const [poolPickWeight, setPoolPickWeight] = useState<number>(10);
+  const [blacklistIds, setBlacklistIds] = useState<string[]>(() => getRuntimeBlacklistedTradeIds());
+  const [blacklistSearch, setBlacklistSearch] = useState('');
+  const [blacklistKindFilter, setBlacklistKindFilter] = useState<'all' | 'skin' | 'bg' | 'dog' | 'pack' | OutfitCategory>('all');
+  const [blacklistOnly, setBlacklistOnly] = useState(false);
+  const [blacklistBusyKey, setBlacklistBusyKey] = useState<string | null>(null);
 
   useEffect(() => {
     return subscribeCatalog(() => setCatTick(v => v + 1));
@@ -530,7 +564,7 @@ export function AdminPanel({
       const canAny = (ps: AdminCommandPermission[]) =>
         effectiveUnrestricted || ps.some(p => effectivePerms.includes(p));
 
-      const [st, pl, se, ws, tr, lv, mo, rm, gl, cat, dbs, aud, bots, bip, rep, premIt, premCfg, wheelCfg, packPoolCfg] = await Promise.all([
+      const [st, pl, se, ws, tr, lv, mo, rm, gl, cat, dbs, aud, bots, bip, rep, premIt, premCfg, wheelCfg, packsCfg, blCfg] = await Promise.all([
         canAny(['tab_dashboard', 'tab_players'])
           ? apiFetch<AdminStats>('/api/admin/stats', { token: tok }).catch(() => null)
           : Promise.resolve(null),
@@ -585,13 +619,16 @@ export function AdminPanel({
           ? apiFetch<{ items: PremShopItem[] }>('/api/prem/items').catch(() => null)
           : Promise.resolve(null),
         can('tab_settings')
-          ? apiFetch<{ config: PayPalPublicConfig }>('/api/prem/config').catch(() => null)
+          ? apiFetch<{ config: StripePublicConfig }>('/api/prem/config').catch(() => null)
           : Promise.resolve(null),
         canAny(['tab_settings', 'tab_items'])
           ? apiFetch<{ segments: WheelSegmentDef[] }>('/api/admin/lucky-spin/config', { token: tok }).catch(() => null)
           : Promise.resolve(null),
         canAny(['tab_settings', 'tab_items'])
-          ? apiFetch<{ pool: MysteryPackPoolConfig }>('/api/admin/mystery-pack/pool', { token: tok }).catch(() => null)
+          ? apiFetch<{ packs: MysteryPackDef[] }>('/api/admin/mystery-packs', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        canAny(['tab_settings', 'tab_items'])
+          ? apiFetch<{ blacklistedTradeIds: string[] }>('/api/admin/blacklist', { token: tok }).catch(() => null)
           : Promise.resolve(null),
       ]);
       if (cat) applyCatalogState(cat);
@@ -613,13 +650,20 @@ export function AdminPanel({
       if (bip || st) setBannedIps(bip?.bannedIps || st?.bannedIps || []);
       if (rep) setReputationReviews(rep.reviews || []);
       if (premIt?.items) setPremItems(premIt.items);
-      if (premCfg?.config) setPaypalConfig(premCfg.config);
+      if (premCfg?.config) setStripeConfig(premCfg.config);
       if (wheelCfg?.segments?.length) setWheelDraft(wheelCfg.segments.map(s => ({ ...s })));
-      if (packPoolCfg?.pool) {
-        setPackPoolDraft({
-          ...packPoolCfg.pool,
-          entries: [...(packPoolCfg.pool.entries || [])],
+      if (packsCfg?.packs?.length) {
+        const cloned = packsCfg.packs.map(p => ({ ...p, entries: [...(p.entries || [])] }));
+        setMysteryPacksList(cloned);
+        setPackDraft(cur => {
+          const match = cloned.find(x => x.id === cur.id);
+          return match ? { ...match, entries: [...(match.entries || [])] } : cur;
         });
+      }
+      if (Array.isArray(blCfg?.blacklistedTradeIds)) {
+        setBlacklistIds(blCfg.blacklistedTradeIds);
+      } else if (Array.isArray(cat?.blacklistedTradeIds)) {
+        setBlacklistIds(cat.blacklistedTradeIds);
       }
     },
     [onAdminActivity, isMasterSession, staffRank, staffPerms],
@@ -631,7 +675,15 @@ export function AdminPanel({
     return staffPerms.includes(perm);
   }
 
-  const visibleTabs = ADMIN_PANEL_TAB_PERMISSIONS.filter(t => hasAdminPerm(t.key));
+  const visibleTabs: Array<{ tabId: typeof tab; label: string }> = [];
+  for (const t of ADMIN_PANEL_TAB_PERMISSIONS) {
+    if (hasAdminPerm(t.key)) {
+      visibleTabs.push({ tabId: t.tabId as typeof tab, label: t.label });
+    }
+    if (t.tabId === 'items' && (hasAdminPerm('tab_items') || hasAdminPerm('tab_settings'))) {
+      visibleTabs.push({ tabId: 'spin-packs', label: '🎰 Spin, Packs & Blacklist' });
+    }
+  }
   const hasConsoleCommands =
     isMasterSession ||
     isSuperStaffRank(staffRank) ||
@@ -1664,7 +1716,12 @@ export function AdminPanel({
     hillFront?: string;
   }> =
     grantKind === 'pack'
-      ? [{ id: 'mystery_pack', name: 'Mystery Pack', rarity: 'event' as Rarity }]
+      ? getEffectiveMysteryPacks(false).map(p => ({
+          id: p.id,
+          name: `${p.name} (${p.category})`,
+          rarity: (p.category === 'ultra' ? 'legendary' : p.category === 'event' ? 'event' : p.category === 'rare' ? 'rare' : p.category === 'prem' ? 'epic' : 'normal') as Rarity,
+          color: p.color,
+        }))
       : grantKind === 'skin'
         ? effectiveSkins.map(s => ({ id: s.id, name: s.name, rarity: s.rarity, color: s.color }))
         : grantKind === 'bg'
@@ -1695,12 +1752,13 @@ export function AdminPanel({
 
   function renderCatalogThumb(kind: TradeItemRef['kind'], id: string, size = 34) {
     if (kind === 'pack') {
+      const pDef = getMysteryPackDef(id);
       return (
         <img
-          src={MYSTERY_PACK_IMAGE_URL}
-          alt="Mystery Pack"
-          style={{ width: size, height: size }}
-          className="rounded-lg object-cover border border-amber-400/80 shrink-0"
+          src={pDef.imageUrl || MYSTERY_PACK_IMAGE_URL}
+          alt={pDef.name || 'Mystery Pack'}
+          style={{ width: size, height: size, borderColor: pDef.color || '#f59e0b' }}
+          className="rounded-lg object-cover border shrink-0"
         />
       );
     }
@@ -2446,6 +2504,13 @@ export function AdminPanel({
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTab('spin-packs')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-purple-500 to-amber-500 text-slate-950 font-display text-xs font-extrabold cursor-pointer shadow"
+                >
+                  <Sparkles className="w-3.5 h-3.5" /> Lucky Spin, Mystery Packs &amp; Blacklist
+                </button>
                 <button
                   type="button"
                   onClick={exportCatalogBundle}
@@ -3430,6 +3495,968 @@ export function AdminPanel({
                     );
                   })}
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2C: DAILY LUCKY SPIN, MULTI-CATEGORY MYSTERY PACKS & BLACKLISTED ITEMS STUDIO */}
+        {tab === 'spin-packs' && (hasAdminPerm('tab_items') || hasAdminPerm('tab_settings')) && (
+          <div className="space-y-4">
+            {/* TOP STUDIO HEADER */}
+            <div className="bg-slate-950/60 border border-amber-400/50 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-xl font-bold text-amber-300 flex items-center gap-2">
+                  <Sparkles className="w-5 h-5" />
+                  <span>Daily Lucky Spin · Multi-Category Mystery Packs · Blacklisted Items</span>
+                </h2>
+                <p className="text-xs text-white/80">
+                  Manage Lucky Spin weights &amp; rewards, create/edit Mystery Packs across all 5 categories, customize pack drop pools, and lock team/exclusive items from player trades.
+                </p>
+              </div>
+              <div className="flex items-center gap-2 text-xs">
+                <span className="px-2.5 py-1 rounded-lg bg-purple-500/20 border border-purple-400/50 text-purple-200 font-bold">
+                  {mysteryPacksList.length} Active Packs
+                </span>
+                <span className="px-2.5 py-1 rounded-lg bg-rose-500/20 border border-rose-400/50 text-rose-200 font-bold">
+                  {blacklistIds.length} Blacklisted Items
+                </span>
+              </div>
+            </div>
+
+            {/* 1. DAILY LUCKY SPIN EDITOR */}
+            <div className="bg-white/15 backdrop-blur-sm border border-amber-400/50 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-lg font-bold text-amber-300 flex items-center gap-2">
+                    <Sparkles className="w-5 h-5" />
+                    <span>Daily Lucky Spin Wheel ({wheelDraft.length} Slices)</span>
+                  </h3>
+                  <p className="text-[11px] text-white/80">
+                    Customize every slice, weight probability, currency/XP drops, Rare Skin rolls, or pick which category Mystery Pack a slice awards.
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setWheelDraft(prev => [
+                        ...prev,
+                        {
+                          id: `seg_${Date.now()}`,
+                          label: '+150 🪙',
+                          weight: 10,
+                          color: '#f59e0b',
+                          gold: 150,
+                          blue: 0,
+                          xp: 50,
+                          randomItem: false,
+                          randomPremium: false,
+                        },
+                      ])
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 text-xs font-extrabold cursor-pointer"
+                  >
+                    + Add Slice
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWheelDraft(WHEEL_SEGMENTS.map(s => ({ ...s })))}
+                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold cursor-pointer"
+                  >
+                    Reset Defaults
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-96 overflow-y-auto game-scroll pr-1">
+                {wheelDraft.map((seg, idx) => {
+                  const totalWeight = Math.max(
+                    1,
+                    wheelDraft.reduce((acc, s) => acc + Math.max(1, Number(s.weight) || 1), 0),
+                  );
+                  const pct = (((Math.max(1, Number(seg.weight) || 1)) / totalWeight) * 100).toFixed(1);
+                  const specialMode = seg.randomPremium ? 'rare_skin' : seg.randomItem ? 'pack' : 'none';
+                  return (
+                    <div
+                      key={seg.id || idx}
+                      className="rounded-xl bg-slate-950/85 border border-white/15 p-3 space-y-2 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="color"
+                          value={seg.color || '#f59e0b'}
+                          onChange={e => {
+                            const next = [...wheelDraft];
+                            next[idx] = { ...seg, color: e.target.value };
+                            setWheelDraft(next);
+                          }}
+                          className="w-8 h-7 rounded cursor-pointer bg-transparent border-0"
+                          title="Slice color"
+                        />
+                        <input
+                          type="text"
+                          value={seg.label}
+                          placeholder="Label"
+                          onChange={e => {
+                            const next = [...wheelDraft];
+                            next[idx] = { ...seg, label: e.target.value };
+                            setWheelDraft(next);
+                          }}
+                          className="flex-1 min-w-[110px] px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white font-bold"
+                        />
+                        <span className="px-2 py-0.5 rounded bg-amber-400/20 text-amber-300 font-num text-[11px] font-bold">
+                          {pct}%
+                        </span>
+                        <button
+                          type="button"
+                          disabled={wheelDraft.length <= 2}
+                          onClick={() => setWheelDraft(prev => prev.filter((_, i) => i !== idx))}
+                          className="p-1 rounded bg-rose-700 hover:bg-rose-600 disabled:opacity-35 text-white cursor-pointer"
+                          title="Delete slice"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-5 gap-1.5 items-end">
+                        <div>
+                          <label className="block text-[9px] text-slate-400">Weight</label>
+                          <input
+                            type="number"
+                            min={1}
+                            value={seg.weight}
+                            onChange={e => {
+                              const next = [...wheelDraft];
+                              next[idx] = { ...seg, weight: Math.max(1, Number(e.target.value) || 1) };
+                              setWheelDraft(next);
+                            }}
+                            className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[9px] text-amber-300">Gold 🪙</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={seg.gold}
+                            onChange={e => {
+                              const next = [...wheelDraft];
+                              next[idx] = { ...seg, gold: Math.max(0, Number(e.target.value) || 0) };
+                              setWheelDraft(next);
+                            }}
+                            className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[9px] text-sky-300">Blue 💎</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={seg.blue}
+                            onChange={e => {
+                              const next = [...wheelDraft];
+                              next[idx] = { ...seg, blue: Math.max(0, Number(e.target.value) || 0) };
+                              setWheelDraft(next);
+                            }}
+                            className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[9px] text-emerald-300">XP</label>
+                          <input
+                            type="number"
+                            min={0}
+                            value={seg.xp}
+                            onChange={e => {
+                              const next = [...wheelDraft];
+                              next[idx] = { ...seg, xp: Math.max(0, Number(e.target.value) || 0) };
+                              setWheelDraft(next);
+                            }}
+                            className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[9px] text-purple-300">Bonus Type</label>
+                          <select
+                            value={specialMode}
+                            onChange={e => {
+                              const v = e.target.value;
+                              const next = [...wheelDraft];
+                              next[idx] = {
+                                ...seg,
+                                randomItem: v === 'pack',
+                                randomPremium: v === 'rare_skin',
+                                packId: v === 'pack' ? seg.packId || mysteryPacksList[0]?.id || 'mystery_pack_normal' : undefined,
+                              };
+                              setWheelDraft(next);
+                            }}
+                            className="w-full px-1 py-1 rounded bg-slate-900 border border-slate-700 text-white text-[11px]"
+                          >
+                            <option value="none">None</option>
+                            <option value="pack">+1 Pack</option>
+                            <option value="rare_skin">Rare Skin</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      {specialMode === 'pack' && (
+                        <div>
+                          <label className="block text-[9px] text-purple-300 mb-0.5">Awarded Mystery Pack</label>
+                          <select
+                            value={seg.packId || mysteryPacksList[0]?.id || 'mystery_pack_normal'}
+                            onChange={e => {
+                              const next = [...wheelDraft];
+                              next[idx] = { ...seg, packId: e.target.value };
+                              setWheelDraft(next);
+                            }}
+                            className="w-full px-2 py-1 rounded bg-slate-900 border border-purple-400/50 text-white font-bold text-[11px]"
+                          >
+                            {mysteryPacksList.map(p => (
+                              <option key={p.id} value={p.id}>
+                                {p.name} ({p.category.toUpperCase()})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                disabled={wheelSaving || !adminToken}
+                onClick={async () => {
+                  if (!adminToken) return;
+                  setWheelSaving(true);
+                  try {
+                    const r = await apiFetch<{ segments: WheelSegmentDef[]; catalog?: CatalogSyncPayload }>(
+                      '/api/admin/lucky-spin/config',
+                      {
+                        method: 'POST',
+                        token: adminToken,
+                        body: { segments: wheelDraft },
+                      },
+                    );
+                    if (r.segments) setWheelDraft(r.segments.map(s => ({ ...s })));
+                    if (r.catalog) applyCatalogState(r.catalog);
+                    sound.buy();
+                    flash('Daily Lucky Spin wheel updated live!');
+                  } catch (err) {
+                    flash(err instanceof Error ? err.message : 'Failed to save wheel config');
+                  } finally {
+                    setWheelSaving(false);
+                  }
+                }}
+                className="w-full py-2.5 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-display font-black text-xs cursor-pointer disabled:opacity-50"
+              >
+                {wheelSaving ? 'Saving Lucky Spin...' : 'Save Daily Lucky Spin Wheel'}
+              </button>
+            </div>
+
+            {/* 2. MULTI-CATEGORY MYSTERY PACKS STUDIO */}
+            <div className="bg-white/15 backdrop-blur-sm border border-purple-400/50 rounded-2xl p-4 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <img
+                    src={MYSTERY_PACK_IMAGE_URL}
+                    alt="Mystery Packs"
+                    className="w-10 h-10 rounded-xl border border-amber-300 object-cover shrink-0"
+                  />
+                  <div>
+                    <h3 className="font-display text-lg font-bold text-purple-200">
+                      Multi-Category Mystery Packs Manager ({mysteryPacksList.length})
+                    </h3>
+                    <p className="text-[11px] text-white/80">
+                      Create &amp; edit Mystery Packs across Normal, Prem, Rare, Event &amp; Ultra tiers, customize artwork, prices, and per-pack item drop pools.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {MYSTERY_PACK_CATEGORIES.map(cat => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setPackDraft(makeFreshPackDraft(cat.id))}
+                      style={{ borderColor: cat.color }}
+                      className="px-2.5 py-1 rounded-lg bg-slate-950/85 hover:bg-slate-800 border text-[11px] font-bold text-white cursor-pointer"
+                    >
+                      + New {cat.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+                {/* LEFT: EXISTING MYSTERY PACKS LIST */}
+                <div className="lg:col-span-5 space-y-2.5">
+                  <div className="flex flex-wrap gap-1 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setPackCatFilter('all')}
+                      className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                        packCatFilter === 'all' ? 'bg-amber-400 text-slate-950' : 'bg-slate-950/75 text-slate-300'
+                      }`}
+                    >
+                      All ({mysteryPacksList.length})
+                    </button>
+                    {MYSTERY_PACK_CATEGORIES.map(cat => (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => setPackCatFilter(cat.id)}
+                        className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                          packCatFilter === cat.id ? 'bg-purple-500 text-white' : 'bg-slate-950/75 text-slate-300'
+                        }`}
+                      >
+                        {cat.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="space-y-2 max-h-[540px] overflow-y-auto game-scroll pr-1">
+                    {mysteryPacksList
+                      .filter(p => packCatFilter === 'all' || p.category === packCatFilter)
+                      .map(pack => {
+                        const catMeta = MYSTERY_PACK_CATEGORIES.find(c => c.id === pack.category);
+                        const accent = pack.color || getPackCategoryColor(pack.category);
+                        const isSelected = packDraft.id === pack.id;
+                        return (
+                          <div
+                            key={pack.id}
+                            style={{ borderColor: isSelected ? '#fde047' : accent }}
+                            className={`rounded-xl p-2.5 border-2 flex items-center justify-between gap-2 text-xs ${
+                              isSelected ? 'bg-purple-950/75 ring-1 ring-amber-300' : 'bg-slate-950/80'
+                            }`}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <img
+                                src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+                                alt={pack.name}
+                                className="w-11 h-11 rounded-lg object-cover border border-white/25 shrink-0"
+                              />
+                              <div className="min-w-0">
+                                <div className="font-bold text-white truncate">{pack.name}</div>
+                                <div className="flex flex-wrap items-center gap-1 mt-0.5 text-[10px]">
+                                  <span
+                                    style={{ backgroundColor: `${accent}33`, borderColor: accent }}
+                                    className="px-1.5 py-0.5 rounded border font-black uppercase text-white"
+                                  >
+                                    {catMeta?.label || pack.category}
+                                  </span>
+                                  <span className="font-num font-bold text-amber-300">
+                                    {pack.price} {pack.currency === 'blue' ? '💎' : '🪙'}
+                                  </span>
+                                  {pack.notForSale && (
+                                    <span className="px-1 rounded bg-rose-600 text-white font-bold">EXCL</span>
+                                  )}
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  {pack.poolMode === 'custom'
+                                    ? `Custom Pool (${pack.entries.length} drops)`
+                                    : 'All Catalog Drops'}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-col gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => setPackDraft({ ...pack, entries: [...(pack.entries || [])] })}
+                                className="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-bold text-[11px] cursor-pointer"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                disabled={mysteryPacksList.length <= 1 || !adminToken}
+                                onClick={async () => {
+                                  if (!adminToken) return;
+                                  try {
+                                    const r = await apiFetch<{ packs: MysteryPackDef[]; catalog?: CatalogSyncPayload }>(
+                                      `/api/admin/mystery-packs/${encodeURIComponent(pack.id)}`,
+                                      { method: 'DELETE', token: adminToken },
+                                    );
+                                    if (r.packs) {
+                                      const nextList = r.packs.map(p => ({ ...p, entries: [...(p.entries || [])] }));
+                                      setMysteryPacksList(nextList);
+                                      if (packDraft.id === pack.id && nextList[0]) {
+                                        setPackDraft({ ...nextList[0], entries: [...(nextList[0].entries || [])] });
+                                      }
+                                    }
+                                    if (r.catalog) applyCatalogState(r.catalog);
+                                    sound.click();
+                                    flash(`Deleted Mystery Pack "${pack.name}"`);
+                                  } catch (err) {
+                                    flash(err instanceof Error ? err.message : 'Failed to delete Mystery Pack');
+                                  }
+                                }}
+                                className="px-2.5 py-1 rounded bg-rose-700 hover:bg-rose-600 disabled:opacity-40 text-white font-bold text-[11px] cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </div>
+
+                {/* RIGHT: CREATE / EDIT MYSTERY PACK & DROP POOL */}
+                <div className="lg:col-span-7 bg-slate-950/80 border border-white/15 rounded-2xl p-3.5 space-y-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-display text-base font-bold text-amber-300">
+                      {mysteryPacksList.some(p => p.id === packDraft.id)
+                        ? `Editing Pack: ${packDraft.name || packDraft.id}`
+                        : `Creating New ${packDraft.category.toUpperCase()} Mystery Pack`}
+                    </div>
+                    <span className="font-mono text-[10px] text-slate-400">{packDraft.id}</span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    <div className="col-span-2">
+                      <label className="block text-[10px] text-slate-300 mb-0.5">Pack Name</label>
+                      <input
+                        type="text"
+                        value={packDraft.name}
+                        placeholder="e.g. Ultra Neon Crate"
+                        onChange={e => setPackDraft(prev => ({ ...prev, name: e.target.value }))}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-300 mb-0.5">Category</label>
+                      <select
+                        value={packDraft.category}
+                        onChange={e => {
+                          const cat = e.target.value as MysteryPackCategory;
+                          setPackDraft(prev => ({ ...prev, category: cat, color: getPackCategoryColor(cat) }));
+                        }}
+                        className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-bold"
+                      >
+                        {MYSTERY_PACK_CATEGORIES.map(c => (
+                          <option key={c.id} value={c.id}>{c.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-slate-300 mb-0.5">Accent Color</label>
+                      <input
+                        type="color"
+                        value={packDraft.color || getPackCategoryColor(packDraft.category)}
+                        onChange={e => setPackDraft(prev => ({ ...prev, color: e.target.value }))}
+                        className="w-full h-8 rounded bg-slate-900 border border-slate-700 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="col-span-2 sm:col-span-4">
+                      <label className="block text-[10px] text-slate-300 mb-0.5">Description</label>
+                      <input
+                        type="text"
+                        value={packDraft.description || ''}
+                        placeholder="Short crate description shown in Shop..."
+                        onChange={e => setPackDraft(prev => ({ ...prev, description: e.target.value }))}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] text-amber-300 mb-0.5">Shop Price</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={packDraft.price}
+                        onChange={e => setPackDraft(prev => ({ ...prev, price: Math.max(0, Number(e.target.value) || 0) }))}
+                        className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-num font-bold"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] text-sky-300 mb-0.5">Currency</label>
+                      <select
+                        value={packDraft.currency}
+                        onChange={e =>
+                          setPackDraft(prev => ({ ...prev, currency: e.target.value === 'blue' ? 'blue' : 'gold' }))
+                        }
+                        className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-white font-bold"
+                      >
+                        <option value="gold">Gold 🪙</option>
+                        <option value="blue">Blue 💎</option>
+                      </select>
+                    </div>
+                    <div className="col-span-2 flex items-end">
+                      <label className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 font-bold cursor-pointer w-full">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(packDraft.notForSale)}
+                          onChange={e => setPackDraft(prev => ({ ...prev, notForSale: e.target.checked }))}
+                        />
+                        <span>Not For Sale (Exclusive / Spin Only)</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Artwork & Bonus Roll Config */}
+                  <div className="flex flex-wrap items-center gap-2 bg-slate-900/75 border border-slate-800 rounded-xl p-2.5">
+                    <img
+                      src={packDraft.imageUrl || MYSTERY_PACK_IMAGE_URL}
+                      alt="Pack Artwork"
+                      className="w-10 h-10 rounded-lg border border-amber-300 object-cover shrink-0"
+                    />
+                    <input
+                      type="text"
+                      value={packDraft.imageUrl || ''}
+                      placeholder="Custom Pack Image URL (blank = default Mystery Pack art)"
+                      onChange={e => setPackDraft(prev => ({ ...prev, imageUrl: e.target.value }))}
+                      className="flex-1 min-w-[150px] px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white"
+                    />
+                    <label className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold cursor-pointer">
+                      {uploadingField === 'pack_art' ? 'Uploading...' : 'Upload Art PNG'}
+                      <input
+                        type="file"
+                        accept="image/png,image/webp,image/jpeg"
+                        className="hidden"
+                        onChange={e => {
+                          const f = e.target.files?.[0];
+                          if (f) {
+                            uploadPngField(f, `pack_${packDraft.category}`, 'pack_art', url =>
+                              setPackDraft(prev => ({ ...prev, imageUrl: url })),
+                            );
+                          }
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 items-end bg-slate-900/75 border border-slate-800 rounded-xl p-2.5">
+                    <label className="flex items-center gap-1.5 font-bold cursor-pointer col-span-2 sm:col-span-1">
+                      <input
+                        type="checkbox"
+                        checked={packDraft.bonusPowerup !== false}
+                        onChange={e => setPackDraft(prev => ({ ...prev, bonusPowerup: e.target.checked }))}
+                      />
+                      <span className="text-[11px]">+PowerUp</span>
+                    </label>
+                    <div>
+                      <label className="block text-[9px] text-amber-300">Min Gold</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={packDraft.bonusGoldMin ?? 0}
+                        onChange={e => setPackDraft(prev => ({ ...prev, bonusGoldMin: Math.max(0, Number(e.target.value) || 0) }))}
+                        className="w-full px-1.5 py-1 rounded bg-slate-950 border border-slate-700 font-num text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-amber-300">Max Gold</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={packDraft.bonusGoldMax ?? 0}
+                        onChange={e => setPackDraft(prev => ({ ...prev, bonusGoldMax: Math.max(0, Number(e.target.value) || 0) }))}
+                        className="w-full px-1.5 py-1 rounded bg-slate-950 border border-slate-700 font-num text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-sky-300">Blue % (0-100)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={packDraft.bonusBlueChance ?? 0}
+                        onChange={e =>
+                          setPackDraft(prev => ({
+                            ...prev,
+                            bonusBlueChance: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                          }))
+                        }
+                        className="w-full px-1.5 py-1 rounded bg-slate-950 border border-slate-700 font-num text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[9px] text-sky-300">Blue Amt</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={packDraft.bonusBlueAmount ?? 0}
+                        onChange={e => setPackDraft(prev => ({ ...prev, bonusBlueAmount: Math.max(0, Number(e.target.value) || 0) }))}
+                        className="w-full px-1.5 py-1 rounded bg-slate-950 border border-slate-700 font-num text-white"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Drop Pool Mode + Item Picker */}
+                  <div className="space-y-2 bg-slate-900/75 border border-slate-800 rounded-xl p-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-purple-200">Crate Item Drop Pool:</span>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setPackDraft(prev => ({ ...prev, poolMode: 'all' }))}
+                          className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                            packDraft.poolMode === 'all' ? 'bg-amber-400 text-slate-950' : 'bg-slate-800 text-slate-300'
+                          }`}
+                        >
+                          All Catalog Items
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPackDraft(prev => ({ ...prev, poolMode: 'custom' }))}
+                          className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
+                            packDraft.poolMode === 'custom' ? 'bg-purple-500 text-white' : 'bg-slate-800 text-slate-300'
+                          }`}
+                        >
+                          Curated Pool ({packDraft.entries.length})
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-end gap-2">
+                      <div>
+                        <label className="block text-[9px] text-slate-400 mb-0.5">Category</label>
+                        <select
+                          value={poolPickKind}
+                          onChange={e => {
+                            const nk = e.target.value as MysteryPackPoolEntry['kind'];
+                            setPoolPickKind(nk);
+                            if (nk === 'skin') setPoolPickId(effectiveSkins[0]?.id || 'ember');
+                            else if (nk === 'bg') setPoolPickId(effectiveBgs[0]?.id || 'default');
+                            else if (nk === 'dog') setPoolPickId(DOGS[1]?.id || 'golden');
+                            else setPoolPickId(effectiveItems[nk as OutfitCategory]?.[0]?.id || '');
+                          }}
+                          className="px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white"
+                        >
+                          <option value="skin">Skin</option>
+                          <option value="bg">Background</option>
+                          <option value="dog">Dog</option>
+                          {OUTFIT_CATEGORIES.map(c => (
+                            <option key={c} value={c}>{c}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="flex-1 min-w-[130px]">
+                        <label className="block text-[9px] text-slate-400 mb-0.5">Item</label>
+                        <select
+                          value={poolPickId}
+                          onChange={e => setPoolPickId(e.target.value)}
+                          className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white"
+                        >
+                          {(poolPickKind === 'skin'
+                            ? effectiveSkins.filter(s => s.id !== 'stick_white')
+                            : poolPickKind === 'bg'
+                              ? effectiveBgs.filter(b => b.id !== 'default')
+                              : poolPickKind === 'dog'
+                                ? DOGS.filter(d => d.id !== 'none')
+                                : effectiveItems[poolPickKind as OutfitCategory] || []
+                          ).map(opt => (
+                            <option key={opt.id} value={opt.id}>{opt.name}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="w-16">
+                        <label className="block text-[9px] text-slate-400 mb-0.5">Weight</label>
+                        <input
+                          type="number"
+                          min={1}
+                          value={poolPickWeight}
+                          onChange={e => setPoolPickWeight(Math.max(1, Number(e.target.value) || 1))}
+                          className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 font-num text-white"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!poolPickId}
+                        onClick={() => {
+                          if (!poolPickId) return;
+                          setPackDraft(prev => {
+                            const existingIdx = prev.entries.findIndex(
+                              e => e.kind === poolPickKind && e.id === poolPickId,
+                            );
+                            const nextEntries = [...prev.entries];
+                            if (existingIdx >= 0) {
+                              nextEntries[existingIdx] = { kind: poolPickKind, id: poolPickId, weight: poolPickWeight };
+                            } else {
+                              nextEntries.push({ kind: poolPickKind, id: poolPickId, weight: poolPickWeight });
+                            }
+                            return { ...prev, poolMode: 'custom', entries: nextEntries };
+                          });
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold cursor-pointer"
+                      >
+                        + Add Drop
+                      </button>
+                    </div>
+
+                    <div className="max-h-40 overflow-y-auto game-scroll space-y-1.5 pr-1">
+                      {packDraft.entries.length === 0 ? (
+                        <div className="text-center py-4 text-[11px] text-slate-400">
+                          No curated drop items added yet — add items above or use &ldquo;All Catalog Items&rdquo;.
+                        </div>
+                      ) : (
+                        packDraft.entries.map((entry, idx) => {
+                          const totalW = Math.max(
+                            1,
+                            packDraft.entries.reduce((acc, e) => acc + Math.max(1, Number(e.weight) || 1), 0),
+                          );
+                          const pct = (((Math.max(1, Number(entry.weight) || 1)) / totalW) * 100).toFixed(1);
+                          const displayName =
+                            entry.kind === 'skin'
+                              ? effectiveSkins.find(s => s.id === entry.id)?.name || entry.id
+                              : entry.kind === 'bg'
+                                ? effectiveBgs.find(b => b.id === entry.id)?.name || entry.id
+                                : entry.kind === 'dog'
+                                  ? DOGS.find(d => d.id === entry.id)?.name || entry.id
+                                  : effectiveItems[entry.kind as OutfitCategory]?.find(i => i.id === entry.id)?.name ||
+                                    entry.id;
+                          return (
+                            <div
+                              key={`${entry.kind}:${entry.id}`}
+                              className="rounded-lg bg-slate-950 border border-white/10 px-2.5 py-1.5 flex items-center justify-between gap-2"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                {renderCatalogThumb(entry.kind, entry.id, 26)}
+                                <div className="min-w-0">
+                                  <div className="font-bold text-white truncate">{displayName}</div>
+                                  <div className="text-[10px] text-slate-400 uppercase">{entry.kind} · {pct}%</div>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <input
+                                  type="number"
+                                  min={1}
+                                  value={entry.weight}
+                                  onChange={e => {
+                                    const w = Math.max(1, Number(e.target.value) || 1);
+                                    setPackDraft(prev => {
+                                      const next = [...prev.entries];
+                                      next[idx] = { ...entry, weight: w };
+                                      return { ...prev, entries: next };
+                                    });
+                                  }}
+                                  className="w-14 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 font-num text-white text-center"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPackDraft(prev => ({
+                                      ...prev,
+                                      entries: prev.entries.filter((_, i) => i !== idx),
+                                    }))
+                                  }
+                                  className="p-1 rounded bg-rose-700 hover:bg-rose-600 text-white cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={packSaving || !adminToken || !packDraft.name.trim()}
+                    onClick={async () => {
+                      if (!adminToken || !packDraft.name.trim()) return;
+                      setPackSaving(true);
+                      try {
+                        const r = await apiFetch<{
+                          pack: MysteryPackDef;
+                          packs: MysteryPackDef[];
+                          catalog?: CatalogSyncPayload;
+                        }>('/api/admin/mystery-packs', {
+                          method: 'POST',
+                          token: adminToken,
+                          body: { pack: packDraft },
+                        });
+                        if (r.packs) {
+                          setMysteryPacksList(r.packs.map(p => ({ ...p, entries: [...(p.entries || [])] })));
+                        }
+                        if (r.pack) setPackDraft({ ...r.pack, entries: [...(r.pack.entries || [])] });
+                        if (r.catalog) applyCatalogState(r.catalog);
+                        sound.buy();
+                        flash(`Saved Mystery Pack "${packDraft.name}" (${packDraft.category})!`);
+                      } catch (err) {
+                        flash(err instanceof Error ? err.message : 'Failed to save Mystery Pack');
+                      } finally {
+                        setPackSaving(false);
+                      }
+                    }}
+                    className="w-full py-2.5 rounded-xl bg-gradient-to-r from-purple-500 to-indigo-500 text-white font-display font-black text-xs cursor-pointer disabled:opacity-50"
+                  >
+                    {packSaving ? 'Saving Mystery Pack...' : 'Save Mystery Pack & Sync Live'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* 3. BLACKLISTED ITEMS (NO-TRADE / NO-OFFER LOCK) */}
+            <div className="bg-white/15 backdrop-blur-sm border border-rose-400/50 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display text-lg font-bold text-rose-300 flex items-center gap-2">
+                    <Lock className="w-5 h-5" />
+                    <span>Blacklisted Items — Trade &amp; Offer Lock ({blacklistIds.length})</span>
+                  </h3>
+                  <p className="text-[11px] text-white/80">
+                    Blacklisted items (e.g. Team Skins, Founder rewards, exclusive items) cannot be offered in Direct Trades, Marketplace offers, CoinFlip, or Wagers.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <input
+                    type="text"
+                    value={blacklistSearch}
+                    onChange={e => setBlacklistSearch(e.target.value)}
+                    placeholder="Search item or skin..."
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-white/20 text-white"
+                  />
+                  <select
+                    value={blacklistKindFilter}
+                    onChange={e => setBlacklistKindFilter(e.target.value as typeof blacklistKindFilter)}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-white/20 text-white uppercase"
+                  >
+                    <option value="all">All Categories</option>
+                    <option value="skin">Skins</option>
+                    <option value="pack">Mystery Packs</option>
+                    <option value="bg">Backgrounds</option>
+                    <option value="dog">Dogs</option>
+                    {OUTFIT_CATEGORIES.map(c => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                  <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-950/80 border border-white/20 font-bold cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={blacklistOnly}
+                      onChange={e => setBlacklistOnly(e.target.checked)}
+                    />
+                    <span>Blacklisted Only</span>
+                  </label>
+                </div>
+              </div>
+
+              {(() => {
+                const blSet = new Set(blacklistIds);
+                const allBlacklistCandidates: Array<{ kind: TradeItemRef['kind']; id: string; name: string; tag?: string }> = [
+                  ...effectiveSkins.map(s => ({
+                    kind: 'skin' as const,
+                    id: s.id,
+                    name: s.name,
+                    tag: s.id.startsWith('team_') ? 'TEAM' : s.notForSale ? 'EXCL' : undefined,
+                  })),
+                  ...mysteryPacksList.map(p => ({
+                    kind: 'pack' as const,
+                    id: p.id,
+                    name: `${p.name} (${p.category})`,
+                    tag: p.notForSale ? 'EXCL' : undefined,
+                  })),
+                  ...effectiveBgs.map(b => ({
+                    kind: 'bg' as const,
+                    id: b.id,
+                    name: b.name,
+                    tag: b.notForSale ? 'EXCL' : undefined,
+                  })),
+                  ...DOGS.filter(d => d.id !== 'none').map(d => ({
+                    kind: 'dog' as const,
+                    id: d.id,
+                    name: d.name,
+                  })),
+                  ...OUTFIT_CATEGORIES.flatMap(cat =>
+                    effectiveItems[cat].map(it => ({
+                      kind: cat as TradeItemRef['kind'],
+                      id: it.id,
+                      name: it.name,
+                      tag: it.notForSale ? 'EXCL' : undefined,
+                    })),
+                  ),
+                ];
+
+                const filtered = allBlacklistCandidates.filter(item => {
+                  if (blacklistKindFilter !== 'all' && item.kind !== blacklistKindFilter) return false;
+                  const key = `${item.kind}:${item.id}`;
+                  if (blacklistOnly && !blSet.has(key)) return false;
+                  const q = blacklistSearch.trim().toLowerCase();
+                  if (q && !item.name.toLowerCase().includes(q) && !item.id.toLowerCase().includes(q)) return false;
+                  return true;
+                });
+
+                return (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-80 overflow-y-auto game-scroll pr-1">
+                    {filtered.map(item => {
+                      const key = `${item.kind}:${item.id}`;
+                      const isBlocked = blSet.has(key);
+                      const isBusy = blacklistBusyKey === key;
+                      return (
+                        <div
+                          key={key}
+                          className={`flex items-center justify-between gap-2 rounded-xl p-2 border text-xs ${
+                            isBlocked
+                              ? 'bg-rose-950/65 border-rose-400/75'
+                              : 'bg-slate-950/75 border-white/15'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            {renderCatalogThumb(item.kind, item.id, 32)}
+                            <div className="min-w-0">
+                              <div className="font-bold text-white truncate flex items-center gap-1">
+                                <span className="truncate">{item.name}</span>
+                                {item.tag && (
+                                  <span className="px-1 rounded bg-amber-500/30 text-amber-200 text-[9px] font-black shrink-0">
+                                    {item.tag}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-400 truncate uppercase">
+                                {item.kind} · {item.id}
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={isBusy || !adminToken}
+                            onClick={async () => {
+                              if (!adminToken) return;
+                              setBlacklistBusyKey(key);
+                              try {
+                                const r = await apiFetch<{
+                                  blacklistedTradeIds: string[];
+                                  catalog?: CatalogSyncPayload;
+                                }>('/api/admin/blacklist', {
+                                  method: 'POST',
+                                  token: adminToken,
+                                  body: { kind: item.kind, id: item.id, blacklisted: !isBlocked },
+                                });
+                                if (Array.isArray(r.blacklistedTradeIds)) setBlacklistIds(r.blacklistedTradeIds);
+                                if (r.catalog) applyCatalogState(r.catalog);
+                                sound.click();
+                                flash(
+                                  !isBlocked
+                                    ? `Blacklisted "${item.name}" from offers & trades.`
+                                    : `Removed "${item.name}" from trade blacklist.`,
+                                );
+                              } catch (err) {
+                                flash(err instanceof Error ? err.message : 'Failed to update blacklist');
+                              } finally {
+                                setBlacklistBusyKey(null);
+                              }
+                            }}
+                            className={`px-2.5 py-1 rounded-lg font-bold text-[11px] shrink-0 cursor-pointer disabled:opacity-50 ${
+                              isBlocked
+                                ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                                : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                            }`}
+                          >
+                            {isBlocked ? 'Blocked 🔒' : 'Allow'}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </div>
           </div>
         )}
@@ -4426,27 +5453,27 @@ export function AdminPanel({
               </div>
             </div>
 
-            {/* PAYPAL CHECKOUT & PREM SHOP ITEMS MANAGER */}
+            {/* STRIPE CHECKOUT & PREM SHOP ITEMS MANAGER */}
             <div className="md:col-span-2 grid grid-cols-1 lg:grid-cols-12 gap-4">
-              <div className="lg:col-span-5 bg-white/15 backdrop-blur-sm border border-sky-400/50 rounded-2xl p-4 space-y-3">
+              <div className="lg:col-span-5 bg-white/15 backdrop-blur-sm border border-indigo-400/50 rounded-2xl p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="font-display text-lg font-bold text-sky-300 flex items-center gap-2">
+                  <h3 className="font-display text-lg font-bold text-indigo-300 flex items-center gap-2">
                     <Store className="w-5 h-5" />
-                    <span>PayPal &amp; Prem Shop Settings</span>
+                    <span>Stripe &amp; Prem Shop Settings</span>
                   </h3>
                   <span
                     className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
-                      paypalConfig.secretConfigured
+                      stripeConfig.secretConfigured
                         ? 'bg-emerald-500 text-slate-950'
                         : 'bg-amber-400 text-slate-950'
                     }`}
                   >
-                    {paypalConfig.secretConfigured ? 'Secret Set' : 'Sandbox Demo'}
+                    {stripeConfig.secretConfigured ? 'Secret Set' : 'Test Demo'}
                   </span>
                 </div>
                 <p className="text-[11px] text-white/85 leading-relaxed">
-                  Public settings are saved in Supabase <code className="text-sky-300">game_kv</code>. Add{' '}
-                  <code className="text-amber-300 font-bold">PAYPAL_CLIENT_SECRET</code> in your server{' '}
+                  Public settings are saved in Supabase <code className="text-indigo-300">game_kv</code>. Add{' '}
+                  <code className="text-amber-300 font-bold">STRIPE_SECRET_KEY</code> in your server{' '}
                   <strong className="text-amber-200">Environment Variables / Secrets</strong> (AI Studio Settings → Secrets or <code className="text-amber-300">.env</code>),{' '}
                   <strong>never</strong> in Supabase.
                 </p>
@@ -4455,22 +5482,22 @@ export function AdminPanel({
                   <label className="flex items-center gap-2 font-bold cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={paypalConfig.enabled}
-                      onChange={e => setPaypalConfig({ ...paypalConfig, enabled: e.target.checked })}
+                      checked={stripeConfig.enabled}
+                      onChange={e => setStripeConfig({ ...stripeConfig, enabled: e.target.checked })}
                     />
-                    <span>Enable Prem Shop PayPal Checkout</span>
+                    <span>Enable Prem Shop Stripe Checkout</span>
                   </label>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="block text-[11px] text-white/80 mb-1">PayPal Mode</label>
+                      <label className="block text-[11px] text-white/80 mb-1">Stripe Mode</label>
                       <select
-                        value={paypalConfig.mode}
+                        value={stripeConfig.mode}
                         onChange={e =>
-                          setPaypalConfig({ ...paypalConfig, mode: e.target.value === 'live' ? 'live' : 'sandbox' })
+                          setStripeConfig({ ...stripeConfig, mode: e.target.value === 'live' ? 'live' : 'test' })
                         }
                         className="w-full px-2.5 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white font-bold"
                       >
-                        <option value="sandbox">Sandbox</option>
+                        <option value="test">Test Mode</option>
                         <option value="live">Live Production</option>
                       </select>
                     </div>
@@ -4478,8 +5505,8 @@ export function AdminPanel({
                       <label className="block text-[11px] text-white/80 mb-1">Currency</label>
                       <input
                         type="text"
-                        value={paypalConfig.currency}
-                        onChange={e => setPaypalConfig({ ...paypalConfig, currency: e.target.value.toUpperCase() })}
+                        value={stripeConfig.currency}
+                        onChange={e => setStripeConfig({ ...stripeConfig, currency: e.target.value.toUpperCase() })}
                         className="w-full px-2.5 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white font-bold"
                       />
                     </div>
@@ -4488,18 +5515,18 @@ export function AdminPanel({
                     <label className="block text-[11px] text-white/80 mb-1">Merchant Label</label>
                     <input
                       type="text"
-                      value={paypalConfig.merchantLabel}
-                      onChange={e => setPaypalConfig({ ...paypalConfig, merchantLabel: e.target.value })}
+                      value={stripeConfig.merchantLabel}
+                      onChange={e => setStripeConfig({ ...stripeConfig, merchantLabel: e.target.value })}
                       className="w-full px-2.5 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] text-white/80 mb-1">PayPal Client ID (Public)</label>
+                    <label className="block text-[11px] text-white/80 mb-1">Stripe Publishable Key (Public)</label>
                     <input
                       type="text"
-                      value={paypalConfig.clientId}
-                      placeholder="Optional — leave blank for Sandbox Demo checkout"
-                      onChange={e => setPaypalConfig({ ...paypalConfig, clientId: e.target.value })}
+                      value={stripeConfig.publishableKey}
+                      placeholder="pk_test_... or pk_live_..."
+                      onChange={e => setStripeConfig({ ...stripeConfig, publishableKey: e.target.value })}
                       className="w-full px-2.5 py-2 rounded-lg bg-slate-950/80 border border-white/20 text-white font-mono text-[11px]"
                     />
                   </div>
@@ -4508,21 +5535,21 @@ export function AdminPanel({
                     onClick={async () => {
                       if (!adminToken) return;
                       try {
-                        const r = await apiFetch<{ config: PayPalPublicConfig }>('/api/admin/paypal/config', {
+                        const r = await apiFetch<{ config: StripePublicConfig }>('/api/admin/stripe/config', {
                           method: 'POST',
                           token: adminToken,
-                          body: paypalConfig,
+                          body: stripeConfig,
                         });
-                        if (r.config) setPaypalConfig(r.config);
+                        if (r.config) setStripeConfig(r.config);
                         sound.buy();
-                        flash('PayPal config saved to Supabase!');
+                        flash('Stripe config saved to Supabase!');
                       } catch (err) {
-                        flash(err instanceof Error ? err.message : 'Failed to save PayPal config');
+                        flash(err instanceof Error ? err.message : 'Failed to save Stripe config');
                       }
                     }}
-                    className="w-full py-2 rounded-xl bg-[#0070ba] hover:bg-[#005ea6] text-white font-display font-bold text-xs cursor-pointer"
+                    className="w-full py-2 rounded-xl bg-[#635bff] hover:bg-[#5249e8] text-white font-display font-bold text-xs cursor-pointer"
                   >
-                    Save PayPal Config
+                    Save Stripe Config
                   </button>
                 </div>
               </div>
@@ -4709,526 +5736,24 @@ export function AdminPanel({
               </div>
             </div>
 
-            {/* DAILY LUCKY SPIN WHEEL & MYSTERY PACK POOL EDITORS */}
-            <div className="md:col-span-2 grid grid-cols-1 lg:grid-cols-12 gap-4">
-              {/* DAILY LUCKY SPIN EDITOR */}
-              <div className="lg:col-span-6 bg-white/15 backdrop-blur-sm border border-amber-400/50 rounded-2xl p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="font-display text-lg font-bold text-amber-300 flex items-center gap-2">
-                      <Sparkles className="w-5 h-5" />
-                      <span>Daily Lucky Spin Wheel ({wheelDraft.length} Slices)</span>
-                    </h3>
-                    <p className="text-[11px] text-white/80">
-                      Edit prizes, colors, drop weights &amp; Mystery Pack/Rare Skin slices (syncs live to 24h &amp; Casino Wheels).
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setWheelDraft(prev => [
-                          ...prev,
-                          {
-                            id: `seg_${Date.now()}`,
-                            label: '+150 🪙',
-                            weight: 10,
-                            color: '#f59e0b',
-                            gold: 150,
-                            blue: 0,
-                            xp: 50,
-                            randomItem: false,
-                            randomPremium: false,
-                          },
-                        ])
-                      }
-                      className="px-2.5 py-1 rounded-lg bg-emerald-500 text-slate-950 text-xs font-extrabold cursor-pointer"
-                    >
-                      + Slice
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setWheelDraft(WHEEL_SEGMENTS.map(s => ({ ...s })))}
-                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold cursor-pointer"
-                    >
-                      Reset
-                    </button>
-                  </div>
-                </div>
-
-                <div className="max-h-80 overflow-y-auto game-scroll space-y-2 pr-1">
-                  {wheelDraft.map((seg, idx) => {
-                    const totalWeight = Math.max(
-                      1,
-                      wheelDraft.reduce((acc, s) => acc + Math.max(1, Number(s.weight) || 1), 0),
-                    );
-                    const pct = (((Math.max(1, Number(seg.weight) || 1)) / totalWeight) * 100).toFixed(1);
-                    const specialMode = seg.randomPremium ? 'rare_skin' : seg.randomItem ? 'pack' : 'none';
-                    return (
-                      <div
-                        key={seg.id || idx}
-                        className="rounded-xl bg-slate-950/80 border border-white/15 p-2.5 space-y-2 text-xs"
-                      >
-                        <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            type="color"
-                            value={seg.color || '#f59e0b'}
-                            onChange={e => {
-                              const next = [...wheelDraft];
-                              next[idx] = { ...seg, color: e.target.value };
-                              setWheelDraft(next);
-                            }}
-                            className="w-8 h-7 rounded cursor-pointer bg-transparent border-0"
-                            title="Slice color"
-                          />
-                          <input
-                            type="text"
-                            value={seg.label}
-                            placeholder="Label"
-                            onChange={e => {
-                              const next = [...wheelDraft];
-                              next[idx] = { ...seg, label: e.target.value };
-                              setWheelDraft(next);
-                            }}
-                            className="flex-1 min-w-[110px] px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white font-bold"
-                          />
-                          <span className="px-1.5 py-0.5 rounded bg-amber-400/20 text-amber-300 font-num text-[10px] font-bold">
-                            {pct}%
-                          </span>
-                          <button
-                            type="button"
-                            disabled={wheelDraft.length <= 2}
-                            onClick={() => setWheelDraft(prev => prev.filter((_, i) => i !== idx))}
-                            className="p-1 rounded bg-rose-700 hover:bg-rose-600 disabled:opacity-35 text-white cursor-pointer"
-                            title="Delete slice"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-
-                        <div className="grid grid-cols-5 gap-1.5 items-end">
-                          <div>
-                            <label className="block text-[9px] text-slate-400">Weight</label>
-                            <input
-                              type="number"
-                              min={1}
-                              value={seg.weight}
-                              onChange={e => {
-                                const next = [...wheelDraft];
-                                next[idx] = { ...seg, weight: Math.max(1, Number(e.target.value) || 1) };
-                                setWheelDraft(next);
-                              }}
-                              className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[9px] text-amber-300">Gold 🪙</label>
-                            <input
-                              type="number"
-                              min={0}
-                              value={seg.gold}
-                              onChange={e => {
-                                const next = [...wheelDraft];
-                                next[idx] = { ...seg, gold: Math.max(0, Number(e.target.value) || 0) };
-                                setWheelDraft(next);
-                              }}
-                              className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[9px] text-sky-300">Blue 💎</label>
-                            <input
-                              type="number"
-                              min={0}
-                              value={seg.blue}
-                              onChange={e => {
-                                const next = [...wheelDraft];
-                                next[idx] = { ...seg, blue: Math.max(0, Number(e.target.value) || 0) };
-                                setWheelDraft(next);
-                              }}
-                              className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[9px] text-emerald-300">XP</label>
-                            <input
-                              type="number"
-                              min={0}
-                              value={seg.xp}
-                              onChange={e => {
-                                const next = [...wheelDraft];
-                                next[idx] = { ...seg, xp: Math.max(0, Number(e.target.value) || 0) };
-                                setWheelDraft(next);
-                              }}
-                              className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[9px] text-purple-300">Bonus Reward</label>
-                            <select
-                              value={specialMode}
-                              onChange={e => {
-                                const v = e.target.value;
-                                const next = [...wheelDraft];
-                                next[idx] = {
-                                  ...seg,
-                                  randomItem: v === 'pack',
-                                  randomPremium: v === 'rare_skin',
-                                };
-                                setWheelDraft(next);
-                              }}
-                              className="w-full px-1 py-1 rounded bg-slate-900 border border-slate-700 text-white text-[11px]"
-                            >
-                              <option value="none">None</option>
-                              <option value="pack">+1 Pack</option>
-                              <option value="rare_skin">Rare Skin</option>
-                            </select>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <button
-                  type="button"
-                  disabled={wheelSaving || !adminToken}
-                  onClick={async () => {
-                    if (!adminToken) return;
-                    setWheelSaving(true);
-                    try {
-                      const r = await apiFetch<{ segments: WheelSegmentDef[]; catalog?: CatalogSyncPayload }>(
-                        '/api/admin/lucky-spin/config',
-                        {
-                          method: 'POST',
-                          token: adminToken,
-                          body: { segments: wheelDraft },
-                        },
-                      );
-                      if (r.segments) setWheelDraft(r.segments.map(s => ({ ...s })));
-                      if (r.catalog) applyCatalogState(r.catalog);
-                      sound.buy();
-                      flash('Daily Lucky Spin wheel updated live!');
-                    } catch (err) {
-                      flash(err instanceof Error ? err.message : 'Failed to save wheel config');
-                    } finally {
-                      setWheelSaving(false);
-                    }
-                  }}
-                  className="w-full py-2 rounded-xl bg-gradient-to-r from-amber-400 to-orange-500 text-slate-950 font-display font-black text-xs cursor-pointer disabled:opacity-50"
-                >
-                  {wheelSaving ? 'Saving...' : 'Save Lucky Spin Wheel'}
-                </button>
+            {/* QUICK LINK TO LUCKY SPIN, MYSTERY PACKS & BLACKLIST STUDIO */}
+            <div className="md:col-span-2 bg-white/15 backdrop-blur-sm border border-purple-400/50 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display text-lg font-bold text-amber-300 flex items-center gap-2">
+                  <Sparkles className="w-5 h-5" />
+                  <span>Daily Lucky Spin · Multi-Category Mystery Packs · Blacklisted Items</span>
+                </h3>
+                <p className="text-xs text-white/80">
+                  Moved into its dedicated management tab for faster editing across all 5 Mystery Pack tiers, wheel slices, and trade locks.
+                </p>
               </div>
-
-              {/* MYSTERY PACK CONTENTS POOL EDITOR */}
-              <div className="lg:col-span-6 bg-white/15 backdrop-blur-sm border border-purple-400/50 rounded-2xl p-4 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <img
-                      src={MYSTERY_PACK_IMAGE_URL}
-                      alt="Mystery Pack"
-                      className="w-10 h-10 rounded-xl border border-amber-300 object-cover shrink-0"
-                    />
-                    <div className="min-w-0">
-                      <h3 className="font-display text-lg font-bold text-purple-200 truncate">
-                        Mystery Pack Contents Editor
-                      </h3>
-                      <p className="text-[11px] text-white/80 truncate">
-                        Choose which items can drop from Mystery Packs + bonus Coins/PowerUps.
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPackPoolDraft({
-                        ...DEFAULT_MYSTERY_PACK_POOL,
-                        entries: [...DEFAULT_MYSTERY_PACK_POOL.entries],
-                      })
-                    }
-                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold cursor-pointer shrink-0"
-                  >
-                    Reset
-                  </button>
-                </div>
-
-                {/* Drop Mode + Bonus Controls */}
-                <div className="rounded-xl bg-slate-950/75 border border-white/15 p-2.5 space-y-2 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-bold text-purple-200">Drop Mode:</span>
-                    <div className="flex gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setPackPoolDraft(prev => ({ ...prev, mode: 'all' }))}
-                        className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
-                          packPoolDraft.mode === 'all' ? 'bg-amber-400 text-slate-950' : 'bg-slate-800 text-slate-300'
-                        }`}
-                      >
-                        All Catalog Items
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPackPoolDraft(prev => ({ ...prev, mode: 'custom' }))}
-                        className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer ${
-                          packPoolDraft.mode === 'custom' ? 'bg-purple-500 text-white' : 'bg-slate-800 text-slate-300'
-                        }`}
-                      >
-                        Curated Custom Pool ({packPoolDraft.entries.length})
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 items-end">
-                    <label className="flex items-center gap-1.5 font-bold cursor-pointer col-span-2 sm:col-span-1">
-                      <input
-                        type="checkbox"
-                        checked={packPoolDraft.bonusPowerup !== false}
-                        onChange={e => setPackPoolDraft(prev => ({ ...prev, bonusPowerup: e.target.checked }))}
-                      />
-                      <span className="text-[11px]">+PowerUp</span>
-                    </label>
-                    <div>
-                      <label className="block text-[9px] text-amber-300">Min Gold</label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={packPoolDraft.bonusGoldMin ?? 0}
-                        onChange={e =>
-                          setPackPoolDraft(prev => ({ ...prev, bonusGoldMin: Math.max(0, Number(e.target.value) || 0) }))
-                        }
-                        className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[9px] text-amber-300">Max Gold</label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={packPoolDraft.bonusGoldMax ?? 0}
-                        onChange={e =>
-                          setPackPoolDraft(prev => ({ ...prev, bonusGoldMax: Math.max(0, Number(e.target.value) || 0) }))
-                        }
-                        className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[9px] text-sky-300">Blue %</label>
-                      <input
-                        type="number"
-                        min={0}
-                        max={100}
-                        value={packPoolDraft.bonusBlueChance ?? 0}
-                        onChange={e =>
-                          setPackPoolDraft(prev => ({
-                            ...prev,
-                            bonusBlueChance: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
-                          }))
-                        }
-                        className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[9px] text-sky-300">Blue Amt</label>
-                      <input
-                        type="number"
-                        min={0}
-                        value={packPoolDraft.bonusBlueAmount ?? 0}
-                        onChange={e =>
-                          setPackPoolDraft(prev => ({
-                            ...prev,
-                            bonusBlueAmount: Math.max(0, Number(e.target.value) || 0),
-                          }))
-                        }
-                        className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Add Item to Custom Pool */}
-                <div className="rounded-xl bg-slate-950/75 border border-white/15 p-2.5 flex flex-wrap items-end gap-2 text-xs">
-                  <div>
-                    <label className="block text-[9px] text-slate-400 mb-0.5">Category</label>
-                    <select
-                      value={poolPickKind}
-                      onChange={e => {
-                        const nk = e.target.value as MysteryPackPoolEntry['kind'];
-                        setPoolPickKind(nk);
-                        if (nk === 'skin') setPoolPickId(effectiveSkins[0]?.id || 'ember');
-                        else if (nk === 'bg') setPoolPickId(effectiveBgs[0]?.id || 'default');
-                        else if (nk === 'dog') setPoolPickId(DOGS[1]?.id || 'golden');
-                        else setPoolPickId(effectiveItems[nk as OutfitCategory]?.[0]?.id || '');
-                      }}
-                      className="px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white"
-                    >
-                      <option value="skin">Skin</option>
-                      <option value="bg">Background</option>
-                      <option value="dog">Dog</option>
-                      {OUTFIT_CATEGORIES.map(c => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="flex-1 min-w-[130px]">
-                    <label className="block text-[9px] text-slate-400 mb-0.5">Item</label>
-                    <select
-                      value={poolPickId}
-                      onChange={e => setPoolPickId(e.target.value)}
-                      className="w-full px-2 py-1 rounded bg-slate-900 border border-slate-700 text-white"
-                    >
-                      {(poolPickKind === 'skin'
-                        ? effectiveSkins.filter(s => s.id !== 'stick_white')
-                        : poolPickKind === 'bg'
-                          ? effectiveBgs.filter(b => b.id !== 'default')
-                          : poolPickKind === 'dog'
-                            ? DOGS.filter(d => d.id !== 'none')
-                            : effectiveItems[poolPickKind as OutfitCategory] || []
-                      ).map(opt => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="w-16">
-                    <label className="block text-[9px] text-slate-400 mb-0.5">Weight</label>
-                    <input
-                      type="number"
-                      min={1}
-                      value={poolPickWeight}
-                      onChange={e => setPoolPickWeight(Math.max(1, Number(e.target.value) || 1))}
-                      className="w-full px-2 py-1 rounded bg-slate-900 border border-slate-700 font-num text-white"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    disabled={!poolPickId}
-                    onClick={() => {
-                      if (!poolPickId) return;
-                      setPackPoolDraft(prev => {
-                        const existingIdx = prev.entries.findIndex(
-                          e => e.kind === poolPickKind && e.id === poolPickId,
-                        );
-                        const nextEntries = [...prev.entries];
-                        if (existingIdx >= 0) {
-                          nextEntries[existingIdx] = { kind: poolPickKind, id: poolPickId, weight: poolPickWeight };
-                        } else {
-                          nextEntries.push({ kind: poolPickKind, id: poolPickId, weight: poolPickWeight });
-                        }
-                        return { ...prev, mode: 'custom', entries: nextEntries };
-                      });
-                    }}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold cursor-pointer"
-                  >
-                    + Add Drop
-                  </button>
-                </div>
-
-                {/* Pool Items List */}
-                <div className="max-h-44 overflow-y-auto game-scroll space-y-1.5 pr-1">
-                  {packPoolDraft.entries.length === 0 ? (
-                    <div className="text-center py-6 text-xs text-white/60">
-                      No custom pool entries yet — add items above or leave Mode on &ldquo;All Catalog Items&rdquo;.
-                    </div>
-                  ) : (
-                    packPoolDraft.entries.map((entry, idx) => {
-                      const totalW = Math.max(
-                        1,
-                        packPoolDraft.entries.reduce((acc, e) => acc + Math.max(1, Number(e.weight) || 1), 0),
-                      );
-                      const pct = (((Math.max(1, Number(entry.weight) || 1)) / totalW) * 100).toFixed(1);
-                      const displayName =
-                        entry.kind === 'skin'
-                          ? effectiveSkins.find(s => s.id === entry.id)?.name || entry.id
-                          : entry.kind === 'bg'
-                            ? effectiveBgs.find(b => b.id === entry.id)?.name || entry.id
-                            : entry.kind === 'dog'
-                              ? DOGS.find(d => d.id === entry.id)?.name || entry.id
-                              : effectiveItems[entry.kind as OutfitCategory]?.find(i => i.id === entry.id)?.name ||
-                                entry.id;
-                      return (
-                        <div
-                          key={`${entry.kind}:${entry.id}`}
-                          className="rounded-xl bg-slate-950/80 border border-white/15 px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs"
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            {renderCatalogThumb(entry.kind, entry.id, 28)}
-                            <div className="min-w-0">
-                              <div className="font-bold text-white truncate">{displayName}</div>
-                              <div className="text-[10px] text-slate-400 uppercase">
-                                {entry.kind} · {pct}% chance
-                              </div>
-                            </div>
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <input
-                              type="number"
-                              min={1}
-                              value={entry.weight}
-                              onChange={e => {
-                                const w = Math.max(1, Number(e.target.value) || 1);
-                                setPackPoolDraft(prev => {
-                                  const next = [...prev.entries];
-                                  next[idx] = { ...entry, weight: w };
-                                  return { ...prev, entries: next };
-                                });
-                              }}
-                              className="w-14 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 font-num text-white text-center"
-                            />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setPackPoolDraft(prev => ({
-                                  ...prev,
-                                  entries: prev.entries.filter((_, i) => i !== idx),
-                                }))
-                              }
-                              className="p-1 rounded bg-rose-700 hover:bg-rose-600 text-white cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  disabled={packPoolSaving || !adminToken}
-                  onClick={async () => {
-                    if (!adminToken) return;
-                    setPackPoolSaving(true);
-                    try {
-                      const r = await apiFetch<{ pool: MysteryPackPoolConfig; catalog?: CatalogSyncPayload }>(
-                        '/api/admin/mystery-pack/pool',
-                        {
-                          method: 'POST',
-                          token: adminToken,
-                          body: { pool: packPoolDraft },
-                        },
-                      );
-                      if (r.pool) {
-                        setPackPoolDraft({ ...r.pool, entries: [...(r.pool.entries || [])] });
-                      }
-                      if (r.catalog) applyCatalogState(r.catalog);
-                      sound.buy();
-                      flash('Mystery Pack drop pool saved!');
-                    } catch (err) {
-                      flash(err instanceof Error ? err.message : 'Failed to save Mystery Pack pool');
-                    } finally {
-                      setPackPoolSaving(false);
-                    }
-                  }}
-                  className="w-full py-2 rounded-xl bg-gradient-to-r from-purple-500 to-indigo-500 text-white font-display font-black text-xs cursor-pointer disabled:opacity-50"
-                >
-                  {packPoolSaving ? 'Saving...' : 'Save Mystery Pack Pool'}
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={() => setTab('spin-packs')}
+                className="px-4 py-2 rounded-xl bg-gradient-to-r from-amber-400 to-purple-500 text-slate-950 font-display font-black text-xs cursor-pointer shadow"
+              >
+                Open Spin, Packs &amp; Blacklist Studio →
+              </button>
             </div>
 
             {/* ADMIN SECURITY: SUPABASE-MANAGED PASSWORD & AUDIT LOG */}
@@ -5634,7 +6159,7 @@ export function AdminPanel({
                   onClick={() => {
                     const nk = catOpt.id;
                     setGrantKind(nk);
-                    if (nk === 'pack') setGrantItemId('mystery_pack');
+                    if (nk === 'pack') setGrantItemId(getEffectiveMysteryPacks(false)[0]?.id || 'mystery_pack_normal');
                     else if (nk === 'skin') setGrantItemId(effectiveSkins[0]?.id || SKINS[0]?.id || 'ember');
                     else if (nk === 'bg') setGrantItemId(effectiveBgs[0]?.id || 'default');
                     else if (nk === 'dog') setGrantItemId(DOGS[1]?.id || DOGS[0]?.id || 'none');
@@ -5658,7 +6183,7 @@ export function AdminPanel({
                 const meta = getRarityMeta(o.rarity);
                 const ownedQty =
                   grantKind === 'pack'
-                    ? grantTarget.packs || 0
+                    ? grantTarget.itemCounts?.[`pack:${normalizeMysteryPackId(o.id)}`] ?? 0
                     : grantTarget.itemCounts?.[`${grantKind}:${o.id}`] ??
                       (grantKind === 'skin'
                         ? grantTarget.ownedSkins.filter(x => x === o.id).length
@@ -5813,18 +6338,28 @@ export function AdminPanel({
 
               <div>
                 <div className="font-bold text-slate-400 mb-1">Mystery Packs ({grantTarget.packs || 0})</div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setGrantKind('pack');
-                    setGrantItemId('mystery_pack');
-                  }}
-                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-amber-400/40 hover:border-amber-300 cursor-pointer"
-                >
-                  {renderCatalogThumb('pack', 'mystery_pack', 22)}
-                  <span className="font-bold text-amber-300">Mystery Pack</span>
-                  <span className="font-num text-white">×{grantTarget.packs || 0}</span>
-                </button>
+                <div className="flex flex-wrap gap-1.5">
+                  {getEffectiveMysteryPacks(false).map(pDef => {
+                    const pQty = grantTarget.itemCounts?.[`pack:${pDef.id}`] || 0;
+                    if (pQty <= 0) return null;
+                    return (
+                      <button
+                        key={pDef.id}
+                        type="button"
+                        onClick={() => {
+                          setGrantKind('pack');
+                          setGrantItemId(pDef.id);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-amber-400/40 hover:border-amber-300 cursor-pointer"
+                      >
+                        {renderCatalogThumb('pack', pDef.id, 22)}
+                        <span className="font-bold text-amber-300">{pDef.name}</span>
+                        <span className="font-num text-white">×{pQty}</span>
+                      </button>
+                    );
+                  })}
+                  {(grantTarget.packs || 0) === 0 && <span className="text-slate-500">None</span>}
+                </div>
               </div>
             </div>
           </div>

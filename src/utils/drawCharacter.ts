@@ -461,7 +461,8 @@ export function drawRunnerCharacter(
 function drawDrinkCup(ctx: CanvasRenderingContext2D, x: number, y: number, drinkId: string, lift = 0) {
   ctx.save();
   ctx.translate(x, y);
-  ctx.rotate(-0.38 * Math.max(0, Math.min(1, lift)));
+  ctx.scale(1.25, 1.25);
+  ctx.rotate(-0.42 * Math.max(0, Math.min(1, lift)));
   if (drinkId === 'coffee') {
     // Hot Espresso cup with cream & steam
     ctx.fillStyle = '#f8fafc';
@@ -517,11 +518,11 @@ function drawDrinkCup(ctx: CanvasRenderingContext2D, x: number, y: number, drink
     ctx.fill();
     ctx.stroke();
   }
-  if (lift > 0.65) {
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+  if (lift > 0.55) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
     ctx.beginPath();
-    ctx.arc(-6, -18, 1.8, 0, Math.PI * 2);
-    ctx.arc(8, -16, 1.4, 0, Math.PI * 2);
+    ctx.arc(-7, -18, 2.1, 0, Math.PI * 2);
+    ctx.arc(8, -16, 1.8, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();

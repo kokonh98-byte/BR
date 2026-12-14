@@ -26,6 +26,7 @@ import {
   getItemDef,
   getSkinDef,
   getUserOwnedTradeableItems,
+  subscribeCatalog,
 } from '../data/catalog';
 import {
   hasAnyCommandPermission,
@@ -712,11 +713,14 @@ export function MiniGamesRoom({
     if (el) el.scrollTop = el.scrollHeight;
   }, [activeTable?.chat]);
 
+  const [catRev, setCatRev] = useState(0);
+  useEffect(() => subscribeCatalog(() => setCatRev(v => v + 1)), []);
+
   const tradeableItems = useMemo(() => {
     return getUserOwnedTradeableItems(user)
       .map(it => ({ ...it, avail: getAvailTradeableCopies(user, it) }))
       .filter(it => it.avail > 0);
-  }, [user]);
+  }, [user, catRev]);
 
   const mySideKey: 'heads' | 'tails' | null = useMemo(() => {
     if (!activeTable || !socket) return null;

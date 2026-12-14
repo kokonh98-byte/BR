@@ -21,7 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
-import { POWERUP_INFO, getEquippedBonuses, getItemCount, getUserOwnedTradeableItems } from '../data/catalog';
+import { POWERUP_INFO, getEquippedBonuses, getItemCount, getUserOwnedTradeableItems, subscribeCatalog } from '../data/catalog';
 import {
   hasAnyCommandPermission,
   isStaffRank,
@@ -355,6 +355,8 @@ export function GameCanvas({
 }: GameCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const canViewPlayerIds = isStaffRank(user.rank) || hasAnyCommandPermission(user);
+  const [, setCatRev] = useState(0);
+  useEffect(() => subscribeCatalog(() => setCatRev(v => v + 1)), []);
   const [phase, setPhase] = useState<GamePhase>(mode === 'multi' ? 'lobby' : 'countdown');
   const [countdownNum, setCountdownNum] = useState(3);
   const [hud, setHud] = useState({ score: 0, coins: 0, speedPct: 12, jumps: 0, boxjumps: 0, combo: 0 });

@@ -1,53 +1,118 @@
-import { useEffect, useState } from 'react';
-import { Award, Clock, Coins, Trophy, X } from 'lucide-react';
-import type { GlobalLeaderboardEntry } from '../types/game';
+import { useCallback, useEffect, useState } from 'react';
+import { Award, Clock, Coins, Crown, Gem, Gift, Sparkles, Trophy, X } from 'lucide-react';
+import { WEEKLY_LEADERBOARD_REWARDS } from '../data/catalog';
+import type { GlobalLeaderboardEntry, UserProfile, WeeklyCycleInfo } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
-import { SkinThumb } from './CharacterPreview';
+import { CharacterPreview } from './CharacterPreview';
 import { StaffRankBadge } from './RankBadge';
 
 interface GlobalLeaderboardModalProps {
   currentUsername: string;
+  user?: UserProfile;
+  token?: string | null;
+  onUserUpdate?: (u: UserProfile) => void;
   onClose: () => void;
 }
 
-type PeriodMode = 'all' | 'weekly';
-type SortMode = 'wins' | 'earnings' | 'times';
+type LeaderboardCategory = 'coins' | 'tc' | 'mpWins' | 'playtime';
 
-function formatTimeMs(ms: number | null): string {
-  if (!ms || ms <= 0) return '—';
-  const totalSec = ms / 1000;
-  if (totalSec < 60) return `${totalSec.toFixed(2)}s`;
-  const mins = Math.floor(totalSec / 60);
-  const rem = (totalSec % 60).toFixed(2).padStart(5, '0');
-  return `${mins}:${rem}`;
+const CATEGORY_TABS: Array<{
+  id: LeaderboardCategory;
+  label: string;
+  subtitle: string;
+  icon: typeof Coins;
+  accent: string;
+}> = [
+  {
+    id: 'coins',
+    label: 'Top 10 Coins',
+    subtitle: 'Richest Gold Coin holders',
+    icon: Coins,
+    accent: 'bg-amber-400 border-amber-200 text-slate-950',
+  },
+  {
+    id: 'tc',
+    label: 'Top 10 TC',
+    subtitle: 'Highest Trade Coins (💎) balances',
+    icon: Gem,
+    accent: 'bg-sky-400 border-sky-200 text-slate-950',
+  },
+  {
+    id: 'mpWins',
+    label: 'Top 10 MP Winners',
+    subtitle: 'Weekly Multiplayer Race Victories (7-Day Reset)',
+    icon: Award,
+    accent: 'bg-emerald-400 border-emerald-200 text-slate-950',
+  },
+  {
+    id: 'playtime',
+    label: 'Top 10 Time in Game',
+    subtitle: 'Weekly Active Playtime (7-Day Reset)',
+    icon: Clock,
+    accent: 'bg-purple-400 border-purple-200 text-slate-950',
+  },
+];
+
+function formatDurationMinutes(totalMinutes: number): string {
+  const m = Math.max(0, Math.floor(totalMinutes || 0));
+  const h = Math.floor(m / 60);
+  const rem = m % 60;
+  if (h === 0) return `${rem}m`;
+  return `${h}h ${rem}m`;
 }
 
-export function GlobalLeaderboardModal({ currentUsername, onClose }: GlobalLeaderboardModalProps) {
-  const [period, setPeriod] = useState<PeriodMode>('all');
-  const [sortBy, setSortBy] = useState<SortMode>('wins');
-  const [entries, setEntries] = useState<GlobalLeaderboardEntry[]>([]);
-  const [loading, setLoading] = useState(true);
+function formatCountdownMs(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const days = Math.floor(totalSec / 86400);
+  const hrs = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  return `${days}d ${String(hrs).padStart(2, '0')}h ${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+}
 
-  useEffect(() => {
-    let cancelled = false;
+export function GlobalLeaderboardModal({
+  currentUsername,
+  user,
+  token,
+  onUserUpdate,
+  onClose,
+}: GlobalLeaderboardModalProps) {
+  const [category, setCategory] = useState<LeaderboardCategory>('coins');
+  const [entries, setEntries] = useState<GlobalLeaderboardEntry[]>([]);
+  const [weeklyCycle, setWeeklyCycle] = useState<WeeklyCycleInfo | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [showPrizes, setShowPrizes] = useState(false);
+  const [dismissingReward, setDismissingReward] = useState(false);
+  const [nowMs, setNowMs] = useState(Date.now());
+
+  const fetchBoard = useCallback((cat: LeaderboardCategory) => {
     setLoading(true);
-    apiFetch<{ entries: GlobalLeaderboardEntry[] }>(
-      `/api/leaderboard/global?period=${period}&sortBy=${sortBy}`,
-    )
+    return apiFetch<{
+      entries: GlobalLeaderboardEntry[];
+      category: LeaderboardCategory;
+      weeklyCycle?: WeeklyCycleInfo;
+    }>(`/api/leaderboard/global?category=${cat}`)
       .then(res => {
-        if (!cancelled) setEntries(res.entries || []);
+        setEntries((res.entries || []).slice(0, 10));
+        if (res.weeklyCycle) setWeeklyCycle(res.weeklyCycle);
       })
       .catch(() => {
-        if (!cancelled) setEntries([]);
+        setEntries([]);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        setLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [period, sortBy]);
+  }, []);
+
+  useEffect(() => {
+    void fetchBoard(category);
+  }, [category, fetchBoard]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -60,178 +125,310 @@ export function GlobalLeaderboardModal({ currentUsername, onClose }: GlobalLeade
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  const handleDismissWeeklyNotice = async () => {
+    if (!token || dismissingReward) return;
+    setDismissingReward(true);
+    try {
+      const res = await apiFetch<{ user: UserProfile }>('/api/leaderboard/dismiss-reward', {
+        method: 'POST',
+        token,
+      });
+      sound.coin(true);
+      if (res?.user) onUserUpdate?.(res.user);
+    } catch {
+      // ignore
+    } finally {
+      setDismissingReward(false);
+    }
+  };
+
+  const remainingMs = weeklyCycle ? Math.max(0, weeklyCycle.endsAt - nowMs) : 0;
+  const activeTabMeta = CATEGORY_TABS.find(t => t.id === category) || CATEGORY_TABS[0];
+
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-6 select-none">
-      <div className="w-full max-w-4xl max-h-[92dvh] flex flex-col rounded-2xl bg-slate-900 border-[4px] border-amber-400 text-white shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-5 select-none">
+      <div className="w-full max-w-5xl max-h-[93dvh] flex flex-col rounded-3xl bg-slate-900 border-[4px] border-amber-400 text-white shadow-2xl overflow-hidden">
         {/* Header */}
-        <div className="bg-gradient-to-b from-slate-800 to-slate-900 border-b-2 border-slate-700 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <Trophy className="w-7 h-7 text-amber-400" />
+        <div className="bg-gradient-to-r from-slate-900 via-amber-950/40 to-slate-900 border-b-2 border-slate-700 px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-11 h-11 rounded-2xl bg-amber-400/20 border-2 border-amber-400 flex items-center justify-center shrink-0">
+              <Trophy className="w-6 h-6 text-amber-300" />
+            </div>
             <div>
-              <h2 className="font-display text-2xl font-bold text-amber-300 leading-none">
-                Global Leaderboard · Top 50
-              </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Top competitors ranked by Race Wins, Total Earnings, and Level Completion Times
-              </p>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="font-display text-xl sm:text-2xl font-bold text-amber-300 leading-none">
+                  Global Leaderboard · Top 10
+                </h2>
+                {weeklyCycle && (
+                  <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/50 text-[11px] font-num font-bold text-emerald-300">
+                    Cycle #{weeklyCycle.cycleId} · Resets in {formatCountdownMs(remainingMs)}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-300 mt-1">{activeTabMeta.subtitle}</p>
             </div>
           </div>
 
-          <button
-            onClick={() => {
-              sound.click();
-              onClose();
-            }}
-            className="arcade-btn w-9 h-9 rounded-full bg-red-600 border-2 border-slate-950 text-white flex items-center justify-center cursor-pointer"
-          >
-            <X className="w-4 h-4 stroke-[3]" />
-          </button>
-        </div>
-
-        {/* Toggle Controls: All-Time vs This Week + Metric Tabs */}
-        <div className="px-5 py-3 bg-slate-950/70 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
-          {/* Period Toggle */}
-          <div className="inline-flex rounded-xl bg-slate-800 border border-slate-700 p-1">
+          <div className="flex items-center gap-2">
             <button
               onClick={() => {
                 sound.click();
-                setPeriod('all');
+                setShowPrizes(v => !v);
               }}
-              className={`px-4 py-1.5 rounded-lg text-xs font-display font-bold cursor-pointer transition-colors ${
-                period === 'all' ? 'bg-amber-400 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
+              className={`arcade-btn px-3 py-1.5 rounded-xl border text-xs font-display font-bold flex items-center gap-1.5 cursor-pointer ${
+                showPrizes
+                  ? 'bg-amber-400 border-white text-slate-950'
+                  : 'bg-slate-800 border-amber-400/50 text-amber-300 hover:bg-slate-700'
               }`}
             >
-              All-Time
+              <Gift className="w-3.5 h-3.5" />
+              <span>{showPrizes ? 'Hide Weekly Prizes' : 'Weekly #1–#10 Prizes'}</span>
             </button>
             <button
               onClick={() => {
                 sound.click();
-                setPeriod('weekly');
+                onClose();
               }}
-              className={`px-4 py-1.5 rounded-lg text-xs font-display font-bold cursor-pointer transition-colors ${
-                period === 'weekly' ? 'bg-emerald-400 text-slate-950 shadow' : 'text-slate-300 hover:text-white'
-              }`}
+              aria-label="Close Leaderboard"
+              className="arcade-btn w-9 h-9 rounded-full bg-red-600 border-2 border-slate-950 text-white flex items-center justify-center cursor-pointer"
             >
-              This Week
+              <X className="w-4 h-4 stroke-[3]" />
             </button>
           </div>
+        </div>
 
-          {/* Sort Metric Tabs */}
-          <div className="flex flex-wrap items-center gap-2">
-            {([
-              { id: 'wins', label: 'Race Wins', icon: Award },
-              { id: 'earnings', label: 'Total Earnings', icon: Coins },
-              { id: 'times', label: 'Level Completion Times', icon: Clock },
-            ] as const).map(tab => {
-              const Icon = tab.icon;
-              const active = sortBy === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  onClick={() => {
-                    sound.click();
-                    setSortBy(tab.id);
-                  }}
-                  className={`px-3.5 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
-                    active
-                      ? 'bg-sky-500 border-sky-300 text-white shadow'
-                      : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+        {/* Category Tabs */}
+        <div className="px-4 sm:px-5 py-2.5 bg-slate-950/75 border-b border-slate-800 grid grid-cols-2 lg:grid-cols-4 gap-2">
+          {CATEGORY_TABS.map(tab => {
+            const Icon = tab.icon;
+            const active = category === tab.id;
+            return (
+              <button
+                key={tab.id}
+                onClick={() => {
+                  sound.click();
+                  setCategory(tab.id);
+                }}
+                className={`arcade-btn px-3 py-2 rounded-xl border text-xs sm:text-sm font-display font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                  active
+                    ? `${tab.accent} shadow-lg`
+                    : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:bg-slate-800'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Weekly Reward Claim/Notice Banner */}
+        {user?.weeklyRewardNotice && (
+          <div className="mx-4 sm:mx-5 mt-3 rounded-2xl bg-gradient-to-r from-amber-500/20 via-emerald-500/20 to-sky-500/20 border-2 border-amber-400 p-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Sparkles className="w-6 h-6 text-amber-300 shrink-0" />
+              <div className="min-w-0">
+                <div className="font-display font-bold text-sm text-amber-200">
+                  Weekly Reset Rewards Credited (Cycle #{user.weeklyRewardNotice.cycleId})!
+                </div>
+                <div className="text-xs text-slate-100 truncate">
+                  {user.weeklyRewardNotice.summary}
+                </div>
+              </div>
+            </div>
+            {token && (
+              <button
+                disabled={dismissingReward}
+                onClick={() => void handleDismissWeeklyNotice()}
+                className="arcade-btn px-3 py-1.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 border-2 border-slate-950 text-slate-950 font-display text-xs font-extrabold cursor-pointer shrink-0"
+              >
+                {dismissingReward ? 'Saving...' : 'Awesome! Dismiss'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Collapsible Weekly Reset Prize Schedule */}
+        {showPrizes && (
+          <div className="mx-4 sm:mx-5 mt-3 rounded-2xl bg-slate-950/85 border border-amber-400/50 p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-display font-bold text-sm text-amber-300 flex items-center gap-1.5">
+                <Crown className="w-4 h-4" />
+                <span>7-Day Reset Prizes · Top 10 MP Winners &amp; Top 10 Time in Game</span>
+              </div>
+              <span className="text-[11px] text-slate-400">
+                Awarded automatically to accounts every 7-day cycle reset
+              </span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {WEEKLY_LEADERBOARD_REWARDS.map(r => (
+                <div
+                  key={r.rank}
+                  className={`rounded-xl border px-2.5 py-2 flex flex-col justify-between ${
+                    r.rank === 1
+                      ? 'bg-amber-400/15 border-amber-400 text-amber-200'
+                      : r.rank === 2
+                        ? 'bg-slate-300/15 border-slate-300 text-slate-100'
+                        : r.rank === 3
+                          ? 'bg-orange-500/15 border-orange-400 text-orange-200'
+                          : 'bg-slate-900 border-slate-700 text-slate-200'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{tab.label}</span>
-                </button>
-              );
-            })}
+                  <span className="font-num text-[11px] font-extrabold text-slate-400">Rank #{r.rank}</span>
+                  <span className="font-display text-xs font-bold mt-0.5">{r.label}</span>
+                </div>
+              ))}
+            </div>
           </div>
-        </div>
+        )}
 
-        {/* Table Body */}
+        {/* Body: Strictly Top 10 */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 game-scroll">
           {loading ? (
             <div className="py-16 text-center font-display text-lg text-slate-400">
-              Loading Top 50 rankings...
+              Loading Top 10 rankings...
             </div>
           ) : entries.length === 0 ? (
             <div className="py-16 text-center text-sm text-slate-400">
-              {sortBy === 'times'
-                ? 'No custom level clear times recorded for this period yet!'
-                : 'No ranked players found for this period yet.'}
+              No ranked players recorded in this category yet.
             </div>
           ) : (
-            <div className="space-y-2">
-              <div className="hidden sm:grid grid-cols-12 px-4 py-1.5 text-[11px] font-extrabold uppercase tracking-wider text-slate-400">
-                <div className="col-span-1">Rank</div>
-                <div className="col-span-5">Player</div>
-                <div className="col-span-2 text-right">Race Wins</div>
-                <div className="col-span-2 text-right">Earnings</div>
-                <div className="col-span-2 text-right">Best Level Time</div>
-              </div>
-
+            <div className="space-y-2.5">
               {entries.map(entry => {
-                const isMe = entry.username === currentUsername;
+                const isMe = entry.username.toLowerCase() === currentUsername.toLowerCase();
                 const medalColor =
                   entry.rank === 1
-                    ? 'bg-amber-400 text-slate-950 border-white'
+                    ? 'bg-gradient-to-b from-yellow-300 to-amber-500 text-slate-950 border-white shadow-[0_0_14px_rgba(251,191,36,0.5)]'
                     : entry.rank === 2
-                      ? 'bg-slate-300 text-slate-950 border-white'
+                      ? 'bg-gradient-to-b from-slate-200 to-slate-400 text-slate-950 border-white'
                       : entry.rank === 3
-                        ? 'bg-amber-700 text-white border-amber-400'
+                        ? 'bg-gradient-to-b from-amber-600 to-amber-800 text-white border-amber-300'
                         : 'bg-slate-950 text-amber-300 border-slate-700';
+
+                const weeklyPrize =
+                  category === 'mpWins' || category === 'playtime'
+                    ? WEEKLY_LEADERBOARD_REWARDS.find(w => w.rank === entry.rank)
+                    : undefined;
 
                 return (
                   <div
                     key={`${entry.rank}-${entry.username}`}
-                    className={`grid grid-cols-1 sm:grid-cols-12 items-center gap-2 px-3.5 py-2.5 rounded-xl border ${
-                      isMe ? 'bg-sky-900/50 border-sky-400' : 'bg-slate-800/80 border-slate-700'
+                    className={`rounded-2xl border p-2.5 sm:p-3 flex flex-wrap items-center justify-between gap-3 transition-all ${
+                      isMe
+                        ? 'bg-sky-950/75 border-sky-400 shadow-[0_0_18px_rgba(56,189,248,0.22)]'
+                        : entry.rank <= 3
+                          ? 'bg-slate-800/95 border-amber-400/35'
+                          : 'bg-slate-800/75 border-slate-700/80'
                     }`}
                   >
-                    <div className="sm:col-span-1 flex items-center gap-2">
-                      <span
-                        className={`w-8 h-8 rounded-lg border font-num text-xs font-extrabold flex items-center justify-center ${medalColor}`}
+                    {/* Left: Rank + Full Avatar Preview + Name + Crew Tag + Rank */}
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div
+                        className={`w-9 h-9 sm:w-10 sm:h-10 rounded-xl border-2 font-num text-sm font-extrabold flex items-center justify-center shrink-0 ${medalColor}`}
                       >
                         #{entry.rank}
-                      </span>
-                    </div>
+                      </div>
 
-                    <div className="sm:col-span-5 flex items-center gap-2.5 min-w-0">
-                      <SkinThumb skinId={entry.skin} size={34} />
+                      <div className="w-13 h-14 rounded-xl bg-slate-950/80 border border-slate-700 flex items-center justify-center overflow-hidden shrink-0">
+                        <CharacterPreview
+                          skinId={entry.skin}
+                          equipped={entry.equipped}
+                          dogId={entry.dog && entry.dog !== 'none' ? entry.dog : undefined}
+                          width={50}
+                          height={54}
+                          scale={0.44}
+                          animated={false}
+                        />
+                      </div>
+
                       <div className="min-w-0">
-                        <div className="font-display font-bold text-sm truncate flex items-center gap-1.5">
-                          <span className="truncate">{entry.username}</span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {entry.crewTag && (
+                            <span
+                              style={{ borderColor: entry.crewColor || '#38bdf8', color: entry.crewColor || '#7dd3fc' }}
+                              className="px-1.5 py-0.2 rounded bg-slate-950/90 border font-num text-[10px] font-extrabold shrink-0"
+                            >
+                              [{entry.crewTag}]
+                            </span>
+                          )}
+                          <span className="font-display font-bold text-sm sm:text-base text-white truncate">
+                            {entry.username}
+                          </span>
+                          {isMe && (
+                            <span className="px-1.5 py-0.2 rounded bg-sky-500 text-slate-950 text-[10px] font-extrabold">
+                              YOU
+                            </span>
+                          )}
                           <StaffRankBadge rank={entry.playerRank} compact />
                         </div>
-                        <div className="text-[11px] text-slate-400 font-num">
-                          Lv.{entry.level} · Best Run {entry.bestDistance}m
+
+                        <div className="text-[11px] font-num text-slate-400 flex items-center gap-2 flex-wrap mt-0.5">
+                          <span className="text-amber-300 font-bold">Lv.{entry.level}</span>
+                          <span>·</span>
+                          <span>Best Run {entry.bestDistance}m</span>
+                          {weeklyPrize && (
+                            <>
+                              <span>·</span>
+                              <span className="text-emerald-300 font-bold">🎁 Prize: {weeklyPrize.label}</span>
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>
 
-                    <div
-                      className={`sm:col-span-2 text-right font-num text-sm font-bold ${
-                        sortBy === 'wins' ? 'text-emerald-300 font-extrabold' : 'text-slate-200'
-                      }`}
-                    >
-                      <span className="sm:hidden text-xs text-slate-400 mr-1">Wins:</span>
-                      {entry.wins}
-                    </div>
+                    {/* Right: Metric Pills */}
+                    <div className="flex items-center gap-2 sm:gap-3 shrink-0 ml-auto">
+                      <div
+                        className={`px-3 py-1.5 rounded-xl border text-right ${
+                          category === 'coins'
+                            ? 'bg-amber-400/15 border-amber-400/60 text-amber-300'
+                            : 'bg-slate-900/80 border-slate-700 text-slate-300 hidden sm:block'
+                        }`}
+                      >
+                        <div className="text-[9px] uppercase font-bold opacity-75">Coins</div>
+                        <div className="font-num text-xs sm:text-sm font-extrabold">
+                          {entry.gold.toLocaleString()} 🪙
+                        </div>
+                      </div>
 
-                    <div
-                      className={`sm:col-span-2 text-right font-num text-sm font-bold ${
-                        sortBy === 'earnings' ? 'text-amber-300 font-extrabold' : 'text-slate-200'
-                      }`}
-                    >
-                      <span className="sm:hidden text-xs text-slate-400 mr-1">Earnings:</span>
-                      {entry.earnings.toLocaleString()} 🪙
-                    </div>
+                      <div
+                        className={`px-3 py-1.5 rounded-xl border text-right ${
+                          category === 'tc'
+                            ? 'bg-sky-400/15 border-sky-400/60 text-sky-300'
+                            : 'bg-slate-900/80 border-slate-700 text-slate-300 hidden sm:block'
+                        }`}
+                      >
+                        <div className="text-[9px] uppercase font-bold opacity-75">TC</div>
+                        <div className="font-num text-xs sm:text-sm font-extrabold">
+                          {entry.blue.toLocaleString()} 💎
+                        </div>
+                      </div>
 
-                    <div
-                      className={`sm:col-span-2 text-right font-num text-sm font-bold ${
-                        sortBy === 'times' ? 'text-cyan-300 font-extrabold' : 'text-slate-300'
-                      }`}
-                    >
-                      <span className="sm:hidden text-xs text-slate-400 mr-1">Time:</span>
-                      {formatTimeMs(entry.bestLevelTimeMs)}
+                      <div
+                        className={`px-3 py-1.5 rounded-xl border text-right ${
+                          category === 'mpWins'
+                            ? 'bg-emerald-400/15 border-emerald-400/60 text-emerald-300'
+                            : 'bg-slate-900/80 border-slate-700 text-slate-300 hidden md:block'
+                        }`}
+                      >
+                        <div className="text-[9px] uppercase font-bold opacity-75">MP Wins</div>
+                        <div className="font-num text-xs sm:text-sm font-extrabold">
+                          {entry.wins} 🏆
+                        </div>
+                      </div>
+
+                      <div
+                        className={`px-3 py-1.5 rounded-xl border text-right ${
+                          category === 'playtime'
+                            ? 'bg-purple-400/15 border-purple-400/60 text-purple-300'
+                            : 'bg-slate-900/80 border-slate-700 text-slate-300 hidden md:block'
+                        }`}
+                      >
+                        <div className="text-[9px] uppercase font-bold opacity-75">Time Played</div>
+                        <div className="font-num text-xs sm:text-sm font-extrabold">
+                          {formatDurationMinutes(entry.playtimeMinutes)}
+                        </div>
+                      </div>
                     </div>
                   </div>
                 );

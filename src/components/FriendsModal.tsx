@@ -3,7 +3,9 @@ import {
   Award,
   BarChart3,
   Check,
+  Gift,
   Lock,
+  Navigation,
   Radio,
   Search,
   Shirt,
@@ -16,7 +18,7 @@ import {
 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import { ACHIEVEMENTS, DOGS, getItemDef, getSkinDef } from '../data/catalog';
-import type { FriendRequestEntry, FriendStatusEntry, OutfitCategory, UserRank } from '../types/game';
+import type { FriendRequestEntry, FriendStatusEntry, OutfitCategory, UserProfile, UserRank } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
@@ -38,6 +40,8 @@ interface FriendsModalProps {
   canViewPlayerIds?: boolean;
   onInviteToPrivateRace: (username: string) => void;
   onCreatePrivateLobby: () => void;
+  onJoinFriendRoom?: (friend: FriendStatusEntry) => void;
+  onUserUpdate?: (user: UserProfile) => void;
   onFriendsCountChange?: (onlineCount: number, reqCount: number) => void;
   onClose: () => void;
 }
@@ -61,6 +65,8 @@ export function FriendsModal({
   canViewPlayerIds = false,
   onInviteToPrivateRace,
   onCreatePrivateLobby,
+  onJoinFriendRoom,
+  onUserUpdate,
   onFriendsCountChange,
   onClose,
 }: FriendsModalProps) {
@@ -75,6 +81,7 @@ export function FriendsModal({
   const [statusMsg, setStatusMsg] = useState<{ text: string; ok: boolean } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [invitedUsernames, setInvitedUsernames] = useState<Record<string, boolean>>({});
+  const [giftingUsername, setGiftingUsername] = useState<string | null>(null);
   const [showOnlinePicker, setShowOnlinePicker] = useState(false);
 
   const flashStatus = useCallback((text: string, ok = true) => {
@@ -182,6 +189,36 @@ export function FriendsModal({
       refreshData();
     } catch (e) {
       flashStatus(e instanceof Error ? e.message : 'Could not remove friend.', false);
+    }
+  };
+
+  const sendCoinBasket = async (username: string) => {
+    if (giftingUsername) return;
+    setGiftingUsername(username);
+    try {
+      const res = await apiFetch<{
+        senderUser?: UserProfile;
+        giftGold?: number;
+        senderBonusGold?: number;
+      }>('/api/friends/gift', {
+        method: 'POST',
+        token,
+        body: { username },
+      });
+      sound.coin(false);
+      if (res?.senderUser) {
+        onUserUpdate?.(res.senderUser);
+      }
+      flashStatus(
+        `🧺 Sent +${res?.giftGold || 50} 🪙 Coin Basket to ${username}! (+${res?.senderBonusGold || 10} 🪙 bonus)`,
+        true,
+      );
+      await refreshData();
+    } catch (e) {
+      sound.errorBuzz();
+      flashStatus(e instanceof Error ? e.message : 'Could not send Coin Basket.', false);
+    } finally {
+      setGiftingUsername(null);
     }
   };
 
@@ -425,6 +462,39 @@ export function FriendsModal({
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
+                      {f.online && f.roomId && onJoinFriendRoom && (
+                        <button
+                          onClick={() => {
+                            sound.click();
+                            onJoinFriendRoom(f);
+                            onClose();
+                          }}
+                          title={`Join ${f.location || 'friend room'}`}
+                          className="px-2 py-1 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-[11px] font-extrabold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Navigation className="w-3 h-3" />
+                          <span>Join</span>
+                        </button>
+                      )}
+
+                      <button
+                        disabled={f.canGiftToday === false || giftingUsername === f.username}
+                        onClick={() => void sendCoinBasket(f.username)}
+                        title={
+                          f.canGiftToday === false
+                            ? 'Coin Basket already sent today'
+                            : 'Send free daily Coin Basket (+50 Gold to friend, +10 Gold bonus)'
+                        }
+                        className={`px-2 py-1 rounded-lg text-[11px] font-extrabold flex items-center gap-1 ${
+                          f.canGiftToday === false
+                            ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                            : 'bg-amber-400 hover:bg-amber-300 text-slate-950 cursor-pointer'
+                        }`}
+                      >
+                        <Gift className="w-3 h-3" />
+                        <span>{f.canGiftToday === false ? 'Sent' : 'Gift'}</span>
+                      </button>
+
                       {f.online && (
                         <button
                           onClick={() => {
@@ -433,14 +503,14 @@ export function FriendsModal({
                             onInviteToPrivateRace(f.username);
                           }}
                           title="Invite to Private Race Lobby"
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold flex items-center gap-1 cursor-pointer ${
+                          className={`px-2 py-1 rounded-lg text-[11px] font-extrabold flex items-center gap-1 cursor-pointer ${
                             justInvited
-                              ? 'bg-amber-400 text-slate-950'
+                              ? 'bg-emerald-300 text-slate-950'
                               : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
                           }`}
                         >
                           {justInvited ? <Check className="w-3 h-3" /> : <Swords className="w-3 h-3" />}
-                          <span>{justInvited ? 'Invited' : 'Invite'}</span>
+                          <span>{justInvited ? 'Invited' : 'Race'}</span>
                         </button>
                       )}
 
@@ -500,19 +570,48 @@ export function FriendsModal({
                     </div>
                   </div>
 
-                  {selectedFriend.online && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {selectedFriend.online && selectedFriend.roomId && onJoinFriendRoom && (
+                      <button
+                        onClick={() => {
+                          sound.click();
+                          onJoinFriendRoom(selectedFriend);
+                          onClose();
+                        }}
+                        className="arcade-btn px-3 py-1.5 rounded-xl bg-gradient-to-b from-sky-300 to-sky-500 border-2 border-slate-950 text-slate-950 font-display text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Navigation className="w-3.5 h-3.5" />
+                        <span>Join Sector / Room</span>
+                      </button>
+                    )}
+
                     <button
-                      onClick={() => {
-                        sound.click();
-                        setInvitedUsernames(prev => ({ ...prev, [selectedFriend.username]: true }));
-                        onInviteToPrivateRace(selectedFriend.username);
-                      }}
-                      className="arcade-btn px-3.5 py-1.5 rounded-xl bg-gradient-to-b from-emerald-400 to-emerald-600 border-2 border-slate-950 text-slate-950 font-display text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+                      disabled={selectedFriend.canGiftToday === false || giftingUsername === selectedFriend.username}
+                      onClick={() => void sendCoinBasket(selectedFriend.username)}
+                      className={`arcade-btn px-3 py-1.5 rounded-xl border-2 border-slate-950 font-display text-xs font-extrabold flex items-center gap-1.5 ${
+                        selectedFriend.canGiftToday === false
+                          ? 'bg-slate-800 border-slate-700 text-slate-400 cursor-not-allowed'
+                          : 'bg-gradient-to-b from-amber-300 to-amber-500 text-slate-950 cursor-pointer'
+                      }`}
                     >
-                      <Swords className="w-4 h-4" />
-                      <span>Invite to Private Race</span>
+                      <Gift className="w-3.5 h-3.5" />
+                      <span>{selectedFriend.canGiftToday === false ? 'Basket Sent Today' : 'Coin Basket (+50🪙)'}</span>
                     </button>
-                  )}
+
+                    {selectedFriend.online && (
+                      <button
+                        onClick={() => {
+                          sound.click();
+                          setInvitedUsernames(prev => ({ ...prev, [selectedFriend.username]: true }));
+                          onInviteToPrivateRace(selectedFriend.username);
+                        }}
+                        className="arcade-btn px-3 py-1.5 rounded-xl bg-gradient-to-b from-emerald-400 to-emerald-600 border-2 border-slate-950 text-slate-950 font-display text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Swords className="w-4 h-4" />
+                        <span>Invite Race</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* INSPECTOR TABS */}

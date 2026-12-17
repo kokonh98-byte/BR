@@ -5,9 +5,11 @@ import {
   Check,
   Coins,
   Dices,
+  Gift,
   HelpCircle,
   Landmark,
   Lock,
+  Navigation,
   ShieldCheck,
   Sparkles,
   TrendingUp,
@@ -47,6 +49,8 @@ interface FriendsPanelModalProps {
   isAdmin?: boolean;
   onInviteTrade: (username: string) => void;
   onSwitchRoom: (roomId: OpenWorldRoomId) => void;
+  onJoinFriendRoom?: (friend: FriendStatusEntry) => void;
+  onUserUpdate?: (u: UserProfile) => void;
   onAddFriendChatNotice?: (text: string) => void;
   onClose: () => void;
 }
@@ -61,9 +65,10 @@ const WORLD_ROOM_SET = new Set<string>([
 export function FriendsPanelModal({
   token,
   currentRoomId,
-  isAdmin = false,
   onInviteTrade,
   onSwitchRoom,
+  onJoinFriendRoom,
+  onUserUpdate,
   onClose,
 }: FriendsPanelModalProps) {
   const [friends, setFriends] = useState<FriendStatusEntry[]>([]);
@@ -71,6 +76,7 @@ export function FriendsPanelModal({
   const [addName, setAddName] = useState('');
   const [msg, setMsg] = useState('');
   const [loading, setLoading] = useState(true);
+  const [giftingName, setGiftingName] = useState<string | null>(null);
 
   async function refresh() {
     try {
@@ -141,6 +147,31 @@ export function FriendsPanelModal({
       refresh();
     } catch {
       // Ignore
+    }
+  }
+
+  async function handleCoinBasket(username: string) {
+    if (giftingName) return;
+    setGiftingName(username);
+    setMsg('');
+    try {
+      const res = await apiFetch<{ senderUser?: UserProfile; giftGold?: number; senderBonusGold?: number }>(
+        '/api/friends/gift',
+        {
+          method: 'POST',
+          token,
+          body: { username },
+        },
+      );
+      sound.coin(false);
+      if (res?.senderUser) onUserUpdate?.(res.senderUser);
+      setMsg(`🧺 Sent +${res?.giftGold || 50} 🪙 Coin Basket to ${username}! (+${res?.senderBonusGold || 10} 🪙 bonus)`);
+      await refresh();
+    } catch (err) {
+      sound.errorBuzz();
+      setMsg(err instanceof Error ? err.message : 'Could not send Coin Basket');
+    } finally {
+      setGiftingName(null);
     }
   }
 
@@ -265,7 +296,24 @@ export function FriendsPanelModal({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      disabled={f.canGiftToday === false || giftingName === f.username}
+                      onClick={() => void handleCoinBasket(f.username)}
+                      title={
+                        f.canGiftToday === false
+                          ? 'Coin Basket already sent today'
+                          : 'Send free Coin Basket (+50 Gold)'
+                      }
+                      className={`px-2 py-1.5 rounded-lg font-display text-xs font-bold flex items-center gap-1 ${
+                        f.canGiftToday === false
+                          ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                          : 'bg-amber-400 hover:bg-amber-300 border border-slate-950 text-slate-950 cursor-pointer'
+                      }`}
+                    >
+                      <Gift className="w-3.5 h-3.5" />
+                      <span>{f.canGiftToday === false ? 'Sent' : 'Gift'}</span>
+                    </button>
                     {f.online && (
                       <button
                         onClick={() => {
@@ -274,22 +322,28 @@ export function FriendsPanelModal({
                           onClose();
                         }}
                         title="Send Trade Invite"
-                        className="arcade-btn px-2.5 py-1.5 rounded-lg bg-amber-400 border border-slate-950 text-slate-950 font-display text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        className="arcade-btn px-2 py-1.5 rounded-lg bg-emerald-500 border border-slate-950 text-slate-950 font-display text-xs font-bold flex items-center gap-1 cursor-pointer"
                       >
                         <ArrowLeftRight className="w-3.5 h-3.5" />
                         <span>Trade</span>
                       </button>
                     )}
-                    {isAdmin && f.online && f.roomId && WORLD_ROOM_SET.has(f.roomId) && f.roomId !== currentRoomId && (
+                    {f.online && f.roomId && f.roomId !== currentRoomId && (WORLD_ROOM_SET.has(f.roomId) || Boolean(onJoinFriendRoom)) && (
                       <button
                         onClick={() => {
                           sound.click();
-                          onSwitchRoom(f.roomId as OpenWorldRoomId);
+                          if (WORLD_ROOM_SET.has(f.roomId!)) {
+                            onSwitchRoom(f.roomId as OpenWorldRoomId);
+                          } else if (onJoinFriendRoom) {
+                            onJoinFriendRoom(f);
+                          }
                           onClose();
                         }}
-                        className="px-2 py-1.5 rounded-lg bg-sky-600 text-white font-display text-xs font-bold cursor-pointer"
+                        title={`Join ${f.location || 'friend room'}`}
+                        className="px-2 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-display text-xs font-extrabold flex items-center gap-1 cursor-pointer"
                       >
-                        Join
+                        <Navigation className="w-3 h-3" />
+                        <span>Join</span>
                       </button>
                     )}
                     <button

@@ -370,10 +370,31 @@ app.get('/api/leaderboard', (_req, res) => {
 });
 
 app.get('/api/leaderboard/global', (req, res) => {
-  const period = req.query.period === 'weekly' ? 'weekly' : 'all';
-  const sortBy =
-    req.query.sortBy === 'earnings' ? 'earnings' : req.query.sortBy === 'times' ? 'times' : 'wins';
-  res.json({ entries: store.getGlobalLeaderboard(period, sortBy), period, sortBy });
+  const categoryRaw = String(req.query.category || req.query.sortBy || 'coins');
+  const category: 'coins' | 'tc' | 'mpWins' | 'playtime' =
+    categoryRaw === 'tc' || categoryRaw === 'blue'
+      ? 'tc'
+      : categoryRaw === 'mpWins' || categoryRaw === 'wins'
+        ? 'mpWins'
+        : categoryRaw === 'playtime' || categoryRaw === 'time'
+          ? 'playtime'
+          : 'coins';
+  store.checkAndRolloverWeeklyCycle();
+  res.json({
+    entries: store.getGlobalLeaderboard(category),
+    category,
+    weeklyCycle: store.getWeeklyCycleInfo(),
+  });
+});
+
+app.post('/api/leaderboard/dismiss-reward', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.dismissWeeklyRewardNotice(user.username);
+  if ('error' in r) {
+    res.status(404).json(r);
+    return;
+  }
+  res.json(r);
 });
 
 app.get('/api/catalog', (_req, res) => {
@@ -1005,6 +1026,28 @@ app.post('/api/friends/remove', requireAuth, (req, res) => {
   res.json(r);
 });
 
+app.post('/api/friends/gift', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const target = String(req.body?.username || '').trim();
+  const r = store.sendFriendCoinBasket(user.username, target);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  if (r.senderUser) pushUpdatedUserToSockets(user.username, r.senderUser);
+  if (r.targetUser) {
+    pushUpdatedUserToSockets(r.targetUser.username, r.targetUser);
+    for (const sid of findSocketsByUsername(r.targetUser.username)) {
+      io.to(sid).emit('friends:gift_received', {
+        fromUsername: user.username,
+        gold: r.giftGold,
+      });
+      io.to(sid).emit('friends:updated');
+    }
+  }
+  res.json(r);
+});
+
 app.get('/api/players/online', requireAuth, (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
   const friendSet = new Set((user.friends || []).map(f => f.toLowerCase()));
@@ -1120,9 +1163,87 @@ app.post('/api/quests/claim', requireAuth, (req, res) => {
   res.json(r);
 });
 
+app.post('/api/quests/bonus', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.claimDailyMissionsBonus(user.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  if (r.user) pushUpdatedUserToSockets(user.username, r.user);
+  res.json(r);
+});
+
 app.post('/api/quests/heartbeat', requireAuth, (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
   res.json(store.tickMarketplaceTime(user.username));
+});
+
+// ---------- RUN CREWS (CLANS & WEEKLY WARS) ----------
+app.get('/api/crews', (req, res) => {
+  const authHeader = String(req.headers.authorization || '');
+  const tok = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const u = tok ? store.userByToken(tok) : null;
+  res.json(store.getCrewsState(u?.username));
+});
+
+app.post('/api/crews/create', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.createCrew(user.username, {
+    name: String(req.body?.name || ''),
+    tag: String(req.body?.tag || ''),
+    emblem: typeof req.body?.emblem === 'string' ? req.body.emblem : undefined,
+    color: typeof req.body?.color === 'string' ? req.body.color : undefined,
+    description: typeof req.body?.description === 'string' ? req.body.description : undefined,
+  });
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  if (r.user) pushUpdatedUserToSockets(user.username, r.user);
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+app.post('/api/crews/join', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.joinCrew(user.username, String(req.body?.crewId || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  if (r.user) pushUpdatedUserToSockets(user.username, r.user);
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+app.post('/api/crews/leave', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.leaveCrew(user.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  if (r.user) pushUpdatedUserToSockets(user.username, r.user);
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+app.post('/api/crews/kick', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.kickCrewMember(user.username, String(req.body?.username || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  if (r.kickedUser) pushUpdatedUserToSockets(r.kickedUser.username, r.kickedUser);
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+// ---------- LIVE BIDDING WARS ROUTES ----------
+app.get('/api/bidding', (_req, res) => {
+  res.json(store.getBiddingState(biddingUsers.size));
 });
 
 app.post('/api/second-chance', requireAuth, (req, res) => {
@@ -2579,6 +2700,8 @@ const onlineUsers = new Map<string, string>();
 const socketSessionTokens = new Map<string, string>();
 const socketIps = new Map<string, string>();
 const onlinePlaytimeSeconds = new Map<string, number>();
+const onlineMinuteAccSeconds = new Map<string, number>();
+const biddingUsers = new Map<string, string>();
 const worldPlayers = new Map<string, WorldPlayerRecord>();
 const roomAtmLocks = new Map<
   string,
@@ -3900,6 +4023,7 @@ function getRoomCounts(): RoomCountsResponse {
     marketplace,
     race,
     minigame,
+    bidding: biddingUsers.size,
     lockedRooms: store.getLockedRooms(),
     roomBans: store.getRoomBans(),
   };
@@ -3947,6 +4071,9 @@ function lookupLiveUserLocation(username: string): { online: boolean; location: 
     if (rId) {
       const lobby = raceLobbies.get(rId);
       return { online: true, location: `Race: ${getRaceLobbyDisplay(rId, lobby)}`, roomId: rId };
+    }
+    if (biddingUsers.has(sid)) {
+      return { online: true, location: 'Live Bidding Wars', roomId: 'bidding' };
     }
   }
   return { online: true, location: 'Main Menu' };
@@ -4496,6 +4623,7 @@ function checkAndFinalizeRaceRound(lobbyId: RaceLobbyId) {
   // Final round completed -> 10s podium ceremony & rewards decided by 3-Round Points!
   const podiumUpdated = store.awardRacePodium(
     standings.map(s => ({ rank: s.rank, username: s.username, score: s.totalPoints })),
+    lobbyId === 'run-crew',
   );
   for (const [uname, entry] of Object.entries(podiumUpdated)) {
     pushUpdatedUserToSockets(uname, entry.user);
@@ -4645,13 +4773,24 @@ function startRaceCountdown(lobbyId: RaceLobbyId) {
   }, 2850);
 }
 
-// 10-minute active playtime loyalty reward (+20 Gold every 600 seconds)
+// 10-minute active playtime loyalty reward (+20 Gold every 600s), 60s playtime tracking & 7-day weekly reset check
 setInterval(() => {
   const seen = new Set<string>();
   for (const uname of onlineUsers.values()) {
     const low = uname.toLowerCase();
     if (seen.has(low)) continue;
     seen.add(low);
+
+    // 1-minute playtime leaderboard counter
+    const minAcc = (onlineMinuteAccSeconds.get(low) || 0) + 10;
+    if (minAcc >= 60) {
+      onlineMinuteAccSeconds.set(low, minAcc - 60);
+      const updatedPlay = store.addPlaytimeMinute(uname);
+      if (updatedPlay) pushUpdatedUserToSockets(uname, updatedPlay);
+    } else {
+      onlineMinuteAccSeconds.set(low, minAcc);
+    }
+
     const nextSec = (onlinePlaytimeSeconds.get(low) || 0) + 10;
     if (nextSec >= 600) {
       onlinePlaytimeSeconds.set(low, nextSec - 600);
@@ -4669,7 +4808,34 @@ setInterval(() => {
       onlinePlaytimeSeconds.set(low, nextSec);
     }
   }
+
+  const rollover = store.checkAndRolloverWeeklyCycle();
+  if (rollover.rolledOver) {
+    for (const u of rollover.affectedUsers) {
+      pushUpdatedUserToSockets(u.username, u);
+    }
+    io.emit('weekly:reset', rollover.cycle);
+    io.emit('crews:updated');
+  }
 }, 10_000);
+
+// 1-second Live Bidding Wars countdown & rollover tick
+setInterval(() => {
+  const tick = store.checkAndTickAuction(biddingUsers.size);
+  if (tick) {
+    if (tick.updatedUser) {
+      pushUpdatedUserToSockets(tick.updatedUser.username, tick.updatedUser);
+    }
+    if (tick.event === 'ended' && tick.winnerUsername && tick.item) {
+      io.to('bidding').emit('bidding:won', {
+        winnerUsername: tick.winnerUsername,
+        item: tick.item,
+        finalBid: tick.finalBid || 0,
+      });
+    }
+    io.to('bidding').emit('bidding:state', tick.state);
+  }
+}, 1000);
 
 io.on('connection', socket => {
   socket.emit('catalog:sync', store.getCatalogSync());
@@ -7298,14 +7464,87 @@ io.on('connection', socket => {
     );
   });
 
+  // ---------- LIVE BIDDING WARS SOCKET HANDLERS ----------
+  socket.on('bidding:join', () => {
+    const uname = onlineUsers.get(socket.id);
+    if (!uname) return;
+    biddingUsers.set(socket.id, uname);
+    socket.join('bidding');
+    const st = store.getBiddingState(biddingUsers.size);
+    io.to('bidding').emit('bidding:state', st);
+    broadcastRoomCounts();
+    const u = store.userByUsername(uname);
+    for (const fName of u?.friends || []) {
+      for (const fSid of findSocketsByUsername(fName)) {
+        io.to(fSid).emit('friends:updated');
+      }
+    }
+  });
+
+  socket.on('bidding:leave', () => {
+    if (biddingUsers.has(socket.id)) {
+      biddingUsers.delete(socket.id);
+      socket.leave('bidding');
+      io.to('bidding').emit('bidding:state', store.getBiddingState(biddingUsers.size));
+      broadcastRoomCounts();
+    }
+  });
+
+  socket.on('bidding:bid', async (payload: { amount?: number }) => {
+    const uname = onlineUsers.get(socket.id);
+    if (!uname) {
+      socket.emit('bidding:error', { message: 'Sign in required to bid.' });
+      return;
+    }
+    const r = store.placeAuctionBid(uname, Number(payload?.amount || 0), biddingUsers.size);
+    if ('error' in r) {
+      socket.emit('bidding:error', { message: r.error });
+      return;
+    }
+    await store.flushPendingSave();
+    for (const [uName, pub] of Object.entries(r.updatedUsers)) {
+      pushUpdatedUserToSockets(uName, pub);
+    }
+    if (r.outbidUsername && r.outbidUsername.toLowerCase() !== uname.toLowerCase()) {
+      for (const sid of findSocketsByUsername(r.outbidUsername)) {
+        io.to(sid).emit('bidding:outbid', {
+          byUsername: uname,
+          newBid: r.state.currentBid,
+          itemName: r.state.item.name,
+        });
+      }
+    }
+    if (r.overtimeExtended) {
+      io.to('bidding').emit('bidding:overtime', { endsAt: r.state.endsAt });
+    }
+    io.to('bidding').emit('bidding:state', r.state);
+  });
+
+  socket.on('bidding:chat', (payload: { text?: string }) => {
+    const uname = onlineUsers.get(socket.id);
+    if (!uname) return;
+    const muteStatus = store.checkUserMute(uname);
+    if (muteStatus.muted) {
+      socket.emit('bidding:error', { message: 'You are muted.' });
+      return;
+    }
+    const r = store.addAuctionChatMessage(uname, String(payload?.text || ''), biddingUsers.size);
+    if ('error' in r) return;
+    io.to('bidding').emit('bidding:state', r.state);
+  });
+
   socket.on('disconnect', () => {
     const leavingUsername = onlineUsers.get(socket.id);
     onlineUsers.delete(socket.id);
     socketSessionTokens.delete(socket.id);
     socketIps.delete(socket.id);
+    if (biddingUsers.delete(socket.id)) {
+      io.to('bidding').emit('bidding:state', store.getBiddingState(biddingUsers.size));
+    }
     if (leavingUsername) {
       if (findSocketsByUsername(leavingUsername).length === 0) {
         onlinePlaytimeSeconds.delete(leavingUsername.toLowerCase());
+        onlineMinuteAccSeconds.delete(leavingUsername.toLowerCase());
       }
       const lu = store.userByUsername(leavingUsername);
       for (const fName of lu?.friends || []) {

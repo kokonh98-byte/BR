@@ -1199,19 +1199,67 @@ export function getSkinCardTheme(skinId: string): SkinCardTheme {
 export const DAILY_QUEST_POOL: Array<{
   id: string;
   title: string;
-  metric: 'mpWins' | 'runs' | 'coins' | 'trades' | 'customClears' | 'boxjumps' | 'distance' | 'marketplaceMinutes';
+  metric: 'mpWins' | 'runs' | 'coins' | 'trades' | 'customClears' | 'boxjumps' | 'distance' | 'marketplaceMinutes' | 'powerups';
   target: number;
   rewardGold: number;
   rewardBlue: number;
   rewardXp: number;
 }> = [
-  { id: 'dq_win_2', title: 'Win 2 Multiplayer Races', metric: 'mpWins', target: 2, rewardGold: 160, rewardBlue: 2, rewardXp: 90 },
-  { id: 'dq_market_5m', title: 'Spend 5 minutes in Marketplace', metric: 'marketplaceMinutes', target: 5, rewardGold: 120, rewardBlue: 1, rewardXp: 70 },
-  { id: 'dq_runs_3', title: 'Complete 3 Classic or MP Runs', metric: 'runs', target: 3, rewardGold: 90, rewardBlue: 1, rewardXp: 60 },
-  { id: 'dq_coins_100', title: 'Collect 100 Gold Coins in Runs', metric: 'coins', target: 100, rewardGold: 130, rewardBlue: 2, rewardXp: 75 },
+  { id: 'dq_dist_5000', title: 'Run 5,000m total today', metric: 'distance', target: 5000, rewardGold: 350, rewardBlue: 5, rewardXp: 200 },
+  { id: 'dq_win_3', title: 'Win 3 Multiplayer Races', metric: 'mpWins', target: 3, rewardGold: 300, rewardBlue: 5, rewardXp: 180 },
+  { id: 'dq_coins_150', title: 'Collect 150 Coins in Runs', metric: 'coins', target: 150, rewardGold: 200, rewardBlue: 3, rewardXp: 120 },
+  { id: 'dq_powerups_5', title: 'Use 5 Power-Ups in Runs', metric: 'powerups', target: 5, rewardGold: 180, rewardBlue: 3, rewardXp: 110 },
+  { id: 'dq_win_2', title: 'Win 2 Multiplayer Races', metric: 'mpWins', target: 2, rewardGold: 180, rewardBlue: 2, rewardXp: 100 },
+  { id: 'dq_market_5m', title: 'Spend 5 minutes in Marketplace', metric: 'marketplaceMinutes', target: 5, rewardGold: 140, rewardBlue: 2, rewardXp: 80 },
+  { id: 'dq_runs_3', title: 'Complete 3 Classic or MP Runs', metric: 'runs', target: 3, rewardGold: 110, rewardBlue: 1, rewardXp: 70 },
   { id: 'dq_trade_1', title: 'Complete 1 Marketplace Deal', metric: 'trades', target: 1, rewardGold: 150, rewardBlue: 2, rewardXp: 85 },
   { id: 'dq_level_1', title: 'Finish 1 Community Custom Level', metric: 'customClears', target: 1, rewardGold: 140, rewardBlue: 2, rewardXp: 80 },
-  { id: 'dq_box_15', title: 'Land 15 Boxjumps', metric: 'boxjumps', target: 15, rewardGold: 110, rewardBlue: 1, rewardXp: 65 },
-  { id: 'dq_dist_500', title: 'Run 500 meters total today', metric: 'distance', target: 500, rewardGold: 125, rewardBlue: 1, rewardXp: 80 },
+  { id: 'dq_box_15', title: 'Land 15 Boxjumps', metric: 'boxjumps', target: 15, rewardGold: 120, rewardBlue: 1, rewardXp: 70 },
 ];
+
+export const CREW_EMBLEMS: Array<{ id: string; icon: string; label: string }> = [
+  { id: 'bolt', icon: '⚡', label: 'Lightning' },
+  { id: 'flame', icon: '🔥', label: 'Inferno' },
+  { id: 'crown', icon: '👑', label: 'Royalty' },
+  { id: 'dragon', icon: '🐉', label: 'Dragon' },
+  { id: 'rocket', icon: '🚀', label: 'Rocket' },
+  { id: 'wolf', icon: '🐺', label: 'Wolfpack' },
+  { id: 'diamond', icon: '💎', label: 'Diamond' },
+  { id: 'swords', icon: '⚔️', label: 'Blade' },
+  { id: 'phoenix', icon: '🦅', label: 'Phoenix' },
+  { id: 'star', icon: '🌟', label: 'Nova' },
+  { id: 'shield', icon: '🛡️', label: 'Aegis' },
+  { id: 'skull', icon: '💀', label: 'Reaper' },
+];
+
+export const CREW_COLORS: string[] = [
+  '#f59e0b',
+  '#0ea5e9',
+  '#10b981',
+  '#ec4899',
+  '#8b5cf6',
+  '#ef4444',
+  '#06b6d4',
+  '#84cc16',
+];
+
+export const WEEKLY_LEADERBOARD_REWARDS: Array<{
+  rank: number;
+  packId?: string;
+  gold: number;
+  blue: number;
+  label: string;
+}> = [
+  { rank: 1, packId: 'mystery_pack_rare', gold: 0, blue: 0, label: 'Rare Mystery Pack' },
+  { rank: 2, packId: 'mystery_pack_prem', gold: 0, blue: 0, label: 'Premium Mystery Pack' },
+  { rank: 3, packId: 'mystery_pack_event', gold: 0, blue: 0, label: 'Event Mystery Pack' },
+  { rank: 4, gold: 0, blue: 50, label: '50 TC (BC)' },
+  { rank: 5, gold: 0, blue: 30, label: '30 TC (BC)' },
+  { rank: 6, gold: 0, blue: 10, label: '10 TC (BC)' },
+  { rank: 7, gold: 100, blue: 0, label: '100 Gold' },
+  { rank: 8, gold: 80, blue: 0, label: '80 Gold' },
+  { rank: 9, gold: 50, blue: 0, label: '50 Gold' },
+  { rank: 10, gold: 10, blue: 0, label: '10 Gold' },
+];
+
 

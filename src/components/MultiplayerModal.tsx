@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, Ban, Compass, Dices, Footprints, Lock, Store, Swords, Users, X } from 'lucide-react';
+import { ArrowLeft, Ban, Compass, Dices, Footprints, Gavel, Lock, Shield, Store, Swords, Users, X } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import {
   isStaffRank,
@@ -21,6 +21,8 @@ interface MultiplayerModalProps {
   onJoinMarketplace: (sectorId: MarketplaceSectorId) => void;
   onJoinRaceLobby: (lobbyId: RaceLobbyId, openWagerPrompt?: boolean) => void;
   onOpenMiniGames: (kind: MiniGameKind) => void;
+  onOpenBiddingRoom?: () => void;
+  onOpenCrews?: () => void;
   onClose: () => void;
 }
 
@@ -49,6 +51,7 @@ const EMPTY_COUNTS: RoomCountsResponse = {
     mills: 0,
     rps: 0,
   },
+  bidding: 0,
   lockedRooms: [],
   roomBans: {},
 };
@@ -91,6 +94,8 @@ export function MultiplayerModal({
   onJoinMarketplace,
   onJoinRaceLobby,
   onOpenMiniGames,
+  onOpenBiddingRoom,
+  onOpenCrews,
   onClose,
 }: MultiplayerModalProps) {
   const [counts, setCounts] = useState<RoomCountsResponse>(EMPTY_COUNTS);
@@ -222,17 +227,33 @@ export function MultiplayerModal({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                sound.click();
-                setSelectedRoom(null);
-              }}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-bold text-slate-200 cursor-pointer"
-            >
-              <ArrowLeft className="w-4 h-4" />
-              <span>Back to All Rooms</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  sound.click();
+                  setSelectedRoom(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-bold text-slate-200 cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span>Back to All Rooms</span>
+              </button>
+
+              {selectedRoom.id === 'run-crew' && onOpenCrews && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.click();
+                    onOpenCrews();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400 text-xs font-display font-bold text-cyan-200 cursor-pointer"
+                >
+                  <Shield className="w-4 h-4 text-cyan-300" />
+                  <span>Manage / Browse Run Crews (2x Crew War Points Here!)</span>
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           <div className="space-y-5">
@@ -267,6 +288,11 @@ export function MultiplayerModal({
                           <div className="text-left min-w-0">
                             <div className="font-display text-sm sm:text-base font-bold text-white leading-none flex items-center gap-1.5 flex-wrap">
                               <span>{lobby.name}</span>
+                              {lobby.id === 'run-crew' && (
+                                <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/50 text-[10px] text-cyan-300 font-num font-extrabold">
+                                  2x Crew Pts
+                                </span>
+                              )}
                               {isLocked && (
                                 <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[10px] text-rose-300">
                                   <Lock className="w-2.5 h-2.5" /> Locked
@@ -352,6 +378,67 @@ export function MultiplayerModal({
                 </div>
               </div>
             </div>
+
+            {/* LIVE BIDDING WARS & RUN CREWS WARS FEATURED ROW */}
+            {(onOpenBiddingRoom || onOpenCrews) && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {onOpenBiddingRoom && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sound.click();
+                      onOpenBiddingRoom();
+                    }}
+                    className="arcade-btn p-3.5 rounded-2xl bg-gradient-to-r from-amber-500/20 via-orange-500/15 to-slate-950 border-2 border-amber-400/75 hover:border-amber-300 text-left flex items-center justify-between gap-3 cursor-pointer shadow-lg"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-11 h-11 rounded-xl bg-amber-400/20 border border-amber-300 flex items-center justify-center text-amber-300 shrink-0">
+                        <Gavel className="w-6 h-6" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-display text-base font-bold text-amber-300 leading-none">
+                          Live Bidding Wars Room
+                        </div>
+                        <div className="text-[11px] text-slate-300 mt-1 truncate">
+                          Hourly ultra-rare auctions · Bid with TC (💎) &amp; overtime snipes!
+                        </div>
+                      </div>
+                    </div>
+                    <span className="font-num text-xs font-extrabold px-2.5 py-1 rounded-lg bg-amber-400/20 border border-amber-400/60 text-amber-200 shrink-0">
+                      {counts.bidding || 0} live
+                    </span>
+                  </button>
+                )}
+
+                {onOpenCrews && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sound.click();
+                      onOpenCrews();
+                    }}
+                    className="arcade-btn p-3.5 rounded-2xl bg-gradient-to-r from-cyan-500/20 via-sky-500/15 to-slate-950 border-2 border-cyan-400/75 hover:border-cyan-300 text-left flex items-center justify-between gap-3 cursor-pointer shadow-lg"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-11 h-11 rounded-xl bg-cyan-400/20 border border-cyan-300 flex items-center justify-center text-cyan-300 shrink-0">
+                        <Shield className="w-6 h-6" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-display text-base font-bold text-cyan-300 leading-none">
+                          Run Crews &amp; Weekly Wars
+                        </div>
+                        <div className="text-[11px] text-slate-300 mt-1 truncate">
+                          Join a squad, win Weekly War Mystery Packs &amp; earn 2x in Run Crew!
+                        </div>
+                      </div>
+                    </div>
+                    <span className="font-display text-xs font-extrabold px-2.5 py-1 rounded-lg bg-cyan-400/20 border border-cyan-400/60 text-cyan-200 shrink-0">
+                      Open Wars
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {/* OPEN WORLD ROOMS (PLAZA, BANK & CASINO) */}
             <div>

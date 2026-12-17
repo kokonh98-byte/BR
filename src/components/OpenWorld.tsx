@@ -32,6 +32,7 @@ import {
   type BallRaceLiveState,
   type CoinFlipTableState,
   type DiceRollBroadcast,
+  type FriendStatusEntry,
   type OpenWorldRoomId,
   type OpenWorldStationKey,
   type RouletteSpinBroadcast,
@@ -110,6 +111,7 @@ interface OpenWorldProps {
   onOpenStreak: () => void;
   onInitiateTrade: (targetSocketId: string) => void;
   onInviteFriendTrade: (targetUsername: string) => void;
+  onJoinFriendRoom?: (friend: FriendStatusEntry) => void;
 }
 
 const ROOM_OPTIONS: Array<{ id: OpenWorldRoomId; label: string }> = [
@@ -184,6 +186,7 @@ export function OpenWorld({
   onOpenStreak,
   onInitiateTrade,
   onInviteFriendTrade,
+  onJoinFriendRoom,
 }: OpenWorldProps) {
   const roomMeta = useMemo(() => getRoomMeta(roomId), [roomId]);
   const dims = useMemo(() => getRoomDimensions(roomId), [roomId]);
@@ -2896,6 +2899,8 @@ export function OpenWorld({
           isAdmin={isStaffRank(user.rank)}
           onInviteTrade={onInviteFriendTrade}
           onSwitchRoom={onSwitchRoom}
+          onJoinFriendRoom={onJoinFriendRoom}
+          onUserUpdate={onUserUpdate}
           onClose={() => setShowFriends(false)}
         />
       )}

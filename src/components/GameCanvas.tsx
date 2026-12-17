@@ -359,7 +359,13 @@ export function GameCanvas({
   useEffect(() => subscribeCatalog(() => setCatRev(v => v + 1)), []);
   const [phase, setPhase] = useState<GamePhase>(mode === 'multi' ? 'lobby' : 'countdown');
   const [countdownNum, setCountdownNum] = useState(3);
-  const [hud, setHud] = useState({ score: 0, coins: 0, speedPct: 12, jumps: 0, boxjumps: 0, combo: 0 });
+  const [hud, setHud] = useState({ score: 0, coins: 0, gold: 0, blue: 0, speedPct: 12, jumps: 0, boxjumps: 0, combo: 0 });
+  const [hudPop, setHudPop] = useState({ score: 0, coins: 0, blue: 0 });
+  const [hudFloaters, setHudFloaters] = useState<
+    Array<{ id: number; slot: 'score' | 'coins' | 'blue'; text: string; color: string }>
+  >([]);
+  const hudPrevRef = useRef({ score: 0, gold: 0, blue: 0, scoreMilestone: 0 });
+  const hudFloaterSeqRef = useRef(1);
   const [liveRivals, setLiveRivals] = useState<Array<{ id: string; username: string; score: number; alive: boolean }>>([]);
   const [verifiedDone, setVerifiedDone] = useState(false);
   const [failStats, setFailStats] = useState({
@@ -481,6 +487,7 @@ export function GameCanvas({
     },
     standingOnTop: false,
     usedSecondChance: false,
+    powerupsUsed: 0,
     runStartMs: 0,
     phase: (mode === 'multi' ? 'lobby' : 'countdown') as GamePhase,
   });
@@ -533,6 +540,9 @@ export function GameCanvas({
     g.rng = mulberry32(seed);
     g.standingOnTop = false;
     g.usedSecondChance = false;
+    g.powerupsUsed = 0;
+    hudPrevRef.current = { score: 0, gold: 0, blue: 0, scoreMilestone: 0 };
+    setHudFloaters([]);
     g.active = {
       rocket: 0,
       speed: 0,
@@ -585,7 +595,7 @@ export function GameCanvas({
     }
 
     setVerifiedDone(false);
-    setHud({ score: 0, coins: 0, speedPct: 12, jumps: 0, boxjumps: 0, combo: 0 });
+    setHud(prev => ({ ...prev, score: 0, coins: 0, speedPct: 12, jumps: 0, boxjumps: 0, combo: 0 }));
     setRaceResult(null);
   }, []);
 
@@ -1062,6 +1072,7 @@ export function GameCanvas({
           body: { key },
         });
         onUserUpdate(res.user);
+        g.powerupsUsed += 1;
         sound.powerup();
         if (key === 'rocket') g.active.rocket = 240;
         if (key === 'speed') g.active.speed = 300;
@@ -1110,6 +1121,7 @@ export function GameCanvas({
             gold: finalGold,
             blue: finalBlue,
             boxjumps: g.boxjumps,
+            powerupsUsed: g.powerupsUsed,
             isMultiplayer: false,
             won: true,
           },
@@ -1222,6 +1234,7 @@ export function GameCanvas({
             gold: finalGold,
             blue: finalBlue,
             boxjumps: g.boxjumps,
+            powerupsUsed: g.powerupsUsed,
             isMultiplayer: true,
             won: false,
           },
@@ -1252,6 +1265,7 @@ export function GameCanvas({
             gold: finalGold,
             blue: finalBlue,
             boxjumps: g.boxjumps,
+            powerupsUsed: g.powerupsUsed,
             isMultiplayer: false,
             won: false,
           },
@@ -1671,6 +1685,7 @@ export function GameCanvas({
           const pyCenter = groundY - g.py - (g.isSliding ? 20 : 42);
           if (Math.hypot(playerX - orb.x, pyCenter - oy) < 42) {
             orb.collected = true;
+            g.powerupsUsed += 1;
             sound.powerup();
             if (orb.key === 'rocket') g.active.rocket = 240;
             if (orb.key === 'speed') g.active.speed = 300;
@@ -1739,9 +1754,68 @@ export function GameCanvas({
         }
 
         if (Math.floor(g.tick) % 4 === 0) {
+          const curScore = Math.floor(g.score);
+          const curGold = g.gold;
+          const curBlue = g.blue;
+          const prev = hudPrevRef.current;
+          const addedParticles: Array<{ id: number; slot: 'score' | 'coins' | 'blue'; text: string; color: string }> = [];
+          const nextPop = { score: 0, coins: 0, blue: 0 };
+
+          if (curGold > prev.gold) {
+            const diffG = curGold - prev.gold;
+            nextPop.coins = Date.now();
+            addedParticles.push({
+              id: hudFloaterSeqRef.current++,
+              slot: 'coins',
+              text: `+${diffG} 🪙`,
+              color: '#fde047',
+            });
+          }
+          if (curBlue > prev.blue) {
+            const diffB = curBlue - prev.blue;
+            nextPop.blue = Date.now();
+            addedParticles.push({
+              id: hudFloaterSeqRef.current++,
+              slot: 'blue',
+              text: `+${diffB} 💎`,
+              color: '#38bdf8',
+            });
+          }
+          const milestone = Math.floor(curScore / 100);
+          if (milestone > prev.scoreMilestone && curScore >= 100) {
+            prev.scoreMilestone = milestone;
+            nextPop.score = Date.now();
+            addedParticles.push({
+              id: hudFloaterSeqRef.current++,
+              slot: 'score',
+              text: `${milestone * 100}m!`,
+              color: '#a3e635',
+            });
+          }
+          prev.score = curScore;
+          prev.gold = curGold;
+          prev.blue = curBlue;
+
+          if (nextPop.score || nextPop.coins || nextPop.blue) {
+            setHudPop(p => ({
+              score: nextPop.score || p.score,
+              coins: nextPop.coins || p.coins,
+              blue: nextPop.blue || p.blue,
+            }));
+          }
+          if (addedParticles.length > 0) {
+            setHudFloaters(list => [...list.slice(-5), ...addedParticles]);
+            const removeIds = new Set(addedParticles.map(p => p.id));
+            window.setTimeout(() => {
+              setHudFloaters(list => list.filter(p => !removeIds.has(p.id)));
+            }, 950);
+          }
+
           setHud({
-            score: Math.floor(g.score),
-            coins: g.gold + g.blue,
+            score: curScore,
+            coins: curGold + curBlue,
+            gold: curGold,
+            blue: curBlue,
             speedPct: Math.min(100, Math.round(((g.speed - 4.4) / 12) * 100)),
             jumps: g.totalJumps,
             boxjumps: g.boxjumps,
@@ -2101,17 +2175,63 @@ export function GameCanvas({
         className="w-full h-full block cursor-pointer touch-none"
       />
 
-      {/* TOP-LEFT HUD (Clean floating arcade pills + Combo Counter) */}
+      {/* TOP-LEFT HUD (Clean floating arcade pills + Scale Pop & Floating Particles) */}
       <div className="absolute top-2.5 left-2.5 sm:top-3.5 sm:left-4 z-10 flex flex-wrap items-center gap-2 pointer-events-none max-w-[74vw]">
-        <div className="flex flex-wrap items-center gap-2.5 sm:gap-4 rounded-2xl bg-slate-950/65 backdrop-blur-md border border-white/15 px-3 py-1.5 shadow-lg">
-          <div className="font-display text-sm sm:text-lg font-bold text-white flex items-baseline gap-1">
+        <div className="flex flex-wrap items-center gap-2.5 sm:gap-4 rounded-2xl bg-slate-950/70 backdrop-blur-md border border-white/15 px-3 py-1.5 shadow-lg">
+          <div className="relative font-display text-sm sm:text-lg font-bold text-white flex items-baseline gap-1">
             <span className="text-slate-300 text-xs uppercase tracking-wider">Score</span>
-            <span className="font-num text-white">{hud.score}m</span>
+            <span key={hudPop.score} className={`font-num text-white inline-block ${hudPop.score ? 'animate-hud-pop' : ''}`}>
+              {hud.score}m
+            </span>
+            {hudFloaters
+              .filter(f => f.slot === 'score')
+              .map(f => (
+                <span
+                  key={f.id}
+                  style={{ color: f.color }}
+                  className="animate-hud-float absolute -top-2 right-0 font-num text-xs font-extrabold whitespace-nowrap pointer-events-none drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]"
+                >
+                  {f.text}
+                </span>
+              ))}
           </div>
-          <div className="font-display text-sm sm:text-lg font-bold text-amber-300 flex items-baseline gap-1">
+
+          <div className="relative font-display text-sm sm:text-lg font-bold text-amber-300 flex items-baseline gap-1">
             <span className="text-amber-200/75 text-xs uppercase tracking-wider">Coins</span>
-            <span className="font-num">{hud.coins}</span>
+            <span key={hudPop.coins} className={`font-num inline-block ${hudPop.coins ? 'animate-hud-pop' : ''}`}>
+              {hud.gold}
+            </span>
+            {hudFloaters
+              .filter(f => f.slot === 'coins')
+              .map(f => (
+                <span
+                  key={f.id}
+                  style={{ color: f.color }}
+                  className="animate-hud-float absolute -top-2 right-0 font-num text-xs font-extrabold whitespace-nowrap pointer-events-none drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]"
+                >
+                  {f.text}
+                </span>
+              ))}
           </div>
+
+          <div className="relative font-display text-sm sm:text-lg font-bold text-sky-300 flex items-baseline gap-1">
+            <span className="text-sky-200/75 text-xs uppercase tracking-wider">TC</span>
+            <span key={hudPop.blue} className={`font-num inline-block ${hudPop.blue ? 'animate-hud-pop' : ''}`}>
+              {hud.blue}
+            </span>
+            {hudFloaters
+              .filter(f => f.slot === 'blue')
+              .map(f => (
+                <span
+                  key={f.id}
+                  style={{ color: f.color }}
+                  className="animate-hud-float absolute -top-2 right-0 font-num text-xs font-extrabold whitespace-nowrap pointer-events-none drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]"
+                >
+                  {f.text}
+                </span>
+              ))}
+          </div>
+
           <div className="font-display text-sm sm:text-lg font-bold text-lime-400 flex items-baseline gap-1">
             <span className="text-lime-200/75 text-xs uppercase tracking-wider">Best</span>
             <span className="font-num">{Math.max(user.best, hud.score)}</span>

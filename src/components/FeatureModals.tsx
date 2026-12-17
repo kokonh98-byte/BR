@@ -18,7 +18,7 @@ import { ItemVisualTile } from './ItemVisualTile';
 import type { ActiveModal } from './MainMenu';
 
 interface FeatureModalsProps {
-  modal: Exclude<ActiveModal, null | 'friends' | 'shop' | 'leaderboard' | 'missions' | 'profile' | 'luckySpin'>;
+  modal: Exclude<ActiveModal, null | 'friends' | 'crews' | 'shop' | 'leaderboard' | 'missions' | 'profile' | 'luckySpin'>;
   user: UserProfile;
   token: string;
   onUserUpdate: (u: UserProfile) => void;

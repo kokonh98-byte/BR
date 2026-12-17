@@ -57,7 +57,8 @@ export type DailyQuestMetric =
   | 'customClears'
   | 'boxjumps'
   | 'distance'
-  | 'marketplaceMinutes';
+  | 'marketplaceMinutes'
+  | 'powerups';
 
 export interface DailyQuestItem {
   id: string;
@@ -74,6 +75,7 @@ export interface DailyQuestItem {
 export interface DailyQuestsState {
   dateKey: string;
   quests: DailyQuestItem[];
+  bonusClaimed?: boolean;
 }
 
 export interface WeeklyPlayerStats {
@@ -81,6 +83,7 @@ export interface WeeklyPlayerStats {
   wins: number;
   earnings: number;
   bestLevelTimeMs: number | null;
+  playtimeMinutes?: number;
 }
 
 export type AvatarFrameId = 'classic' | 'gold' | 'emerald' | 'crimson' | 'cyber' | 'royal';
@@ -364,6 +367,23 @@ export interface UserProfile {
   lastLuckySpinTs?: number;
   dailyDepositedGold?: number;
   lastDepositResetTs?: string;
+  totalPlaytimeMinutes?: number;
+  crewId?: string;
+  crewTag?: string;
+  crewName?: string;
+  crewColor?: string;
+  dailyFriendGifts?: {
+    dateKey: string;
+    sentTo: string[];
+  };
+  weeklyRewardNotice?: {
+    cycleId: number;
+    summary: string;
+    packIds: string[];
+    gold: number;
+    blue: number;
+    ts: number;
+  } | null;
 }
 
 export interface PremShopItem {
@@ -638,12 +658,26 @@ export interface GlobalLeaderboardEntry {
   playerId?: number;
   username: string;
   skin: string;
+  equipped: EquippedOutfit;
+  dog: string;
   level: number;
   playerRank: UserRank;
+  gold: number;
+  blue: number;
   wins: number;
+  playtimeMinutes: number;
   earnings: number;
   bestLevelTimeMs: number | null;
   bestDistance: number;
+  crewTag?: string;
+  crewColor?: string;
+}
+
+export interface WeeklyCycleInfo {
+  cycleId: number;
+  startedAt: number;
+  endsAt: number;
+  remainingMs: number;
 }
 
 export type MarketplaceSectorId = 'sector-a' | 'sector-b' | 'sector-c';
@@ -681,6 +715,7 @@ export interface RoomCountsResponse {
   marketplace: Record<MarketplaceSectorId, number>;
   race: Record<'fast-lane' | 'chill-runs' | 'run-crew' | 'speed-trials', number>;
   minigame?: Record<MiniGameKind, number>;
+  bidding?: number;
   lockedRooms?: string[];
   roomBans?: Record<string, string[]>;
 }
@@ -803,6 +838,8 @@ export interface FriendStatusEntry {
   equipped: EquippedOutfit;
   dogEquipped: string;
   dogName: string;
+  canGiftToday?: boolean;
+  giftedToday?: boolean;
   achievements: string[];
   stats: {
     best: number;
@@ -1362,3 +1399,100 @@ export interface TradeReputationReview {
   adminNote?: string;
   pairTrades?: TradeLogEntry[];
 }
+
+// ---------- LIVE BIDDING WARS ----------
+export interface BiddingBidEntry {
+  id: string;
+  username: string;
+  skin: string;
+  rank: UserRank;
+  amount: number;
+  ts: number;
+}
+
+export interface BiddingChatMessage {
+  id: string;
+  username: string;
+  rank?: UserRank;
+  text: string;
+  isSystem?: boolean;
+  ts: number;
+}
+
+export interface BiddingHistoryEntry {
+  auctionId: string;
+  item: TradeItemRef;
+  rarity: Rarity;
+  winnerUsername: string | null;
+  finalBid: number;
+  endedAt: number;
+}
+
+export interface BiddingRoomState {
+  auctionId: string;
+  lotNumber: number;
+  status: 'active' | 'intermission';
+  item: TradeItemRef;
+  rarity: Rarity;
+  description: string;
+  startingBid: number;
+  currentBid: number;
+  minIncrement: number;
+  highestBidder: string | null;
+  highestBidderSkin: string | null;
+  highestBidderRank?: UserRank;
+  bidCount: number;
+  bids: BiddingBidEntry[];
+  startedAt: number;
+  endsAt: number;
+  serverNow: number;
+  overtimeExtendedSec: number;
+  lastWinnerUsername?: string | null;
+  lastWinningBid?: number;
+  nextLotAt?: number;
+  onlineCount: number;
+  history: BiddingHistoryEntry[];
+  chat: BiddingChatMessage[];
+}
+
+// ---------- RUN CREWS (CLANS & WEEKLY WARS) ----------
+export interface CrewMemberEntry {
+  username: string;
+  role: 'leader' | 'officer' | 'member';
+  skin: string;
+  level: number;
+  weeklyPoints: number;
+  totalPoints: number;
+  joinedAt: number;
+}
+
+export interface RunCrew {
+  id: string;
+  name: string;
+  tag: string;
+  emblem: string;
+  color: string;
+  description: string;
+  leaderUsername: string;
+  members: CrewMemberEntry[];
+  weekKey: string;
+  weeklyPoints: number;
+  totalPoints: number;
+  createdAt: number;
+}
+
+export interface CrewLeaderboardEntry {
+  rank: number;
+  id: string;
+  name: string;
+  tag: string;
+  emblem: string;
+  color: string;
+  description: string;
+  leaderUsername: string;
+  memberCount: number;
+  weeklyPoints: number;
+  totalPoints: number;
+  topMembers: Array<{ username: string; skin: string; weeklyPoints: number }>;
+}
+

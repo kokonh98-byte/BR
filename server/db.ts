@@ -30,6 +30,8 @@ import {
   applyCatalogState,
   BACKGROUNDS,
   BAR_DRINKS,
+  CREW_COLORS,
+  CREW_EMBLEMS,
   DAILY_QUEST_POOL,
   DEFAULT_MYSTERY_PACK_POOL,
   DEFAULT_MYSTERY_PACKS,
@@ -52,6 +54,7 @@ import {
   POWERUP_INFO,
   SKINS,
   STREAK_REWARDS,
+  WEEKLY_LEADERBOARD_REWARDS,
   WHEEL_SEGMENTS,
   xpForNextLevel,
 } from '../src/data/catalog.ts';
@@ -66,12 +69,18 @@ import {
   type AdminAuditEntry,
   type AdminCommandPermission,
   type AvatarFrameId,
+  type BiddingBidEntry,
+  type BiddingChatMessage,
+  type BiddingHistoryEntry,
+  type BiddingRoomState,
   type BotCategoryRule,
   type BotItemCategoryKey,
   type BotItemRule,
   type BotLogEntry,
   type BotsSystemConfig,
   type CatalogSyncPayload,
+  type CrewLeaderboardEntry,
+  type CrewMemberEntry,
   type CustomCatalogEntry,
   type CustomLevelData,
   type CustomLevelItemKind,
@@ -100,6 +109,7 @@ import {
   type PremShopItem,
   type PublicAuthConfig,
   type Rarity,
+  type RunCrew,
   type StripePublicConfig,
   type TradeItemRef,
   type TradeLogEntry,
@@ -107,6 +117,7 @@ import {
   type TradeSideOffer,
   type UserProfile,
   type UserRank,
+  type WeeklyCycleInfo,
   type WheelSegmentDef,
 } from '../src/types/game.ts';
 
@@ -403,6 +414,49 @@ interface DatabaseSchema {
   mysteryPackPool: MysteryPackPoolConfig;
   mysteryPacks: MysteryPackDef[];
   blacklistedTradeIds: string[];
+  crews: Record<string, RunCrew>;
+  weeklyCycle: { cycleId: number; startedAt: number; endsAt: number };
+  biddingState: BiddingRoomState;
+}
+
+const WEEKLY_CYCLE_MS = 7 * 24 * 60 * 60 * 1000;
+const AUCTION_LOT_MS = 60 * 60 * 1000; // Hourly auctions
+
+function createDefaultWeeklyCycle(now = Date.now()) {
+  return { cycleId: 1, startedAt: now, endsAt: now + WEEKLY_CYCLE_MS };
+}
+
+function createInitialBiddingState(lotNumber = 1, now = Date.now()): BiddingRoomState {
+  return {
+    auctionId: `lot_${lotNumber}_${now}`,
+    lotNumber,
+    status: 'active',
+    item: { kind: 'pack', id: 'mystery_pack_ultra', name: 'Ultra Mystery Pack' },
+    rarity: 'ultra',
+    description: 'Guaranteed Ultra / Cash / Event rarity item drop + bonus Gold & TC.',
+    startingBid: 10,
+    currentBid: 0,
+    minIncrement: 2,
+    highestBidder: null,
+    highestBidderSkin: null,
+    bidCount: 0,
+    bids: [],
+    startedAt: now,
+    endsAt: now + AUCTION_LOT_MS,
+    serverNow: now,
+    overtimeExtendedSec: 0,
+    onlineCount: 0,
+    history: [],
+    chat: [
+      {
+        id: 'bid_sys_welcome',
+        username: 'Auctioneer',
+        text: '🔨 Welcome to Live Bidding Wars! Hourly ultra-rare lots run every 60 minutes. Place bids with TC (💎)!',
+        isSystem: true,
+        ts: now,
+      },
+    ],
+  };
 }
 
 const DEFAULT_SETTINGS: ServerSettings = {
@@ -467,6 +521,9 @@ let db: DatabaseSchema = {
   mysteryPackPool: { ...DEFAULT_MYSTERY_PACK_POOL, entries: [] },
   mysteryPacks: DEFAULT_MYSTERY_PACKS.map(p => ({ ...p, entries: [...p.entries] })),
   blacklistedTradeIds: [],
+  crews: {},
+  weeklyCycle: createDefaultWeeklyCycle(),
+  biddingState: createInitialBiddingState(),
 };
 
 function syncCatalogRegistry() {
@@ -598,6 +655,9 @@ const KV_KEYS = [
   'wheelSegments',
   'mysteryPackPool',
   'mysteryPacks',
+  'crews',
+  'weeklyCycle',
+  'biddingState',
 ] as const;
 
 const streakMetaMap = new Map<string, StreakMetaRecord>();
@@ -945,6 +1005,34 @@ function hydrateMemoryFromCloudRows(payload: {
     blacklistedTradeIds: Array.isArray(kvMap.get('blacklistedTradeIds'))
       ? Array.from(new Set((kvMap.get('blacklistedTradeIds') as string[]).map(x => String(x || '').trim()).filter(Boolean)))
       : [],
+    crews:
+      kvMap.get('crews') && typeof kvMap.get('crews') === 'object'
+        ? (kvMap.get('crews') as Record<string, RunCrew>)
+        : {},
+    weeklyCycle: (() => {
+      const wc = kvMap.get('weeklyCycle') as Partial<DatabaseSchema['weeklyCycle']> | undefined;
+      if (wc && typeof wc.endsAt === 'number' && typeof wc.cycleId === 'number') {
+        return {
+          cycleId: Math.max(1, Math.floor(wc.cycleId)),
+          startedAt: Number(wc.startedAt) || Date.now(),
+          endsAt: Number(wc.endsAt) || Date.now() + WEEKLY_CYCLE_MS,
+        };
+      }
+      return createDefaultWeeklyCycle();
+    })(),
+    biddingState: (() => {
+      const bs = kvMap.get('biddingState') as Partial<BiddingRoomState> | undefined;
+      if (bs && bs.auctionId && bs.item?.id) {
+        return {
+          ...createInitialBiddingState(bs.lotNumber || 1),
+          ...bs,
+          bids: Array.isArray(bs.bids) ? bs.bids : [],
+          history: Array.isArray(bs.history) ? bs.history : [],
+          chat: Array.isArray(bs.chat) ? bs.chat : [],
+        };
+      }
+      return createInitialBiddingState();
+    })(),
   };
 
   if (payload.uploadRows.length > 0) {
@@ -1092,14 +1180,16 @@ export function getISOWeekKey(ts = Date.now()): string {
 }
 
 function generateDailyQuests(dateKey: string): DailyQuestsState {
-  const pool = [...DAILY_QUEST_POOL];
-  for (let i = pool.length - 1; i > 0; i -= 1) {
+  // Always surface core action missions (run 5000m, win 3 races, collect coins, use power-ups) with variety
+  const coreIds = ['dq_dist_5000', 'dq_win_3', 'dq_coins_150', 'dq_powerups_5'];
+  const core = DAILY_QUEST_POOL.filter(q => coreIds.includes(q.id));
+  const extras = DAILY_QUEST_POOL.filter(q => !coreIds.includes(q.id));
+  for (let i = extras.length - 1; i > 0; i -= 1) {
     const j = Math.floor(Math.random() * (i + 1));
-    const tmp = pool[i];
-    pool[i] = pool[j];
-    pool[j] = tmp;
+    [extras[i], extras[j]] = [extras[j], extras[i]];
   }
-  const picked: DailyQuestItem[] = pool.slice(0, 3).map(q => ({
+  const chosenPool = core.length >= 4 ? core.slice(0, 4) : [...core, ...extras].slice(0, 4);
+  const picked: DailyQuestItem[] = chosenPool.map(q => ({
     id: q.id,
     title: q.title,
     metric: q.metric,
@@ -1110,7 +1200,7 @@ function generateDailyQuests(dateKey: string): DailyQuestsState {
     rewardXp: q.rewardXp,
     claimed: false,
   }));
-  return { dateKey, quests: picked };
+  return { dateKey, quests: picked, bonusClaimed: false };
 }
 
 function ensureDailyAndWeekly(u: StoredUser) {
@@ -1118,14 +1208,21 @@ function ensureDailyAndWeekly(u: StoredUser) {
   if (!u.dailyQuests || u.dailyQuests.dateKey !== today || !Array.isArray(u.dailyQuests.quests) || u.dailyQuests.quests.length === 0) {
     u.dailyQuests = generateDailyQuests(today);
   }
+  if (typeof u.dailyQuests.bonusClaimed !== 'boolean') {
+    u.dailyQuests.bonusClaimed = false;
+  }
   const weekKey = getISOWeekKey();
-  if (!u.weeklyStats || u.weeklyStats.weekKey !== weekKey) {
+  if (!u.weeklyStats) {
     u.weeklyStats = {
       weekKey,
       wins: 0,
       earnings: 0,
       bestLevelTimeMs: null,
+      playtimeMinutes: 0,
     };
+  }
+  if (typeof u.weeklyStats.playtimeMinutes !== 'number') {
+    u.weeklyStats.playtimeMinutes = 0;
   }
 }
 
@@ -1576,6 +1673,23 @@ function ensureUserShape(u: StoredUser): StoredUser {
   if (typeof u.favoritePet !== 'string') u.favoritePet = u.dog?.equipped && u.dog.equipped !== 'none' ? u.dog.equipped : 'none';
   if (!Array.isArray(u.loginHistory)) u.loginHistory = [];
   if (u.loginHistory.length > 10) u.loginHistory = u.loginHistory.slice(0, 10);
+  if (typeof u.totalPlaytimeMinutes !== 'number' || !Number.isFinite(u.totalPlaytimeMinutes)) {
+    u.totalPlaytimeMinutes = 0;
+  }
+  if (!u.dailyFriendGifts || u.dailyFriendGifts.dateKey !== todayKey || !Array.isArray(u.dailyFriendGifts.sentTo)) {
+    u.dailyFriendGifts = { dateKey: todayKey, sentTo: [] };
+  }
+  if (u.crewId && db.crews && db.crews[u.crewId]) {
+    const crew = db.crews[u.crewId];
+    u.crewTag = crew.tag;
+    u.crewName = crew.name;
+    u.crewColor = crew.color;
+  } else {
+    u.crewId = undefined;
+    u.crewTag = undefined;
+    u.crewName = undefined;
+    u.crewColor = undefined;
+  }
   syncUserItemCounts(u);
   ensureDailyAndWeekly(u);
   return u;
@@ -1621,6 +1735,13 @@ export function toPublicUser(u: StoredUser): UserProfile {
     lastFreeWheelDate: u.lastFreeWheelDate,
     lastLuckySpinTs: u.lastLuckySpinTs || 0,
     dailyDepositedGold: u.dailyDepositedGold || 0,
+    totalPlaytimeMinutes: u.totalPlaytimeMinutes || 0,
+    crewId: u.crewId,
+    crewTag: u.crewTag,
+    crewName: u.crewName,
+    crewColor: u.crewColor,
+    dailyFriendGifts: u.dailyFriendGifts,
+    weeklyRewardNotice: u.weeklyRewardNotice ?? null,
     skin: u.skin,
     ownedSkins: u.ownedSkins,
     equipped: u.equipped,
@@ -2528,6 +2649,7 @@ export const store = {
     ensureUserShape(u);
     if ((u.powerups[key] || 0) <= 0) return { error: 'Out of stock' };
     u.powerups[key] -= 1;
+    advanceDailyQuest(u, 'powerups', 1);
     save();
     return { user: toPublicUser(u) };
   },
@@ -2740,8 +2862,49 @@ export const store = {
     u.blue += q.rewardBlue;
     addEarnings(u, q.rewardGold, q.rewardBlue);
     addXpAndCheckAchievements(u, q.rewardXp);
+    if (u.crewId && db.crews?.[u.crewId]) {
+      const crew = db.crews[u.crewId];
+      const weekKey = getISOWeekKey();
+      if (crew.weekKey !== weekKey) {
+        crew.weekKey = weekKey;
+        crew.weeklyPoints = 0;
+        for (const m of crew.members) m.weeklyPoints = 0;
+      }
+      crew.weeklyPoints += 25;
+      crew.totalPoints += 25;
+      const cm = crew.members.find(m => m.username.toLowerCase() === u.username.toLowerCase());
+      if (cm) {
+        cm.weeklyPoints += 25;
+        cm.totalPoints += 25;
+      }
+    }
     save();
     return { user: toPublicUser(u), quest: q };
+  },
+
+  claimDailyMissionsBonus(username: string) {
+    const u = db.users[username.toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    if (u.dailyQuests.bonusClaimed) {
+      return { error: 'Daily bonus chest already claimed today!' };
+    }
+    const allClaimed =
+      u.dailyQuests.quests.length > 0 && u.dailyQuests.quests.every(q => q.claimed);
+    if (!allClaimed) {
+      return { error: 'Complete and claim all Daily Missions first!' };
+    }
+    u.dailyQuests.bonusClaimed = true;
+    u.gold += 250;
+    u.blue += 3;
+    incrementItemCount(u, 'pack', 'mystery_pack_normal', 1);
+    addEarnings(u, 250, 3);
+    addXpAndCheckAchievements(u, 100);
+    save(true);
+    return {
+      user: toPublicUser(u),
+      reward: { gold: 250, blue: 3, packName: 'Normal Mystery Pack', xp: 100 },
+    };
   },
 
   tickMarketplaceTime(username: string) {
@@ -3238,6 +3401,7 @@ export const store = {
     const u = db.users[username.toLowerCase()];
     if (!u) return { error: 'User not found' };
     ensureUserShape(u);
+    const sentSet = new Set((u.dailyFriendGifts?.sentTo || []).map(x => x.toLowerCase()));
 
     const friends: FriendStatusEntry[] = [];
     for (const fName of u.friends) {
@@ -3245,6 +3409,7 @@ export const store = {
       if (!fu || fu.banned) continue;
       ensureUserShape(fu);
       const live = lookupLive(fu.username);
+      const giftedToday = sentSet.has(fu.username.toLowerCase());
       friends.push({
         playerId: fu.playerId,
         username: fu.username,
@@ -3257,6 +3422,8 @@ export const store = {
         equipped: { ...fu.equipped },
         dogEquipped: fu.dog?.equipped || 'none',
         dogName: fu.dog?.name || '',
+        canGiftToday: !giftedToday && sentSet.size < 15,
+        giftedToday,
         achievements: [...(fu.achievements || [])],
         stats: {
           best: fu.best || 0,
@@ -3283,6 +3450,50 @@ export const store = {
     });
 
     return { friends, requests };
+  },
+
+  sendFriendCoinBasket(fromUsername: string, targetUsernameRaw: string) {
+    const fromUser = db.users[(fromUsername || '').toLowerCase()];
+    const cleanTarget = (targetUsernameRaw || '').trim();
+    const targetUser = db.users[cleanTarget.toLowerCase()];
+    if (!fromUser) return { error: 'User not found' };
+    if (!targetUser || targetUser.banned) return { error: `Friend "${cleanTarget}" not found.` };
+    ensureUserShape(fromUser);
+    ensureUserShape(targetUser);
+
+    const isFriend = fromUser.friends.some(f => f.toLowerCase() === targetUser.username.toLowerCase());
+    if (!isFriend) {
+      return { error: 'You can only send a Coin Basket to players on your Friends list.' };
+    }
+
+    const today = getDayKey();
+    if (!fromUser.dailyFriendGifts || fromUser.dailyFriendGifts.dateKey !== today) {
+      fromUser.dailyFriendGifts = { dateKey: today, sentTo: [] };
+    }
+    const targetLow = targetUser.username.toLowerCase();
+    if (fromUser.dailyFriendGifts.sentTo.includes(targetLow)) {
+      return { error: `You already sent a Coin Basket to ${targetUser.username} today!` };
+    }
+    if (fromUser.dailyFriendGifts.sentTo.length >= 15) {
+      return { error: 'Daily Coin Basket limit (15 friends/day) reached!' };
+    }
+
+    fromUser.dailyFriendGifts.sentTo.push(targetLow);
+    targetUser.gold += 50;
+    addEarnings(targetUser, 50, 0);
+    addXpAndCheckAchievements(targetUser, 10);
+
+    fromUser.gold += 10;
+    addEarnings(fromUser, 10, 0);
+    addXpAndCheckAchievements(fromUser, 5);
+
+    save(true);
+    return {
+      senderUser: toPublicUser(fromUser),
+      targetUser: toPublicUser(targetUser),
+      giftGold: 50,
+      senderBonusGold: 10,
+    };
   },
 
   // ========== ATOMIC ESCROW RESOLUTION (COINFLIP & RACE WAGERS) ==========
@@ -3374,7 +3585,7 @@ export const store = {
     return { winner: toPublicUser(winner), updatedUsers };
   },
 
-  awardRacePodium(standings: Array<{ username: string; rank: number; score: number }>) {
+  awardRacePodium(standings: Array<{ username: string; rank: number; score: number }>, isCrewLobby = false) {
     if (standings.length < 2) return {};
     const rewards = [100, 50, 25, 0];
     const updated: Record<string, { user: UserProfile; prizeGold: number }> = {};
@@ -3393,6 +3604,18 @@ export const store = {
         advanceDailyQuest(u, 'mpWins', 1);
       } else {
         u.roundsLost += 1;
+      }
+      if (u.crewId && db.crews?.[u.crewId]) {
+        const baseCrewPts = entry.rank === 1 ? 35 : entry.rank === 2 ? 20 : 12;
+        const pts = baseCrewPts * (isCrewLobby ? 2 : 1);
+        const crew = db.crews[u.crewId];
+        crew.weeklyPoints += pts;
+        crew.totalPoints += pts;
+        const cm = crew.members.find(m => m.username.toLowerCase() === u.username.toLowerCase());
+        if (cm) {
+          cm.weeklyPoints += pts;
+          cm.totalPoints += pts;
+        }
       }
       addXpAndCheckAchievements(u, entry.rank === 1 ? 40 : 18);
       updated[u.username] = { user: toPublicUser(u), prizeGold };
@@ -3852,6 +4075,7 @@ export const store = {
       gold: number;
       blue: number;
       boxjumps?: number;
+      powerupsUsed?: number;
       isMultiplayer?: boolean;
       won?: boolean;
     },
@@ -3867,6 +4091,7 @@ export const store = {
     const gold = Math.floor(Math.max(0, Math.min(5000, Math.floor(Number(payload.gold) || 0))) * gMult);
     const blue = Math.max(0, Math.min(50, Math.floor(Number(payload.blue) || 0)));
     const boxjumps = Math.max(0, Math.min(500, Math.floor(Number(payload.boxjumps) || 0)));
+    const powerupsUsed = Math.max(0, Math.min(40, Math.floor(Number(payload.powerupsUsed) || 0)));
 
     u.best = Math.max(u.best, score);
     u.gold += gold;
@@ -3885,6 +4110,21 @@ export const store = {
     advanceDailyQuest(u, 'coins', gold);
     advanceDailyQuest(u, 'boxjumps', boxjumps);
     advanceDailyQuest(u, 'distance', score);
+    if (powerupsUsed > 0) {
+      advanceDailyQuest(u, 'powerups', powerupsUsed);
+    }
+
+    if (u.crewId && db.crews?.[u.crewId]) {
+      const crewPts = Math.max(2, Math.floor(score / 80) + (payload.won ? 15 : 0));
+      const crew = db.crews[u.crewId];
+      crew.weeklyPoints += crewPts;
+      crew.totalPoints += crewPts;
+      const cm = crew.members.find(m => m.username.toLowerCase() === u.username.toLowerCase());
+      if (cm) {
+        cm.weeklyPoints += crewPts;
+        cm.totalPoints += crewPts;
+      }
+    }
 
     const gainedXp = Math.floor(Math.max(12, Math.floor(score * 0.35) + gold * 2 + boxjumps * 5) * xMult);
     const unlockedAchievements = addXpAndCheckAchievements(u, gainedXp);
@@ -3921,48 +4161,714 @@ export const store = {
     return { user: toPublicUser(u), level: lvl || null };
   },
 
+  getWeeklyCycleInfo(): WeeklyCycleInfo {
+    const now = Date.now();
+    if (!db.weeklyCycle || typeof db.weeklyCycle.endsAt !== 'number') {
+      db.weeklyCycle = createDefaultWeeklyCycle(now);
+    }
+    return {
+      cycleId: db.weeklyCycle.cycleId,
+      startedAt: db.weeklyCycle.startedAt,
+      endsAt: db.weeklyCycle.endsAt,
+      remainingMs: Math.max(0, db.weeklyCycle.endsAt - now),
+    };
+  },
+
+  addPlaytimeMinute(username: string): UserProfile | null {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u || u.banned || u.isBot) return null;
+    ensureUserShape(u);
+    u.totalPlaytimeMinutes = (u.totalPlaytimeMinutes || 0) + 1;
+    u.weeklyStats.playtimeMinutes = (u.weeklyStats.playtimeMinutes || 0) + 1;
+    save();
+    return toPublicUser(u);
+  },
+
+  dismissWeeklyRewardNotice(username: string) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    u.weeklyRewardNotice = null;
+    save();
+    return { user: toPublicUser(u) };
+  },
+
+  checkAndRolloverWeeklyCycle(): {
+    rolledOver: boolean;
+    affectedUsers: UserProfile[];
+    cycle: WeeklyCycleInfo;
+  } {
+    const now = Date.now();
+    if (!db.weeklyCycle || typeof db.weeklyCycle.endsAt !== 'number') {
+      db.weeklyCycle = createDefaultWeeklyCycle(now);
+      save();
+      return { rolledOver: false, affectedUsers: [], cycle: this.getWeeklyCycleInfo() };
+    }
+    if (now < db.weeklyCycle.endsAt) {
+      return { rolledOver: false, affectedUsers: [], cycle: this.getWeeklyCycleInfo() };
+    }
+
+    const cycleId = db.weeklyCycle.cycleId;
+    const allEligible = Object.values(db.users).filter(u => !u.banned && !u.isBot);
+    for (const u of allEligible) ensureUserShape(u);
+
+    const mpTop10 = [...allEligible]
+      .filter(u => (u.weeklyStats?.wins || 0) > 0)
+      .sort((a, b) => (b.weeklyStats?.wins || 0) - (a.weeklyStats?.wins || 0) || b.best - a.best)
+      .slice(0, 10);
+
+    const timeTop10 = [...allEligible]
+      .filter(u => (u.weeklyStats?.playtimeMinutes || 0) > 0)
+      .sort(
+        (a, b) =>
+          (b.weeklyStats?.playtimeMinutes || 0) - (a.weeklyStats?.playtimeMinutes || 0) || b.best - a.best,
+      )
+      .slice(0, 10);
+
+    const rewardsMap = new Map<
+      string,
+      { user: StoredUser; summaries: string[]; packIds: string[]; gold: number; blue: number }
+    >();
+
+    const grantPrizeEntry = (u: StoredUser, categoryLabel: string, rank: number) => {
+      const rule = WEEKLY_LEADERBOARD_REWARDS.find(r => r.rank === rank);
+      if (!rule) return;
+      const key = u.username.toLowerCase();
+      const rec = rewardsMap.get(key) || {
+        user: u,
+        summaries: [],
+        packIds: [],
+        gold: 0,
+        blue: 0,
+      };
+      rec.summaries.push(`#${rank} ${categoryLabel} (${rule.label})`);
+      if (rule.packId) rec.packIds.push(rule.packId);
+      rec.gold += rule.gold || 0;
+      rec.blue += rule.blue || 0;
+      rewardsMap.set(key, rec);
+    };
+
+    mpTop10.forEach((u, idx) => grantPrizeEntry(u, 'MP Winners', idx + 1));
+    timeTop10.forEach((u, idx) => grantPrizeEntry(u, 'Time in Game', idx + 1));
+
+    // Weekly Run Crews War Prizes (Top 3 crews with points > 0)
+    const topCrews = Object.values(db.crews || {})
+      .filter(c => (c.weeklyPoints || 0) > 0 && c.members.length > 0)
+      .sort((a, b) => b.weeklyPoints - a.weeklyPoints)
+      .slice(0, 3);
+    const crewPackByRank = ['mystery_pack_rare', 'mystery_pack_prem', 'mystery_pack_event'];
+    const crewGoldByRank = [250, 150, 100];
+    topCrews.forEach((crew, cIdx) => {
+      const packId = crewPackByRank[cIdx];
+      const bonusGold = crewGoldByRank[cIdx] || 100;
+      for (const m of crew.members) {
+        const u = db.users[m.username.toLowerCase()];
+        if (!u || u.banned) continue;
+        const key = u.username.toLowerCase();
+        const rec = rewardsMap.get(key) || {
+          user: u,
+          summaries: [],
+          packIds: [],
+          gold: 0,
+          blue: 0,
+        };
+        rec.summaries.push(`#${cIdx + 1} Run Crew "${crew.name}"`);
+        if (packId) rec.packIds.push(packId);
+        rec.gold += bonusGold;
+        rewardsMap.set(key, rec);
+      }
+    });
+
+    const affectedUsers: UserProfile[] = [];
+    for (const rec of rewardsMap.values()) {
+      for (const pid of rec.packIds) {
+        incrementItemCount(rec.user, 'pack', pid, 1);
+      }
+      rec.user.gold += rec.gold;
+      rec.user.blue += rec.blue;
+      addEarnings(rec.user, rec.gold, rec.blue);
+      rec.user.weeklyRewardNotice = {
+        cycleId,
+        summary: rec.summaries.join(' · '),
+        packIds: rec.packIds,
+        gold: rec.gold,
+        blue: rec.blue,
+        ts: now,
+      };
+      affectedUsers.push(toPublicUser(rec.user));
+    }
+
+    // Reset Weekly Stats (MP Wins & Time in Game) and Crew weekly points for the new 7-day cycle
+    for (const u of Object.values(db.users)) {
+      ensureUserShape(u);
+      u.weeklyStats.wins = 0;
+      u.weeklyStats.earnings = 0;
+      u.weeklyStats.playtimeMinutes = 0;
+      u.weeklyStats.bestLevelTimeMs = null;
+    }
+    const nextWeekKey = getISOWeekKey(now);
+    for (const crew of Object.values(db.crews || {})) {
+      crew.weekKey = nextWeekKey;
+      crew.weeklyPoints = 0;
+      for (const m of crew.members) {
+        m.weeklyPoints = 0;
+      }
+    }
+
+    db.weeklyCycle = {
+      cycleId: cycleId + 1,
+      startedAt: now,
+      endsAt: now + WEEKLY_CYCLE_MS,
+    };
+    save(true);
+    return {
+      rolledOver: true,
+      affectedUsers,
+      cycle: this.getWeeklyCycleInfo(),
+    };
+  },
+
   getGlobalLeaderboard(
-    period: 'all' | 'weekly' = 'all',
-    sortBy: 'wins' | 'earnings' | 'times' = 'wins',
+    category: 'coins' | 'tc' | 'mpWins' | 'playtime' = 'coins',
   ): GlobalLeaderboardEntry[] {
-    const activeWeek = getISOWeekKey();
     const list = Object.values(db.users)
       .filter(u => !u.banned && !u.isBot)
       .map(u => {
         ensureUserShape(u);
-        const w = u.weeklyStats?.weekKey === activeWeek ? u.weeklyStats : { weekKey: activeWeek, wins: 0, earnings: 0, bestLevelTimeMs: null };
         return {
           playerId: u.playerId,
           username: u.username,
           skin: u.skin || 'ember',
+          equipped: { ...u.equipped },
+          dog: u.dog?.equipped || 'none',
           level: u.level || 1,
           playerRank: u.rank || 'player',
-          wins: period === 'weekly' ? w.wins : (u.roundsWon || 0),
-          earnings: period === 'weekly' ? w.earnings : (u.totalEarnings || 0),
-          bestLevelTimeMs: period === 'weekly' ? w.bestLevelTimeMs : (u.bestLevelTimeMs ?? null),
+          gold: Math.max(0, Math.floor(u.gold || 0)),
+          blue: Math.max(0, Math.floor(u.blue || 0)),
+          wins: Math.max(0, Math.floor(u.weeklyStats?.wins || 0)),
+          playtimeMinutes: Math.max(0, Math.floor(u.weeklyStats?.playtimeMinutes || 0)),
+          earnings: u.totalEarnings || 0,
+          bestLevelTimeMs: u.bestLevelTimeMs ?? null,
           bestDistance: u.best || 0,
+          crewTag: u.crewTag,
+          crewColor: u.crewColor,
         };
       });
 
     list.sort((a, b) => {
-      if (sortBy === 'earnings') {
-        return b.earnings - a.earnings || b.wins - a.wins || b.bestDistance - a.bestDistance;
+      if (category === 'tc') {
+        return b.blue - a.blue || b.gold - a.gold || b.bestDistance - a.bestDistance;
       }
-      if (sortBy === 'times') {
-        if (a.bestLevelTimeMs !== null && b.bestLevelTimeMs !== null) {
-          return a.bestLevelTimeMs - b.bestLevelTimeMs || b.wins - a.wins;
-        }
-        if (a.bestLevelTimeMs !== null) return -1;
-        if (b.bestLevelTimeMs !== null) return 1;
-        return b.bestDistance - a.bestDistance;
+      if (category === 'mpWins') {
+        return b.wins - a.wins || b.bestDistance - a.bestDistance || b.gold - a.gold;
       }
-      return b.wins - a.wins || b.earnings - a.earnings || b.bestDistance - a.bestDistance;
+      if (category === 'playtime') {
+        return b.playtimeMinutes - a.playtimeMinutes || b.wins - a.wins || b.bestDistance - a.bestDistance;
+      }
+      return b.gold - a.gold || b.blue - a.blue || b.bestDistance - a.bestDistance;
     });
 
-    return list.slice(0, 50).map((entry, idx) => ({
+    return list.slice(0, 10).map((entry, idx) => ({
       rank: idx + 1,
       ...entry,
     }));
+  },
+
+  // ========== RUN CREWS (CLANS & WEEKLY WARS) ==========
+  getCrewsState(username?: string) {
+    if (!db.crews || typeof db.crews !== 'object') db.crews = {};
+    const list: CrewLeaderboardEntry[] = Object.values(db.crews)
+      .filter(c => c && c.members && c.members.length > 0)
+      .sort((a, b) => b.weeklyPoints - a.weeklyPoints || b.totalPoints - a.totalPoints)
+      .map((c, idx) => {
+        // Refresh member skins/levels dynamically from db.users
+        const refreshedMembers = c.members.map(m => {
+          const mu = db.users[m.username.toLowerCase()];
+          return mu
+            ? { ...m, skin: mu.skin || m.skin, level: mu.level || m.level }
+            : m;
+        });
+        c.members = refreshedMembers;
+        const topMembers = [...refreshedMembers]
+          .sort((a, b) => b.weeklyPoints - a.weeklyPoints)
+          .slice(0, 3)
+          .map(m => ({ username: m.username, skin: m.skin, weeklyPoints: m.weeklyPoints }));
+        return {
+          rank: idx + 1,
+          id: c.id,
+          name: c.name,
+          tag: c.tag,
+          emblem: c.emblem,
+          color: c.color,
+          description: c.description,
+          leaderUsername: c.leaderUsername,
+          memberCount: c.members.length,
+          weeklyPoints: c.weeklyPoints,
+          totalPoints: c.totalPoints,
+          topMembers,
+        };
+      });
+
+    let myCrew: RunCrew | null = null;
+    if (username) {
+      const u = db.users[username.toLowerCase()];
+      if (u?.crewId && db.crews[u.crewId]) {
+        myCrew = db.crews[u.crewId];
+      }
+    }
+
+    return {
+      crews: list,
+      myCrew,
+      weeklyCycle: this.getWeeklyCycleInfo(),
+    };
+  },
+
+  createCrew(
+    username: string,
+    payload: { name: string; tag: string; emblem?: string; color?: string; description?: string },
+  ) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u || u.banned) return { error: 'User not found' };
+    ensureUserShape(u);
+    if (u.crewId && db.crews?.[u.crewId]) {
+      return { error: 'Leave your current Run Crew before creating a new one.' };
+    }
+    const name = String(payload.name || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 24);
+    const tag = String(payload.tag || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 5);
+    const description = String(payload.description || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 120);
+    if (name.length < 3) return { error: 'Crew name must be 3–24 characters.' };
+    if (tag.length < 2) return { error: 'Crew tag must be 2–5 letters/numbers.' };
+
+    if (!db.crews || typeof db.crews !== 'object') db.crews = {};
+    if (Object.values(db.crews).some(c => c.name.toLowerCase() === name.toLowerCase())) {
+      return { error: 'A Run Crew with that name already exists.' };
+    }
+    if (Object.values(db.crews).some(c => c.tag.toLowerCase() === tag.toLowerCase())) {
+      return { error: 'That Crew Tag is already taken.' };
+    }
+
+    const emblem = CREW_EMBLEMS.some(e => e.id === payload.emblem) ? payload.emblem! : 'bolt';
+    const color = CREW_COLORS.includes(String(payload.color || '')) ? String(payload.color) : CREW_COLORS[0];
+    const id = `crew_${crypto.randomBytes(5).toString('hex')}`;
+    const now = Date.now();
+    const crew: RunCrew = {
+      id,
+      name,
+      tag,
+      emblem,
+      color,
+      description: description || 'Racing together for weekly glory!',
+      leaderUsername: u.username,
+      members: [
+        {
+          username: u.username,
+          role: 'leader',
+          skin: u.skin || 'ember',
+          level: u.level || 1,
+          weeklyPoints: 0,
+          totalPoints: 0,
+          joinedAt: now,
+        },
+      ],
+      weekKey: getISOWeekKey(now),
+      weeklyPoints: 0,
+      totalPoints: 0,
+      createdAt: now,
+    };
+
+    db.crews[id] = crew;
+    u.crewId = id;
+    u.crewTag = tag;
+    u.crewName = name;
+    u.crewColor = color;
+    save(true);
+    return {
+      user: toPublicUser(u),
+      crew,
+      state: this.getCrewsState(u.username),
+    };
+  },
+
+  joinCrew(username: string, crewId: string) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u || u.banned) return { error: 'User not found' };
+    ensureUserShape(u);
+    if (!db.crews || !db.crews[crewId]) return { error: 'Run Crew not found.' };
+    const crew = db.crews[crewId];
+    if (u.crewId === crewId) return { error: 'You are already in this Run Crew.' };
+    if (u.crewId && db.crews[u.crewId]) {
+      return { error: 'Leave your current Run Crew first.' };
+    }
+    if (crew.members.length >= 25) return { error: 'This Run Crew is full (25/25 members).' };
+
+    crew.members.push({
+      username: u.username,
+      role: 'member',
+      skin: u.skin || 'ember',
+      level: u.level || 1,
+      weeklyPoints: 0,
+      totalPoints: 0,
+      joinedAt: Date.now(),
+    });
+    u.crewId = crew.id;
+    u.crewTag = crew.tag;
+    u.crewName = crew.name;
+    u.crewColor = crew.color;
+    save(true);
+    return {
+      user: toPublicUser(u),
+      crew,
+      state: this.getCrewsState(u.username),
+    };
+  },
+
+  leaveCrew(username: string) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    if (!u.crewId || !db.crews?.[u.crewId]) {
+      u.crewId = undefined;
+      u.crewTag = undefined;
+      u.crewName = undefined;
+      u.crewColor = undefined;
+      save();
+      return { user: toPublicUser(u), state: this.getCrewsState(u.username) };
+    }
+    const crew = db.crews[u.crewId];
+    crew.members = crew.members.filter(m => m.username.toLowerCase() !== u.username.toLowerCase());
+    if (crew.members.length === 0) {
+      delete db.crews[crew.id];
+    } else if (crew.leaderUsername.toLowerCase() === u.username.toLowerCase()) {
+      crew.members[0].role = 'leader';
+      crew.leaderUsername = crew.members[0].username;
+    }
+    u.crewId = undefined;
+    u.crewTag = undefined;
+    u.crewName = undefined;
+    u.crewColor = undefined;
+    save(true);
+    return { user: toPublicUser(u), state: this.getCrewsState(u.username) };
+  },
+
+  kickCrewMember(leaderUsername: string, targetUsername: string) {
+    const leader = db.users[(leaderUsername || '').toLowerCase()];
+    if (!leader || !leader.crewId || !db.crews?.[leader.crewId]) {
+      return { error: 'You are not in a Run Crew.' };
+    }
+    const crew = db.crews[leader.crewId];
+    if (crew.leaderUsername.toLowerCase() !== leader.username.toLowerCase()) {
+      return { error: 'Only the Crew Leader can remove members.' };
+    }
+    if (leader.username.toLowerCase() === targetUsername.toLowerCase()) {
+      return { error: 'Use Leave Crew instead.' };
+    }
+    const before = crew.members.length;
+    crew.members = crew.members.filter(m => m.username.toLowerCase() !== targetUsername.toLowerCase());
+    if (crew.members.length === before) return { error: 'Member not found in crew.' };
+
+    const target = db.users[targetUsername.toLowerCase()];
+    if (target) {
+      target.crewId = undefined;
+      target.crewTag = undefined;
+      target.crewName = undefined;
+      target.crewColor = undefined;
+    }
+    save(true);
+    return {
+      kickedUser: target ? toPublicUser(target) : null,
+      state: this.getCrewsState(leader.username),
+    };
+  },
+
+  // ========== LIVE BIDDING WARS ==========
+  pickNextAuctionLot(lotNumber: number): {
+    item: TradeItemRef;
+    rarity: Rarity;
+    description: string;
+    startingBid: number;
+    minIncrement: number;
+  } {
+    const candidates: Array<{
+      item: TradeItemRef;
+      rarity: Rarity;
+      description: string;
+      startingBid: number;
+      minIncrement: number;
+    }> = [
+      {
+        item: { kind: 'pack', id: 'mystery_pack_ultra', name: 'Ultra Mystery Pack' },
+        rarity: 'ultra',
+        description: 'Contains guaranteed Ultra / Cash / Event rarity items + bonus Gold & TC.',
+        startingBid: 10,
+        minIncrement: 2,
+      },
+      {
+        item: { kind: 'pack', id: 'mystery_pack_event', name: 'Event Mystery Pack' },
+        rarity: 'event',
+        description: 'Limited-edition seasonal & event drops with bonus Coins.',
+        startingBid: 6,
+        minIncrement: 1,
+      },
+      {
+        item: { kind: 'pack', id: 'mystery_pack_rare', name: 'Rare Mystery Pack' },
+        rarity: 'rare',
+        description: 'Rare-tier outfits, skins & collectibles vault crate.',
+        startingBid: 8,
+        minIncrement: 2,
+      },
+    ];
+
+    for (const s of getEffectiveSkins()) {
+      if (s.id === 'stick_white') continue;
+      if (s.rarity === 'ultra' || s.rarity === 'event' || s.rarity === 'rare' || s.rarity === 'cash' || s.currency === 'blue') {
+        const baseBid = s.currency === 'blue' ? Math.max(5, Math.floor(s.price * 0.6)) : 8;
+        candidates.push({
+          item: { kind: 'skin', id: s.id, name: s.name },
+          rarity: s.rarity,
+          description: s.bonus ? `Collector Skin · ${s.bonus}` : 'Rare Runner Skin from the Live Auction Vault.',
+          startingBid: Math.min(40, baseBid),
+          minIncrement: baseBid >= 15 ? 2 : 1,
+        });
+      }
+    }
+
+    for (const [cat, list] of Object.entries(getEffectiveItems())) {
+      for (const it of list) {
+        if (it.rarity === 'ultra' || it.rarity === 'event' || it.rarity === 'rare' || it.rarity === 'cash' || it.currency === 'blue') {
+          const baseBid = it.currency === 'blue' ? Math.max(4, Math.floor(it.price * 0.6)) : 6;
+          candidates.push({
+            item: { kind: cat as OutfitCategory, id: it.id, name: it.name },
+            rarity: it.rarity,
+            description: it.bonus ? `Equipped Bonus · ${it.bonus}` : `Rare ${cat} cosmetic from the Auction House.`,
+            startingBid: Math.min(35, baseBid),
+            minIncrement: baseBid >= 12 ? 2 : 1,
+          });
+        }
+      }
+    }
+
+    const idx = (lotNumber + Math.floor(Math.random() * candidates.length)) % candidates.length;
+    return candidates[idx] || candidates[0];
+  },
+
+  getBiddingState(onlineCount = 0): BiddingRoomState {
+    if (!db.biddingState || !db.biddingState.auctionId) {
+      db.biddingState = createInitialBiddingState(1);
+    }
+    return {
+      ...db.biddingState,
+      onlineCount,
+      serverNow: Date.now(),
+    };
+  },
+
+  placeAuctionBid(username: string, amountRaw: number, onlineCount = 0) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u || u.banned) return { error: 'Account unavailable for bidding.' };
+    ensureUserShape(u);
+
+    const st = db.biddingState;
+    if (!st || st.status !== 'active') {
+      return { error: 'Auction is currently between lots. Wait for the next lot!' };
+    }
+    const now = Date.now();
+    if (now >= st.endsAt) {
+      return { error: 'This auction lot has already ended!' };
+    }
+    if (st.highestBidder && st.highestBidder.toLowerCase() === u.username.toLowerCase()) {
+      return { error: 'You already hold the highest bid!' };
+    }
+
+    const minRequired = st.highestBidder ? st.currentBid + st.minIncrement : st.startingBid;
+    const amount = Math.floor(Number(amountRaw) || 0);
+    if (!Number.isFinite(amount) || amount < minRequired) {
+      return { error: `Minimum bid is ${minRequired} TC.` };
+    }
+    if (u.blue < amount) {
+      return { error: `You need ${amount} TC (you have ${u.blue} TC).` };
+    }
+
+    // Refund previous highest bidder immediately
+    const updatedUsers: Record<string, UserProfile> = {};
+    let outbidUsername: string | null = null;
+    if (st.highestBidder && st.currentBid > 0) {
+      const prev = db.users[st.highestBidder.toLowerCase()];
+      if (prev) {
+        ensureUserShape(prev);
+        prev.blue += st.currentBid;
+        updatedUsers[prev.username] = toPublicUser(prev);
+        outbidUsername = prev.username;
+      }
+    }
+
+    // Deduct new escrow bid
+    u.blue -= amount;
+    updatedUsers[u.username] = toPublicUser(u);
+
+    st.currentBid = amount;
+    st.highestBidder = u.username;
+    st.highestBidderSkin = u.skin || 'ember';
+    st.highestBidderRank = u.rank || 'player';
+    st.bidCount = (st.bidCount || 0) + 1;
+
+    const bidEntry: BiddingBidEntry = {
+      id: `bid_${crypto.randomBytes(4).toString('hex')}`,
+      username: u.username,
+      skin: u.skin || 'ember',
+      rank: u.rank || 'player',
+      amount,
+      ts: now,
+    };
+    st.bids.unshift(bidEntry);
+    if (st.bids.length > 25) st.bids.length = 25;
+
+    let overtimeExtended = false;
+    if (st.endsAt - now < 15_000) {
+      st.endsAt = Math.min(now + 25_000, st.endsAt + 15_000);
+      st.overtimeExtendedSec = (st.overtimeExtendedSec || 0) + 15;
+      overtimeExtended = true;
+    }
+
+    const msg: BiddingChatMessage = {
+      id: `bchat_${crypto.randomBytes(4).toString('hex')}`,
+      username: 'Auctioneer',
+      text: overtimeExtended
+        ? `🔥 OVERTIME BID! ${u.username} bid ${amount} TC on ${st.item.name} — Timer extended!`
+        : `💎 ${u.username} placed the top bid: ${amount} TC!`,
+      isSystem: true,
+      ts: now,
+    };
+    st.chat.push(msg);
+    if (st.chat.length > 50) st.chat = st.chat.slice(-50);
+
+    save(true);
+    return {
+      state: this.getBiddingState(onlineCount),
+      updatedUsers,
+      outbidUsername,
+      overtimeExtended,
+    };
+  },
+
+  addAuctionChatMessage(username: string, textRaw: string, onlineCount = 0) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u || u.banned) return { error: 'User not found' };
+    const text = String(textRaw || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 140);
+    if (!text) return { error: 'Message empty' };
+    const st = db.biddingState;
+    const msg: BiddingChatMessage = {
+      id: `bchat_${crypto.randomBytes(4).toString('hex')}`,
+      username: u.username,
+      rank: u.rank || 'player',
+      text,
+      ts: Date.now(),
+    };
+    st.chat.push(msg);
+    if (st.chat.length > 50) st.chat = st.chat.slice(-50);
+    save();
+    return { state: this.getBiddingState(onlineCount) };
+  },
+
+  checkAndTickAuction(onlineCount = 0): {
+    event: 'ended' | 'started';
+    winnerUsername?: string | null;
+    item?: TradeItemRef;
+    finalBid?: number;
+    updatedUser?: UserProfile;
+    state: BiddingRoomState;
+  } | null {
+    const st = db.biddingState;
+    if (!st) {
+      db.biddingState = createInitialBiddingState(1);
+      return null;
+    }
+    const now = Date.now();
+    if (st.status === 'active' && now >= st.endsAt) {
+      let updatedUser: UserProfile | undefined;
+      const winnerName = st.highestBidder;
+      const finalBid = st.currentBid;
+      if (winnerName) {
+        const w = db.users[winnerName.toLowerCase()];
+        if (w) {
+          ensureUserShape(w);
+          addTradeItem(w, st.item);
+          addXpAndCheckAchievements(w, 60);
+          updatedUser = toPublicUser(w);
+        }
+      }
+      const hist: BiddingHistoryEntry = {
+        auctionId: st.auctionId,
+        item: st.item,
+        rarity: st.rarity,
+        winnerUsername: winnerName,
+        finalBid,
+        endedAt: now,
+      };
+      st.history.unshift(hist);
+      if (st.history.length > 15) st.history.length = 15;
+      st.status = 'intermission';
+      st.lastWinnerUsername = winnerName;
+      st.lastWinningBid = finalBid;
+      st.nextLotAt = now + 15_000;
+      st.chat.push({
+        id: `bchat_${crypto.randomBytes(4).toString('hex')}`,
+        username: 'Auctioneer',
+        text: winnerName
+          ? `🔨 SOLD! ${winnerName} won ${st.item.name} for ${finalBid} TC! Next hourly lot starts in 15s.`
+          : `🔨 Lot closed with no bids (${st.item.name}). Next hourly lot starts in 15s!`,
+        isSystem: true,
+        ts: now,
+      });
+      if (st.chat.length > 50) st.chat = st.chat.slice(-50);
+      save(true);
+      return {
+        event: 'ended',
+        winnerUsername: winnerName,
+        item: st.item,
+        finalBid,
+        updatedUser,
+        state: this.getBiddingState(onlineCount),
+      };
+    }
+
+    if (st.status === 'intermission' && st.nextLotAt && now >= st.nextLotAt) {
+      const nextLot = (st.lotNumber || 1) + 1;
+      const picked = this.pickNextAuctionLot(nextLot);
+      st.auctionId = `lot_${nextLot}_${now}`;
+      st.lotNumber = nextLot;
+      st.status = 'active';
+      st.item = picked.item;
+      st.rarity = picked.rarity;
+      st.description = picked.description;
+      st.startingBid = picked.startingBid;
+      st.currentBid = 0;
+      st.minIncrement = picked.minIncrement;
+      st.highestBidder = null;
+      st.highestBidderSkin = null;
+      st.highestBidderRank = undefined;
+      st.bidCount = 0;
+      st.bids = [];
+      st.startedAt = now;
+      st.endsAt = now + AUCTION_LOT_MS;
+      st.overtimeExtendedSec = 0;
+      st.nextLotAt = undefined;
+      st.chat.push({
+        id: `bchat_${crypto.randomBytes(4).toString('hex')}`,
+        username: 'Auctioneer',
+        text: `🔔 Lot #${nextLot} LIVE NOW: ${picked.item.name} (${String(picked.rarity).toUpperCase()}) · Starting bid ${picked.startingBid} TC!`,
+        isSystem: true,
+        ts: now,
+      });
+      if (st.chat.length > 50) st.chat = st.chat.slice(-50);
+      save(true);
+      return {
+        event: 'started',
+        state: this.getBiddingState(onlineCount),
+      };
+    }
+
+    return null;
   },
 
   setAutoMute(username: string, durationMs = 5 * 60 * 1000) {
@@ -6461,6 +7367,9 @@ export const store = {
       wheelSegments: WHEEL_SEGMENTS.map(s => ({ ...s })),
       mysteryPackPool: { ...DEFAULT_MYSTERY_PACK_POOL, entries: [] },
       mysteryPacks: DEFAULT_MYSTERY_PACKS.map(p => ({ ...p, entries: [...p.entries] })),
+      crews: {},
+      weeklyCycle: createDefaultWeeklyCycle(),
+      biddingState: createInitialBiddingState(),
     };
     syncCatalogRegistry();
     save(true);

@@ -31,6 +31,7 @@ export type ActiveModal =
   | null
   | 'profile'
   | 'friends'
+  | 'crews'
   | 'shop'
   | 'streak'
   | 'luckySpin'
@@ -69,6 +70,36 @@ export function MainMenu({
   const [sfxOn, setSfxOn] = useState(sound.sfxEnabled);
   const [, setCatRev] = useState(0);
   const hopRef = useRef(0);
+  const prevCurrencyRef = useRef({ gold: user.gold, blue: user.blue });
+  const [menuHudPop, setMenuHudPop] = useState({ gold: 0, blue: 0 });
+  const [menuFloaters, setMenuFloaters] = useState<Array<{ id: number; kind: 'gold' | 'blue'; text: string }>>([]);
+  const floaterSeqRef = useRef(1);
+
+  useEffect(() => {
+    const prev = prevCurrencyRef.current;
+    const nextFloaters: Array<{ id: number; kind: 'gold' | 'blue'; text: string }> = [];
+    const nextPop = { gold: 0, blue: 0 };
+    if (user.gold > prev.gold) {
+      nextPop.gold = Date.now();
+      nextFloaters.push({ id: floaterSeqRef.current++, kind: 'gold', text: `+${user.gold - prev.gold} 🪙` });
+    }
+    if (user.blue > prev.blue) {
+      nextPop.blue = Date.now();
+      nextFloaters.push({ id: floaterSeqRef.current++, kind: 'blue', text: `+${user.blue - prev.blue} 💎` });
+    }
+    prev.gold = user.gold;
+    prev.blue = user.blue;
+    if (nextPop.gold || nextPop.blue) {
+      setMenuHudPop(p => ({ gold: nextPop.gold || p.gold, blue: nextPop.blue || p.blue }));
+    }
+    if (nextFloaters.length > 0) {
+      setMenuFloaters(list => [...list.slice(-4), ...nextFloaters]);
+      const rm = new Set(nextFloaters.map(f => f.id));
+      window.setTimeout(() => {
+        setMenuFloaters(list => list.filter(f => !rm.has(f.id)));
+      }, 950);
+    }
+  }, [user.gold, user.blue]);
 
   useEffect(() => {
     return subscribeCatalog(() => setCatRev(v => v + 1));
@@ -198,10 +229,16 @@ export function MainMenu({
             );
           })()}
 
-          {/* Blue Coins */}
-          <div className="flex items-center gap-1.5 bg-slate-950/70 backdrop-blur-md border border-white/20 rounded-full pl-2 pr-1 py-0.5 sm:py-1 shadow-lg">
+          {/* TC (Trade Coins) */}
+          <div
+            title="TC (Trade Coins)"
+            className="relative flex items-center gap-1.5 bg-slate-950/75 backdrop-blur-md border border-sky-400/35 rounded-full pl-2 pr-1 py-0.5 sm:py-1 shadow-lg"
+          >
             <span className="w-4 h-4 sm:w-5 sm:h-5 rounded-full bg-gradient-to-b from-sky-300 to-blue-600 border border-white/80 shadow-inner" />
-            <span className="font-num text-xs sm:text-sm font-bold text-white px-0.5 sm:px-1">{user.blue}</span>
+            <span className="text-[10px] font-display font-extrabold text-sky-300 hidden sm:inline">TC</span>
+            <span key={menuHudPop.blue} className={`font-num text-xs sm:text-sm font-bold text-white px-0.5 sm:px-1 inline-block ${menuHudPop.blue ? 'animate-hud-pop' : ''}`}>
+              {user.blue}
+            </span>
             <button
               onClick={() => { sound.click(); onOpenModal('shop'); }}
               title="Open Shops"
@@ -209,12 +246,27 @@ export function MainMenu({
             >
               <Plus className="w-3.5 h-3.5 stroke-[3]" />
             </button>
+            {menuFloaters
+              .filter(f => f.kind === 'blue')
+              .map(f => (
+                <span
+                  key={f.id}
+                  className="animate-hud-float absolute -bottom-5 left-1/2 -translate-x-1/2 font-num text-xs font-extrabold text-sky-300 whitespace-nowrap pointer-events-none drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]"
+                >
+                  {f.text}
+                </span>
+              ))}
           </div>
 
           {/* Gold Coins */}
-          <div className="flex items-center gap-1.5 bg-slate-950/70 backdrop-blur-md border border-white/20 rounded-full pl-2 pr-1 py-0.5 sm:py-1 shadow-lg">
+          <div
+            title="Gold Coins"
+            className="relative flex items-center gap-1.5 bg-slate-950/75 backdrop-blur-md border border-amber-400/35 rounded-full pl-2 pr-1 py-0.5 sm:py-1 shadow-lg"
+          >
             <span className="w-4 h-4 sm:w-5 sm:h-5 rounded-full bg-gradient-to-b from-yellow-300 to-amber-500 border border-yellow-100 shadow-inner" />
-            <span className="font-num text-xs sm:text-sm font-bold text-white px-0.5 sm:px-1">{user.gold}</span>
+            <span key={menuHudPop.gold} className={`font-num text-xs sm:text-sm font-bold text-white px-0.5 sm:px-1 inline-block ${menuHudPop.gold ? 'animate-hud-pop' : ''}`}>
+              {user.gold}
+            </span>
             <button
               onClick={() => { sound.click(); onOpenModal('shop'); }}
               title="Open Shops"
@@ -222,6 +274,16 @@ export function MainMenu({
             >
               <Plus className="w-3.5 h-3.5 stroke-[3]" />
             </button>
+            {menuFloaters
+              .filter(f => f.kind === 'gold')
+              .map(f => (
+                <span
+                  key={f.id}
+                  className="animate-hud-float absolute -bottom-5 left-1/2 -translate-x-1/2 font-num text-xs font-extrabold text-amber-300 whitespace-nowrap pointer-events-none drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]"
+                >
+                  {f.text}
+                </span>
+              ))}
           </div>
 
           <button
@@ -308,11 +370,19 @@ export function MainMenu({
 
                 <div className="flex-1 min-w-0">
                   <div
-                    className={`font-display text-lg font-bold truncate leading-tight ${
+                    className={`font-display text-lg font-bold truncate leading-tight flex items-center gap-1.5 ${
                       menuBannerUrl ? 'text-white' : theme.textPrimary
                     }`}
                   >
-                    {user.username}
+                    {user.crewTag && (
+                      <span
+                        style={{ borderColor: user.crewColor || '#22d3ee', color: user.crewColor || '#67e8f9' }}
+                        className="px-1.5 py-0.2 rounded bg-slate-950/85 border font-num text-[11px] font-extrabold shrink-0"
+                      >
+                        [{user.crewTag}]
+                      </span>
+                    )}
+                    <span className="truncate">{user.username}</span>
                   </div>
                   <div
                     className={`flex items-center gap-2 text-xs font-bold mt-0.5 ${
@@ -444,18 +514,33 @@ export function MainMenu({
             </button>
           )}
 
-          <button
-            onClick={() => { sound.click(); onOpenModal('achievements'); }}
-            className="arcade-btn w-full py-2 [@media(max-height:500px)]:py-1 px-3 rounded-2xl bg-slate-950/75 backdrop-blur-md border border-white/15 text-white shadow-lg flex flex-col items-center cursor-pointer"
-          >
-            <div className="flex items-center gap-1.5 font-display text-sm font-bold">
-              <Award className="w-4 h-4 text-amber-400" />
-              <span>Achievements</span>
-            </div>
-            <span className="font-num text-[11px] text-amber-300 font-semibold">
-              {user.achievements.length} of 31 earned
-            </span>
-          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              onClick={() => { sound.click(); onOpenModal('achievements'); }}
+              className="arcade-btn w-full py-2 [@media(max-height:500px)]:py-1 px-2.5 rounded-2xl bg-slate-950/75 backdrop-blur-md border border-white/15 text-white shadow-lg flex flex-col items-center cursor-pointer"
+            >
+              <div className="flex items-center gap-1 font-display text-xs sm:text-sm font-bold">
+                <Award className="w-4 h-4 text-amber-400" />
+                <span>Achievements</span>
+              </div>
+              <span className="font-num text-[10px] sm:text-[11px] text-amber-300 font-semibold">
+                {user.achievements.length} / 31 earned
+              </span>
+            </button>
+
+            <button
+              onClick={() => { sound.click(); onOpenModal('crews'); }}
+              className="arcade-btn w-full py-2 [@media(max-height:500px)]:py-1 px-2.5 rounded-2xl bg-slate-950/75 backdrop-blur-md border border-cyan-400/35 text-white shadow-lg flex flex-col items-center cursor-pointer"
+            >
+              <div className="flex items-center gap-1 font-display text-xs sm:text-sm font-bold">
+                <Shield className="w-4 h-4 text-cyan-400" />
+                <span>Run Crews</span>
+              </div>
+              <span className="font-num text-[10px] sm:text-[11px] text-cyan-300 font-semibold truncate max-w-full">
+                {user.crewTag ? `[${user.crewTag}] Wars` : 'Weekly Wars'}
+              </span>
+            </button>
+          </div>
 
           <div className="grid grid-cols-2 gap-2">
             <button
@@ -463,7 +548,7 @@ export function MainMenu({
               className="arcade-btn relative h-10 [@media(max-height:500px)]:h-9 px-2 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/15 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
             >
               <Target className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Daily Quests</span>
+              <span>Daily Missions</span>
               {claimableQuests > 0 && (
                 <span className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-emerald-500 border border-white text-[10px] font-num font-extrabold flex items-center justify-center">
                   {claimableQuests}

@@ -3,6 +3,7 @@ import { Dices, ShieldAlert, Swords, X } from 'lucide-react';
 import { io, type Socket } from 'socket.io-client';
 import { AdminPanel } from './components/AdminPanel';
 import { AuthScreen } from './components/AuthScreen';
+import { BiddingRoomView } from './components/BiddingRoomView';
 import { SkinThumb } from './components/CharacterPreview';
 import { DailyLuckySpinModal } from './components/DailyLuckySpinModal';
 import { DailyQuestsModal } from './components/DailyQuestsModal';
@@ -21,6 +22,7 @@ import { MultiplayerModal } from './components/MultiplayerModal';
 import { OpenWorld } from './components/OpenWorld';
 import { ProfileModal } from './components/ProfileModal';
 import { LandscapePromptBanner, OfflineIndicator } from './components/PWAControls';
+import { RunCrewsModal } from './components/RunCrewsModal';
 import { ShopModal } from './components/ShopModal';
 import { SingleplayerModal } from './components/SingleplayerModal';
 import { TradeModal } from './components/TradeModal';
@@ -53,6 +55,7 @@ type ScreenView =
   | 'menu'
   | 'world'
   | 'marketplace'
+  | 'bidding'
   | 'minigames'
   | 'inventory'
   | 'single'
@@ -345,6 +348,18 @@ export default function App() {
     s.on('friends:updated', () => {
       void refreshFriendBadgesRef.current(token, false);
     });
+    s.on('friends:gift_received', (d: { fromUsername?: string; gold?: number }) => {
+      sound.coin(false);
+      showToastRef.current(
+        `🧺 ${d?.fromUsername || 'A friend'} sent you a free Coin Basket (+${d?.gold || 50} 🪙)!`,
+      );
+    });
+    s.on('weekly:reset', (cycle: { cycleId?: number }) => {
+      sound.victory();
+      showToastRef.current(
+        `🏆 Weekly Cycle #${cycle?.cycleId || ''} started! Top 10 & Crew War prizes awarded!`,
+      );
+    });
     s.on('user:sync', (updated: UserProfile) => {
       setUser(updated);
     });
@@ -591,6 +606,63 @@ export default function App() {
     setScreen(dest);
   }, [screen, activeCustomLevel, returnScreen]);
 
+  const handleQuickJoinFriend = useCallback(
+    (friend: FriendStatusEntry) => {
+      const roomId = friend.roomId || '';
+      if (!friend.online || !roomId) {
+        showToast(`${friend.username} is not in a joinable room right now.`);
+        return;
+      }
+      setActiveModal(null);
+      setShowSingleChooser(false);
+      setShowMultiChooser(false);
+      if (roomId === 'bidding') {
+        setScreen('bidding');
+        showToast(`Joined ${friend.username} in Live Bidding Wars!`);
+        return;
+      }
+      if (roomId === 'sector-a' || roomId === 'sector-b' || roomId === 'sector-c') {
+        setMarketSectorId(roomId);
+        setScreen('marketplace');
+        showToast(`Joined ${friend.username} in Marketplace (${roomId.toUpperCase()})!`);
+        return;
+      }
+      if (
+        roomId === 'marketroom-a' ||
+        roomId === 'marketroom-b' ||
+        roomId === 'casino-a' ||
+        roomId === 'casino-b'
+      ) {
+        setWorldRoomId(roomId);
+        setScreen('world');
+        showToast(`Joined ${friend.username} in ${friend.location}!`);
+        return;
+      }
+      if (roomId.startsWith('minigame:')) {
+        const kind = roomId.slice('minigame:'.length) as MiniGameKind;
+        setMiniGameKind(kind);
+        setScreen('minigames');
+        showToast(`Joined ${friend.username} in ${friend.location}!`);
+        return;
+      }
+      if (
+        roomId === 'fast-lane' ||
+        roomId === 'chill-runs' ||
+        roomId === 'run-crew' ||
+        roomId === 'speed-trials' ||
+        roomId.startsWith('private-')
+      ) {
+        setOpenWagerOnJoin(false);
+        setRaceLobbyId(roomId as RaceLobbyId);
+        setScreen('multi');
+        showToast(`Joined ${friend.username}'s race lobby!`);
+        return;
+      }
+      showToast(`${friend.username} is currently in ${friend.location || 'Singleplayer'}.`);
+    },
+    [showToast],
+  );
+
   if (screen === 'admin') {
     const activeAdminSession =
       adminSession && Date.now() - adminSession.lastActivity <= 10 * 60 * 1000 ? adminSession : null;
@@ -773,6 +845,14 @@ export default function App() {
           onOpenStreak={() => setActiveModal('streak')}
           onInitiateTrade={targetSocketId => socket?.emit('trade:request', { targetSocketId })}
           onInviteFriendTrade={targetUsername => socket?.emit('trade:invite_friend', { targetUsername })}
+          onJoinFriendRoom={handleQuickJoinFriend}
+        />
+      ) : screen === 'bidding' ? (
+        <BiddingRoomView
+          user={user}
+          socket={socket}
+          onUserUpdate={setUser}
+          onLeave={() => setScreen('menu')}
         />
       ) : screen === 'marketplace' ? (
         <MarketplaceView
@@ -867,6 +947,14 @@ export default function App() {
             setMiniGameKind(kind);
             setScreen('minigames');
           }}
+          onOpenBiddingRoom={() => {
+            setShowMultiChooser(false);
+            setScreen('bidding');
+          }}
+          onOpenCrews={() => {
+            setShowMultiChooser(false);
+            setActiveModal('crews');
+          }}
           onClose={() => setShowMultiChooser(false)}
         />
       )}
@@ -883,9 +971,26 @@ export default function App() {
           onCreatePrivateLobby={() => {
             socket?.emit('race:private_create');
           }}
+          onJoinFriendRoom={handleQuickJoinFriend}
+          onUserUpdate={setUser}
           onFriendsCountChange={(onCnt, reqCnt) => {
             setOnlineFriendsCount(onCnt);
             setPendingFriendRequests(reqCnt);
+          }}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === 'crews' && (
+        <RunCrewsModal
+          token={token}
+          socket={socket}
+          user={user}
+          onUserUpdate={setUser}
+          onJoinCrewLobby={() => {
+            setOpenWagerOnJoin(false);
+            setRaceLobbyId('run-crew');
+            setScreen('multi');
           }}
           onClose={() => setActiveModal(null)}
         />
@@ -903,6 +1008,9 @@ export default function App() {
       {activeModal === 'leaderboard' && (
         <GlobalLeaderboardModal
           currentUsername={user.username}
+          user={user}
+          token={token}
+          onUserUpdate={setUser}
           onClose={() => setActiveModal(null)}
         />
       )}
@@ -937,6 +1045,7 @@ export default function App() {
       {activeModal &&
         activeModal !== 'profile' &&
         activeModal !== 'friends' &&
+        activeModal !== 'crews' &&
         activeModal !== 'shop' &&
         activeModal !== 'leaderboard' &&
         activeModal !== 'missions' &&
@@ -954,6 +1063,19 @@ export default function App() {
             }}
           />
         )}
+
+      {screen === 'menu' && !activeModal && user.weeklyRewardNotice && (
+        <button
+          type="button"
+          onClick={() => {
+            sound.click();
+            setActiveModal('leaderboard');
+          }}
+          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 px-4 py-2 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-300 to-emerald-400 border-2 border-slate-950 text-slate-950 font-display text-xs sm:text-sm font-extrabold shadow-2xl cursor-pointer animate-bounce"
+        >
+          🏆 Weekly Prize Credited! {user.weeklyRewardNotice.summary} — Click to View
+        </button>
+      )}
 
       {(incomingTrade || activeTrade) && (
         <TradeModal

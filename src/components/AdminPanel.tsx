@@ -77,6 +77,7 @@ import {
   type AdminCommandPermission,
   type AvatarFrameId,
   type BotLogEntry,
+  type CanonicalRarity,
   type CatalogSyncPayload,
   type CustomLevelData,
   type GameLogEntry,
@@ -102,7 +103,7 @@ import {
 } from '../types/game';
 import { OPEN_WORLD_STATION_LOCKS } from '../data/worldLayout';
 import { apiFetch, SERVER_BASE } from '../utils/api';
-import { getRarityMeta } from '../utils/rarity';
+import { getRarityMeta, normalizeRarity, RARITY_LIST } from '../utils/rarity';
 import { sound } from '../utils/sound';
 import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
 import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
@@ -532,8 +533,9 @@ export function AdminPanel({
     return { ...first, entries: [...(first.entries || [])] };
   });
   const [packSaving, setPackSaving] = useState(false);
-  const [poolPickKind, setPoolPickKind] = useState<MysteryPackPoolEntry['kind']>('skin');
-  const [poolPickId, setPoolPickId] = useState<string>(SKINS[0]?.id || 'ember');
+  const [poolPickKind, setPoolPickKind] = useState<'all' | MysteryPackPoolEntry['kind']>('all');
+  const [poolPickRarity, setPoolPickRarity] = useState<'all' | CanonicalRarity>('all');
+  const [poolPickSearch, setPoolPickSearch] = useState<string>('');
   const [poolPickWeight, setPoolPickWeight] = useState<number>(10);
   const [blacklistIds, setBlacklistIds] = useState<string[]>(() => getRuntimeBlacklistedTradeIds());
   const [blacklistSearch, setBlacklistSearch] = useState('');
@@ -4112,80 +4114,223 @@ export function AdminPanel({
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-end gap-2">
-                      <div>
-                        <label className="block text-[9px] text-slate-400 mb-0.5">Category</label>
-                        <select
-                          value={poolPickKind}
-                          onChange={e => {
-                            const nk = e.target.value as MysteryPackPoolEntry['kind'];
-                            setPoolPickKind(nk);
-                            if (nk === 'skin') setPoolPickId(effectiveSkins[0]?.id || 'ember');
-                            else if (nk === 'bg') setPoolPickId(effectiveBgs[0]?.id || 'default');
-                            else if (nk === 'dog') setPoolPickId(DOGS[1]?.id || 'golden');
-                            else setPoolPickId(effectiveItems[nk as OutfitCategory]?.[0]?.id || '');
-                          }}
-                          className="px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white"
+                    {/* Visual Mystery Pack Drop Pool Picker */}
+                    <div className="space-y-2 rounded-xl bg-slate-950/70 border border-slate-800 p-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative flex-1 min-w-[160px]">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={poolPickSearch}
+                            onChange={e => setPoolPickSearch(e.target.value)}
+                            placeholder="Search item name or ID..."
+                            className="w-full pl-8 pr-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:border-purple-400"
+                          />
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10px] font-bold text-slate-400">Weight:</span>
+                          <input
+                            type="number"
+                            min={1}
+                            value={poolPickWeight}
+                            onChange={e => setPoolPickWeight(Math.max(1, Number(e.target.value) || 1))}
+                            className="w-16 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 font-num text-xs text-white text-center"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Category Pill Tabs */}
+                      <div className="flex flex-wrap gap-1">
+                        {(
+                          [
+                            { id: 'all', label: 'All' },
+                            { id: 'skin', label: 'Skins' },
+                            { id: 'dog', label: 'Dogs' },
+                            { id: 'bg', label: 'Backgrounds' },
+                            ...OUTFIT_CATEGORIES.map(c => ({ id: c, label: c.charAt(0).toUpperCase() + c.slice(1) })),
+                          ] as Array<{ id: 'all' | MysteryPackPoolEntry['kind']; label: string }>
+                        ).map(cat => (
+                          <button
+                            key={cat.id}
+                            type="button"
+                            onClick={() => setPoolPickKind(cat.id)}
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold cursor-pointer ${
+                              poolPickKind === cat.id
+                                ? 'bg-purple-500 text-white'
+                                : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                            }`}
+                          >
+                            {cat.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Rarity Filter Pills */}
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span className="text-[9px] uppercase font-bold text-slate-400 mr-1">Rarity:</span>
+                        <button
+                          type="button"
+                          onClick={() => setPoolPickRarity('all')}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold cursor-pointer ${
+                            poolPickRarity === 'all'
+                              ? 'bg-amber-400 text-slate-950'
+                              : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                          }`}
                         >
-                          <option value="skin">Skin</option>
-                          <option value="bg">Background</option>
-                          <option value="dog">Dog</option>
-                          {OUTFIT_CATEGORIES.map(c => (
-                            <option key={c} value={c}>{c}</option>
-                          ))}
-                        </select>
+                          All
+                        </button>
+                        {RARITY_LIST.map(rar => {
+                          const rm = getRarityMeta(rar);
+                          return (
+                            <button
+                              key={rar}
+                              type="button"
+                              onClick={() => setPoolPickRarity(rar)}
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border cursor-pointer ${
+                                poolPickRarity === rar
+                                  ? rm.badgeClass
+                                  : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                              }`}
+                            >
+                              {rm.label}
+                            </button>
+                          );
+                        })}
                       </div>
-                      <div className="flex-1 min-w-[130px]">
-                        <label className="block text-[9px] text-slate-400 mb-0.5">Item</label>
-                        <select
-                          value={poolPickId}
-                          onChange={e => setPoolPickId(e.target.value)}
-                          className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 text-white"
-                        >
-                          {(poolPickKind === 'skin'
-                            ? effectiveSkins.filter(s => s.id !== 'stick_white')
-                            : poolPickKind === 'bg'
-                              ? effectiveBgs.filter(b => b.id !== 'default')
-                              : poolPickKind === 'dog'
-                                ? DOGS.filter(d => d.id !== 'none')
-                                : effectiveItems[poolPickKind as OutfitCategory] || []
-                          ).map(opt => (
-                            <option key={opt.id} value={opt.id}>{opt.name}</option>
-                          ))}
-                        </select>
-                      </div>
-                      <div className="w-16">
-                        <label className="block text-[9px] text-slate-400 mb-0.5">Weight</label>
-                        <input
-                          type="number"
-                          min={1}
-                          value={poolPickWeight}
-                          onChange={e => setPoolPickWeight(Math.max(1, Number(e.target.value) || 1))}
-                          className="w-full px-2 py-1 rounded bg-slate-950 border border-slate-700 font-num text-white"
-                        />
-                      </div>
-                      <button
-                        type="button"
-                        disabled={!poolPickId}
-                        onClick={() => {
-                          if (!poolPickId) return;
-                          setPackDraft(prev => {
-                            const existingIdx = prev.entries.findIndex(
-                              e => e.kind === poolPickKind && e.id === poolPickId,
-                            );
-                            const nextEntries = [...prev.entries];
-                            if (existingIdx >= 0) {
-                              nextEntries[existingIdx] = { kind: poolPickKind, id: poolPickId, weight: poolPickWeight };
-                            } else {
-                              nextEntries.push({ kind: poolPickKind, id: poolPickId, weight: poolPickWeight });
-                            }
-                            return { ...prev, poolMode: 'custom', entries: nextEntries };
-                          });
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold cursor-pointer"
-                      >
-                        + Add Drop
-                      </button>
+
+                      {/* Visual Item Grid */}
+                      {(() => {
+                        const candidates: Array<{
+                          kind: MysteryPackPoolEntry['kind'];
+                          id: string;
+                          name: string;
+                          rarity: CanonicalRarity;
+                          priceText: string;
+                        }> = [
+                          ...effectiveSkins
+                            .filter(s => s.id !== 'stick_white')
+                            .map(s => ({
+                              kind: 'skin' as const,
+                              id: s.id,
+                              name: s.name,
+                              rarity: normalizeRarity(s.rarity),
+                              priceText: s.notForSale
+                                ? 'Exclusive'
+                                : `${s.price} ${s.currency === 'blue' ? 'TC' : '🪙'}`,
+                            })),
+                          ...effectiveBgs
+                            .filter(b => b.id !== 'default')
+                            .map(b => ({
+                              kind: 'bg' as const,
+                              id: b.id,
+                              name: b.name,
+                              rarity: normalizeRarity(b.rarity),
+                              priceText: b.notForSale
+                                ? 'Exclusive'
+                                : `${b.price} ${b.currency === 'blue' ? 'TC' : '🪙'}`,
+                            })),
+                          ...DOGS.filter(d => d.id !== 'none').map(d => ({
+                            kind: 'dog' as const,
+                            id: d.id,
+                            name: d.name,
+                            rarity: normalizeRarity(d.id === 'shadow' ? 'ultra' : d.id === 'cyber' ? 'event' : 'rare'),
+                            priceText: `${d.price} ${d.currency === 'blue' ? 'TC' : '🪙'}`,
+                          })),
+                          ...OUTFIT_CATEGORIES.flatMap(cat =>
+                            (effectiveItems[cat] || []).map(it => ({
+                              kind: cat as MysteryPackPoolEntry['kind'],
+                              id: it.id,
+                              name: it.name,
+                              rarity: normalizeRarity(it.rarity),
+                              priceText: it.notForSale
+                                ? 'Exclusive'
+                                : `${it.price} ${it.currency === 'blue' ? 'TC' : '🪙'}`,
+                            })),
+                          ),
+                        ];
+
+                        const q = poolPickSearch.trim().toLowerCase();
+                        const filtered = candidates.filter(c => {
+                          if (poolPickKind !== 'all' && c.kind !== poolPickKind) return false;
+                          if (poolPickRarity !== 'all' && c.rarity !== poolPickRarity) return false;
+                          if (q && !c.name.toLowerCase().includes(q) && !c.id.toLowerCase().includes(q)) return false;
+                          return true;
+                        });
+
+                        const existingMap = new Map<string, number>();
+                        for (const en of packDraft.entries) {
+                          existingMap.set(`${en.kind}:${en.id}`, en.weight);
+                        }
+
+                        return filtered.length === 0 ? (
+                          <div className="py-5 text-center text-[11px] text-slate-400">
+                            No items match these filters.
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-56 overflow-y-auto game-scroll pr-1">
+                            {filtered.map(opt => {
+                              const rm = getRarityMeta(opt.rarity);
+                              const existingWeight = existingMap.get(`${opt.kind}:${opt.id}`);
+                              const inPool = typeof existingWeight === 'number';
+                              return (
+                                <button
+                                  key={`${opt.kind}:${opt.id}`}
+                                  type="button"
+                                  onClick={() => {
+                                    sound.click();
+                                    setPackDraft(prev => {
+                                      const existingIdx = prev.entries.findIndex(
+                                        e => e.kind === opt.kind && e.id === opt.id,
+                                      );
+                                      const nextEntries = [...prev.entries];
+                                      if (existingIdx >= 0) {
+                                        nextEntries[existingIdx] = {
+                                          kind: opt.kind,
+                                          id: opt.id,
+                                          weight: poolPickWeight,
+                                        };
+                                      } else {
+                                        nextEntries.push({
+                                          kind: opt.kind,
+                                          id: opt.id,
+                                          weight: poolPickWeight,
+                                        });
+                                      }
+                                      return { ...prev, poolMode: 'custom', entries: nextEntries };
+                                    });
+                                  }}
+                                  className={`rounded-lg border p-1.5 text-left flex items-center gap-2 transition-colors cursor-pointer ${
+                                    inPool
+                                      ? 'bg-emerald-950/55 border-emerald-400/75 hover:bg-emerald-950/80'
+                                      : 'bg-slate-900/90 border-white/10 hover:border-purple-400/70 hover:bg-slate-800/90'
+                                  }`}
+                                >
+                                  <div className="shrink-0">
+                                    {renderCatalogThumb(opt.kind, opt.id, 34)}
+                                  </div>
+                                  <div className="min-w-0 flex-1">
+                                    <div className="font-bold text-[11px] text-white truncate">
+                                      {opt.name}
+                                    </div>
+                                    <div className="flex items-center gap-1 mt-0.5 flex-wrap">
+                                      <span className={`px-1 rounded border text-[9px] font-bold ${rm.badgeClass}`}>
+                                        {rm.label}
+                                      </span>
+                                      <span className="text-[9px] text-slate-400 uppercase">{opt.kind}</span>
+                                    </div>
+                                    <div className="text-[9px] font-bold mt-0.5 flex items-center justify-between gap-1">
+                                      <span className="text-amber-300">{opt.priceText}</span>
+                                      <span className={inPool ? 'text-emerald-300' : 'text-purple-300'}>
+                                        {inPool ? `✓ w:${existingWeight}` : `+ Add (${poolPickWeight})`}
+                                      </span>
+                                    </div>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <div className="max-h-40 overflow-y-auto game-scroll space-y-1.5 pr-1">

@@ -10,6 +10,7 @@ import {
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { SkinThumb } from './CharacterPreview';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface Props {
   user: UserProfile;
@@ -34,6 +35,7 @@ interface SpinRewardSummary {
 const COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onUpdateUser }) => {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [spinning, setSpinning] = useState(false);
   const [rotation, setRotation] = useState(0);
   const [resultMessage, setResultMessage] = useState<string | null>(null);
@@ -113,12 +115,18 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-      <div className="w-full max-w-md max-h-[94dvh] overflow-y-auto game-scroll rounded-3xl bg-slate-950 border-[3px] border-amber-400 p-5 sm:p-6 shadow-2xl text-white relative">
+    <div
+      className={`fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 ${backdropClass}`}
+      onClick={() => { if (!spinning) handleClose(); }}
+    >
+      <div
+        className={`w-full max-w-md max-h-[94dvh] overflow-y-auto game-scroll rounded-3xl bg-slate-950 border-[3px] border-amber-400 p-5 sm:p-6 shadow-2xl text-white relative ${panelClass}`}
+        onClick={e => e.stopPropagation()}
+      >
         <button
           onClick={() => {
             sound.click();
-            onClose();
+            handleClose();
           }}
           className="absolute top-4 right-4 w-8 h-8 rounded-full bg-slate-800 hover:bg-slate-700 flex items-center justify-center text-slate-300 cursor-pointer"
         >

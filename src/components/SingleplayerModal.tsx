@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { Blocks, LayoutGrid, PersonStanding, X } from 'lucide-react';
 import { sound } from '../utils/sound';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface SingleplayerModalProps {
   onSelectClassic: () => void;
@@ -15,6 +16,8 @@ export function SingleplayerModal({
   onSelectEditor,
   onClose,
 }: SingleplayerModalProps) {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === '1') {
@@ -28,20 +31,24 @@ export function SingleplayerModal({
         onSelectEditor();
       } else if (e.key === 'Escape') {
         sound.click();
-        onClose();
+        handleClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onSelectClassic, onSelectBrowser, onSelectEditor, onClose]);
+  }, [onSelectClassic, onSelectBrowser, onSelectEditor, handleClose]);
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-[3px] overflow-y-auto flex flex-col items-center justify-start sm:justify-center p-3 sm:p-4 py-4 sm:py-6 select-none game-scroll">
+    <div
+      className={`fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-[3px] overflow-y-auto flex flex-col items-center justify-start sm:justify-center p-3 sm:p-4 py-4 sm:py-6 select-none game-scroll ${backdropClass}`}
+      onClick={handleClose}
+    >
       {/* Close button */}
       <button
-        onClick={() => {
+        onClick={e => {
+          e.stopPropagation();
           sound.click();
-          onClose();
+          handleClose();
         }}
         className="arcade-btn fixed sm:absolute top-3 right-3 sm:top-6 sm:right-6 z-10 w-9 h-9 sm:w-12 sm:h-12 rounded-full bg-gradient-to-b from-red-500 to-red-700 border-[3px] border-white text-white flex items-center justify-center shadow-xl cursor-pointer"
         aria-label="Close"
@@ -49,11 +56,14 @@ export function SingleplayerModal({
         <X className="w-5 h-5 sm:w-6 sm:h-6 stroke-[3]" />
       </button>
 
-      <h2 className="font-display text-3xl sm:text-5xl [@media(max-height:500px)]:text-2xl font-bold tracking-wide text-white text-outline-lg mb-4 sm:mb-7 [@media(max-height:500px)]:mb-3">
+      <h2 className={`font-display text-3xl sm:text-5xl [@media(max-height:500px)]:text-2xl font-bold tracking-wide text-white text-outline-lg mb-4 sm:mb-7 [@media(max-height:500px)]:mb-3 ${panelClass}`}>
         SINGLEPLAYER
       </h2>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-5 w-full max-w-4xl px-2">
+      <div
+        className={`grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-5 w-full max-w-4xl px-2 ${panelClass}`}
+        onClick={e => e.stopPropagation()}
+      >
         {/* 1. Classic Run */}
         <button
           onClick={() => {

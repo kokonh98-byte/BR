@@ -127,8 +127,8 @@ export function TradeModal({
   // 1. Incoming Trade Request Prompt
   if (incomingInvite && !activeTrade) {
     return (
-      <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4">
-        <div className="w-full max-w-sm rounded-2xl bg-[#101829] border-[3px] border-amber-400 p-5 text-white shadow-2xl">
+      <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop-in">
+        <div className="w-full max-w-sm rounded-2xl bg-[#101829] border-[3px] border-amber-400 p-5 text-white shadow-2xl animate-modal-spring-in">
           <div className="flex items-center gap-3 mb-3">
             <div className="w-12 h-12 rounded-xl bg-slate-800 border-2 border-sky-400 flex items-center justify-center shrink-0">
               <SkinThumb skinId={incomingInvite.fromSkin} size={40} />
@@ -201,8 +201,8 @@ export function TradeModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-5">
-      <div className="w-full max-w-[820px] max-h-[92dvh] flex flex-col rounded-2xl bg-[#0f172a] border-[3px] border-sky-400 text-white shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-5 animate-modal-backdrop-in">
+      <div className="w-full max-w-[820px] max-h-[92dvh] flex flex-col rounded-2xl bg-[#0f172a] border-[3px] border-sky-400 text-white shadow-2xl overflow-hidden animate-modal-spring-in">
         {/* Header */}
         <div className="bg-gradient-to-r from-sky-600 via-blue-700 to-indigo-700 border-b-2 border-slate-950 px-5 py-3 flex items-center justify-between">
           <div className="flex items-center gap-2.5">

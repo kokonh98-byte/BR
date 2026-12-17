@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Award, Clock, Coins, Crown, Gem, Gift, Sparkles, Trophy, X } from 'lucide-react';
-import { WEEKLY_LEADERBOARD_REWARDS } from '../data/catalog';
+import { Award, CheckCircle2, Clock, Coins, Crown, Gem, Gift, Sparkles, Trophy, X } from 'lucide-react';
+import { DAILY_LEADERBOARD_REWARDS, WEEKLY_LEADERBOARD_REWARDS } from '../data/catalog';
 import type { GlobalLeaderboardEntry, UserProfile, WeeklyCycleInfo } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { CharacterPreview } from './CharacterPreview';
 import { StaffRankBadge } from './RankBadge';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface GlobalLeaderboardModalProps {
   currentUsername: string;
@@ -78,12 +79,18 @@ export function GlobalLeaderboardModal({
   onUserUpdate,
   onClose,
 }: GlobalLeaderboardModalProps) {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [category, setCategory] = useState<LeaderboardCategory>('coins');
   const [entries, setEntries] = useState<GlobalLeaderboardEntry[]>([]);
   const [weeklyCycle, setWeeklyCycle] = useState<WeeklyCycleInfo | null>(null);
+  const [myBestRank, setMyBestRank] = useState<number | null>(null);
+  const [myBestCategoryLabel, setMyBestCategoryLabel] = useState('');
+  const [todayUtc, setTodayUtc] = useState(() => new Date().toISOString().slice(0, 10));
   const [loading, setLoading] = useState(true);
   const [showPrizes, setShowPrizes] = useState(false);
   const [dismissingReward, setDismissingReward] = useState(false);
+  const [claimingDaily, setClaimingDaily] = useState(false);
+  const [dailyNotice, setDailyNotice] = useState<{ text: string; ok: boolean } | null>(null);
   const [nowMs, setNowMs] = useState(Date.now());
 
   const fetchBoard = useCallback((cat: LeaderboardCategory) => {
@@ -92,10 +99,16 @@ export function GlobalLeaderboardModal({
       entries: GlobalLeaderboardEntry[];
       category: LeaderboardCategory;
       weeklyCycle?: WeeklyCycleInfo;
-    }>(`/api/leaderboard/global?category=${cat}`)
+      myBestRank?: number | null;
+      myBestCategoryLabel?: string;
+      todayUtc?: string;
+    }>(`/api/leaderboard/global?category=${cat}`, token ? { token } : undefined)
       .then(res => {
         setEntries((res.entries || []).slice(0, 10));
         if (res.weeklyCycle) setWeeklyCycle(res.weeklyCycle);
+        if (typeof res.myBestRank !== 'undefined') setMyBestRank(res.myBestRank);
+        if (typeof res.myBestCategoryLabel === 'string') setMyBestCategoryLabel(res.myBestCategoryLabel);
+        if (res.todayUtc) setTodayUtc(res.todayUtc);
       })
       .catch(() => {
         setEntries([]);
@@ -103,7 +116,7 @@ export function GlobalLeaderboardModal({
       .finally(() => {
         setLoading(false);
       });
-  }, []);
+  }, [token]);
 
   useEffect(() => {
     void fetchBoard(category);
@@ -118,12 +131,12 @@ export function GlobalLeaderboardModal({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         sound.click();
-        onClose();
+        handleClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [handleClose]);
 
   const handleDismissWeeklyNotice = async () => {
     if (!token || dismissingReward) return;
@@ -142,12 +155,54 @@ export function GlobalLeaderboardModal({
     }
   };
 
+  const handleClaimDailyReward = async () => {
+    if (!token || claimingDaily) return;
+    setClaimingDaily(true);
+    setDailyNotice(null);
+    try {
+      const res = await apiFetch<{
+        user: UserProfile;
+        bestRank: number;
+        categoryLabel: string;
+        reward: { gold: number; blue: number; xp: number };
+      }>('/api/leaderboard/claim-daily', {
+        method: 'POST',
+        token,
+      });
+      sound.victory();
+      if (res.user) onUserUpdate?.(res.user);
+      setDailyNotice({
+        text: `Claimed Daily #${res.bestRank} (${res.categoryLabel}) Reward: +${res.reward.gold} 🪙, +${res.reward.blue} 💎 TC, +${res.reward.xp} XP!`,
+        ok: true,
+      });
+    } catch (err) {
+      sound.errorBuzz();
+      setDailyNotice({
+        text: err instanceof Error ? err.message : 'Unable to claim daily leaderboard reward.',
+        ok: false,
+      });
+    } finally {
+      setClaimingDaily(false);
+    }
+  };
+
   const remainingMs = weeklyCycle ? Math.max(0, weeklyCycle.endsAt - nowMs) : 0;
   const activeTabMeta = CATEGORY_TABS.find(t => t.id === category) || CATEGORY_TABS[0];
+  const dailyRewardTier =
+    myBestRank && myBestRank >= 1 && myBestRank <= 10
+      ? DAILY_LEADERBOARD_REWARDS.find(r => r.rank === myBestRank) || DAILY_LEADERBOARD_REWARDS[DAILY_LEADERBOARD_REWARDS.length - 1]
+      : null;
+  const dailyClaimedToday = Boolean(user?.lastDailyLeaderboardClaimDate && user.lastDailyLeaderboardClaimDate === todayUtc);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-5 select-none">
-      <div className="w-full max-w-5xl max-h-[93dvh] flex flex-col rounded-3xl bg-slate-900 border-[4px] border-amber-400 text-white shadow-2xl overflow-hidden">
+    <div
+      className={`fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-5 select-none ${backdropClass}`}
+      onClick={handleClose}
+    >
+      <div
+        className={`w-full max-w-5xl max-h-[93dvh] flex flex-col rounded-3xl bg-slate-900 border-[4px] border-amber-400 text-white shadow-2xl overflow-hidden ${panelClass}`}
+        onClick={e => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="bg-gradient-to-r from-slate-900 via-amber-950/40 to-slate-900 border-b-2 border-slate-700 px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
@@ -187,7 +242,7 @@ export function GlobalLeaderboardModal({
             <button
               onClick={() => {
                 sound.click();
-                onClose();
+                handleClose();
               }}
               aria-label="Close Leaderboard"
               className="arcade-btn w-9 h-9 rounded-full bg-red-600 border-2 border-slate-950 text-white flex items-center justify-center cursor-pointer"
@@ -221,6 +276,77 @@ export function GlobalLeaderboardModal({
             );
           })}
         </div>
+
+        {/* Daily Top-10 Rank Reward Claim Section */}
+        <div className="mx-4 sm:mx-5 mt-3 rounded-2xl bg-gradient-to-r from-amber-500/15 via-slate-950/90 to-sky-500/15 border border-amber-400/50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-amber-400/20 border border-amber-300/60 flex items-center justify-center text-amber-300 shrink-0">
+              <Crown className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="font-display text-xs sm:text-sm font-bold text-amber-200 flex items-center gap-1.5 flex-wrap">
+                <span>Daily Top-10 Rank Reward</span>
+                {myBestRank && myBestRank <= 10 ? (
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/60 text-emerald-200 font-num text-[10px] font-extrabold">
+                    Your Best: #{myBestRank} ({myBestCategoryLabel})
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700 text-slate-300 text-[10px] font-bold">
+                    #1: 500🪙+15TC · #2: 350🪙+10TC · #3: 250🪙+7TC · #4–10: up to 180🪙
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-300 truncate mt-0.5">
+                {dailyRewardTier
+                  ? `Today's claim for Rank #${myBestRank}: +${dailyRewardTier.gold} 🪙 Gold, +${dailyRewardTier.blue} 💎 TC & +${dailyRewardTier.xp} XP`
+                  : 'Place inside the Top 10 in any category to claim bonus Gold, TC & XP once every UTC day!'}
+              </p>
+            </div>
+          </div>
+
+          {token && (
+            <div className="flex items-center gap-2 shrink-0 ml-auto">
+              {dailyClaimedToday ? (
+                <span className="px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/50 text-emerald-300 font-display text-xs font-extrabold flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Claimed Today</span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!dailyRewardTier || claimingDaily}
+                  onClick={() => void handleClaimDailyReward()}
+                  className={`arcade-btn px-3.5 py-1.5 rounded-xl border-2 border-slate-950 font-display text-xs font-extrabold flex items-center gap-1.5 ${
+                    dailyRewardTier
+                      ? 'bg-gradient-to-b from-amber-300 to-amber-500 text-slate-950 cursor-pointer shadow'
+                      : 'bg-slate-800 text-slate-400 border-slate-700 cursor-not-allowed opacity-70'
+                  }`}
+                >
+                  <Gift className="w-3.5 h-3.5" />
+                  <span>
+                    {claimingDaily
+                      ? 'Claiming...'
+                      : dailyRewardTier
+                        ? `Claim #${myBestRank} Reward`
+                        : 'Top 10 Required'}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {dailyNotice && (
+          <div
+            className={`mx-4 sm:mx-5 mt-2 px-3.5 py-2 rounded-xl border text-xs font-bold ${
+              dailyNotice.ok
+                ? 'bg-emerald-500/15 border-emerald-400/60 text-emerald-200'
+                : 'bg-rose-500/15 border-rose-400/60 text-rose-200'
+            }`}
+          >
+            {dailyNotice.text}
+          </div>
+        )}
 
         {/* Weekly Reward Claim/Notice Banner */}
         {user?.weeklyRewardNotice && (

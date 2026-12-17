@@ -5,11 +5,13 @@ import {
   Bell,
   Check,
   Coins,
+  Crown,
   Database,
   Download,
   Edit3,
   Eye,
   Flame,
+  Gavel,
   Gift,
   Globe,
   History,
@@ -38,16 +40,21 @@ import {
   Trophy,
   Unlock,
   Upload,
+  Users,
   UserX,
   X,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { io, type Socket } from 'socket.io-client';
 import {
   applyCatalogState,
+  CREW_COLORS,
+  CREW_EMBLEMS,
   DEFAULT_MYSTERY_PACKS,
   DOGS,
+  getCrewBoostMeta,
   getEffectiveBgs,
   getEffectiveItems,
   getEffectiveMysteryPacks,
@@ -60,6 +67,7 @@ import {
   MYSTERY_PACK_CATEGORIES,
   MYSTERY_PACK_IMAGE_URL,
   normalizeMysteryPackId,
+  resolveCrewEmblem,
   SKINS,
   subscribeCatalog,
   WHEEL_SEGMENTS,
@@ -76,9 +84,13 @@ import {
   type AdminAuditEntry,
   type AdminCommandPermission,
   type AvatarFrameId,
+  type BiddingAdminConfig,
+  type BiddingLotTemplate,
+  type BiddingRoomState,
   type BotLogEntry,
   type CanonicalRarity,
   type CatalogSyncPayload,
+  type CrewRole,
   type CustomLevelData,
   type GameLogEntry,
   type IpBanEntry,
@@ -94,6 +106,7 @@ import {
   type PremShopItem,
   type Rarity,
   type RoomCountsResponse,
+  type RunCrew,
   type StripePublicConfig,
   type TradeItemRef,
   type TradeLogEntry,
@@ -320,6 +333,8 @@ export function AdminPanel({
     | 'trades'
     | 'levels'
     | 'world'
+    | 'crews'
+    | 'bidding'
     | 'bot-monitor'
     | 'market-bot'
     | 'minigame-bots'
@@ -543,6 +558,46 @@ export function AdminPanel({
   const [blacklistOnly, setBlacklistOnly] = useState(false);
   const [blacklistBusyKey, setBlacklistBusyKey] = useState<string | null>(null);
 
+  // Run Crews Admin Tab state
+  const [crewsList, setCrewsList] = useState<RunCrew[]>([]);
+  const [selectedCrewId, setSelectedCrewId] = useState<string>('');
+  const [crewSearch, setCrewSearch] = useState('');
+  const [crewEditForm, setCrewEditForm] = useState<{
+    name: string;
+    tag: string;
+    emblem: string;
+    color: string;
+    description: string;
+    weeklyPoints: number;
+    totalPoints: number;
+    exactBoostCount: number;
+  }>({
+    name: '',
+    tag: '',
+    emblem: '⚡',
+    color: CREW_COLORS[0],
+    description: '',
+    weeklyPoints: 0,
+    totalPoints: 0,
+    exactBoostCount: 0,
+  });
+  const [crewAdminBusy, setCrewAdminBusy] = useState(false);
+  const [confirmDeleteCrewId, setConfirmDeleteCrewId] = useState<string | null>(null);
+
+  // Live Bidding Wars Admin Tab state
+  const [biddingDash, setBiddingDash] = useState<{
+    config: BiddingAdminConfig;
+    state: BiddingRoomState;
+  } | null>(null);
+  const [biddingPickKind, setBiddingPickKind] = useState<'all' | TradeItemRef['kind']>('skin');
+  const [biddingPickId, setBiddingPickId] = useState<string>(SKINS[0]?.id || 'ember');
+  const [biddingPickStartBid, setBiddingPickStartBid] = useState<number>(25);
+  const [biddingPickInc, setBiddingPickInc] = useState<number>(2);
+  const [biddingPickMinutes, setBiddingPickMinutes] = useState<number>(60);
+  const [biddingPickDesc, setBiddingPickDesc] = useState<string>('');
+  const [biddingPickerSearch, setBiddingPickerSearch] = useState<string>('');
+  const [biddingBusy, setBiddingBusy] = useState<boolean>(false);
+
   useEffect(() => {
     return subscribeCatalog(() => setCatTick(v => v + 1));
   }, []);
@@ -566,7 +621,7 @@ export function AdminPanel({
       const canAny = (ps: AdminCommandPermission[]) =>
         effectiveUnrestricted || ps.some(p => effectivePerms.includes(p));
 
-      const [st, pl, se, ws, tr, lv, mo, rm, gl, cat, dbs, aud, bots, bip, rep, premIt, premCfg, wheelCfg, packsCfg, blCfg] = await Promise.all([
+      const [st, pl, se, ws, tr, lv, mo, rm, gl, cat, dbs, aud, bots, bip, rep, premIt, premCfg, wheelCfg, packsCfg, blCfg, crewsCfg, biddingCfg] = await Promise.all([
         canAny(['tab_dashboard', 'tab_players'])
           ? apiFetch<AdminStats>('/api/admin/stats', { token: tok }).catch(() => null)
           : Promise.resolve(null),
@@ -632,6 +687,12 @@ export function AdminPanel({
         canAny(['tab_settings', 'tab_items'])
           ? apiFetch<{ blacklistedTradeIds: string[] }>('/api/admin/blacklist', { token: tok }).catch(() => null)
           : Promise.resolve(null),
+        can('tab_crews')
+          ? apiFetch<{ crews: RunCrew[] }>('/api/admin/crews', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
+        can('tab_bidding')
+          ? apiFetch<{ config: BiddingAdminConfig; state: BiddingRoomState }>('/api/admin/bidding', { token: tok }).catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (cat) applyCatalogState(cat);
       if (dbs) setDbStatus(dbs);
@@ -666,6 +727,13 @@ export function AdminPanel({
         setBlacklistIds(blCfg.blacklistedTradeIds);
       } else if (Array.isArray(cat?.blacklistedTradeIds)) {
         setBlacklistIds(cat.blacklistedTradeIds);
+      }
+      if (crewsCfg?.crews) {
+        setCrewsList(crewsCfg.crews);
+        setSelectedCrewId(cur => (cur && crewsCfg.crews.some(c => c.id === cur) ? cur : crewsCfg.crews[0]?.id || ''));
+      }
+      if (biddingCfg?.config && biddingCfg?.state) {
+        setBiddingDash({ config: biddingCfg.config, state: biddingCfg.state });
       }
     },
     [onAdminActivity, isMasterSession, staffRank, staffPerms],
@@ -754,6 +822,21 @@ export function AdminPanel({
     setOffRotation(o.rotation ?? 0);
     setOffImgUrl(o.imageUrl || '');
   }, [offCat, offItemId]);
+
+  useEffect(() => {
+    const c = crewsList.find(x => x.id === selectedCrewId);
+    if (!c) return;
+    setCrewEditForm({
+      name: c.name || '',
+      tag: c.tag || '',
+      emblem: resolveCrewEmblem(c.emblem),
+      color: c.color || CREW_COLORS[0],
+      description: c.description || '',
+      weeklyPoints: c.weeklyPoints || 0,
+      totalPoints: c.totalPoints || 0,
+      exactBoostCount: c.boostCount || 0,
+    });
+  }, [selectedCrewId, crewsList]);
 
   // Connect dedicated Admin Socket.IO observer when logged into AdminPanel
   useEffect(() => {
@@ -1805,6 +1888,262 @@ export function AdminPanel({
       );
     }
     return <ItemThumb category={kind as OutfitCategory} itemId={id} size={size} />;
+  }
+
+  // ---------- ADMIN RUN CREWS & LIVE BIDDING HANDLERS ----------
+  const selectedCrew = crewsList.find(c => c.id === selectedCrewId) || null;
+  const filteredCrews = crewsList.filter(c => {
+    const q = crewSearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      c.name.toLowerCase().includes(q) ||
+      c.tag.toLowerCase().includes(q) ||
+      c.leaderUsername.toLowerCase().includes(q)
+    );
+  });
+
+  async function adminPatchCrew(
+    crewId: string,
+    patch: {
+      name?: string;
+      tag?: string;
+      emblem?: string;
+      color?: string;
+      description?: string;
+      weeklyPoints?: number;
+      totalPoints?: number;
+      leaderUsername?: string;
+      memberRole?: { username: string; role: 'admin' | 'mod' | 'member' };
+      kickUsername?: string;
+      approveRequestUsername?: string;
+      rejectRequestUsername?: string;
+    },
+    successMsg: string,
+  ) {
+    if (!adminToken || crewAdminBusy) return;
+    setCrewAdminBusy(true);
+    onAdminActivity?.();
+    try {
+      const res = await apiFetch<{ crews: RunCrew[]; deleted?: boolean }>('/api/admin/crews/update', {
+        method: 'POST',
+        token: adminToken,
+        body: { crewId, patch },
+      });
+      if (Array.isArray(res.crews)) {
+        setCrewsList(res.crews);
+        if (res.deleted) setSelectedCrewId(res.crews[0]?.id || '');
+      }
+      flash(successMsg);
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Crew update failed');
+    } finally {
+      setCrewAdminBusy(false);
+    }
+  }
+
+  async function adminBoostSelectedCrew(crewId: string, payload: { addBoosts?: number; exactBoostCount?: number }, label: string) {
+    if (!adminToken || crewAdminBusy) return;
+    setCrewAdminBusy(true);
+    onAdminActivity?.();
+    try {
+      const res = await apiFetch<{ crews: RunCrew[] }>('/api/admin/crews/boost', {
+        method: 'POST',
+        token: adminToken,
+        body: { crewId, ...payload },
+      });
+      if (Array.isArray(res.crews)) setCrewsList(res.crews);
+      flash(label);
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Boost update failed');
+    } finally {
+      setCrewAdminBusy(false);
+    }
+  }
+
+  async function adminDeleteSelectedCrew(crewId: string) {
+    if (!adminToken || crewAdminBusy) return;
+    setCrewAdminBusy(true);
+    onAdminActivity?.();
+    try {
+      const res = await apiFetch<{ crews: RunCrew[] }>('/api/admin/crews/delete', {
+        method: 'POST',
+        token: adminToken,
+        body: { crewId },
+      });
+      if (Array.isArray(res.crews)) {
+        setCrewsList(res.crews);
+        setSelectedCrewId(res.crews[0]?.id || '');
+      }
+      setConfirmDeleteCrewId(null);
+      flash('Run Crew permanently deleted.');
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Failed to delete crew');
+    } finally {
+      setCrewAdminBusy(false);
+    }
+  }
+
+  // Bidding Catalog Items list for Admin Live Bidding Picker
+  const biddingAllCatalogEntries: Array<{
+    kind: TradeItemRef['kind'];
+    id: string;
+    name: string;
+    rarity: Rarity;
+  }> = [
+    ...effectiveSkins.map(s => ({ kind: 'skin' as const, id: s.id, name: s.name, rarity: s.rarity })),
+    ...effectiveBgs.map(b => ({ kind: 'bg' as const, id: b.id, name: b.name, rarity: b.rarity })),
+    ...OUTFIT_CATEGORIES.flatMap(cat =>
+      (effectiveItems[cat] || []).map(it => ({ kind: cat as TradeItemRef['kind'], id: it.id, name: it.name, rarity: it.rarity })),
+    ),
+    ...getEffectiveMysteryPacks(false).map(p => ({
+      kind: 'pack' as const,
+      id: p.id,
+      name: `${p.name} (${p.category})`,
+      rarity: (p.category === 'ultra' ? 'legendary' : p.category === 'event' ? 'event' : p.category === 'rare' ? 'rare' : p.category === 'prem' ? 'epic' : 'normal') as Rarity,
+    })),
+    ...DOGS.filter(d => d.id !== 'none').map(d => ({
+      kind: 'dog' as const,
+      id: d.id,
+      name: d.name,
+      rarity: (d.currency === 'blue' ? 'rare' : 'normal') as Rarity,
+    })),
+  ];
+
+  const biddingFilteredEntries = biddingAllCatalogEntries.filter(entry => {
+    if (biddingPickKind !== 'all' && entry.kind !== biddingPickKind) return false;
+    const q = biddingPickerSearch.trim().toLowerCase();
+    if (q && !entry.name.toLowerCase().includes(q) && !entry.id.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const selectedBiddingCatalogItem =
+    biddingAllCatalogEntries.find(e => e.id === biddingPickId && (biddingPickKind === 'all' || e.kind === biddingPickKind)) ||
+    biddingAllCatalogEntries.find(e => e.id === biddingPickId) ||
+    biddingFilteredEntries[0] ||
+    null;
+
+  async function saveBiddingMode(mode: 'curated_only' | 'approved_pool') {
+    if (!adminToken || biddingBusy) return;
+    setBiddingBusy(true);
+    onAdminActivity?.();
+    try {
+      const res = await apiFetch<{ config: BiddingAdminConfig; state: BiddingRoomState }>('/api/admin/bidding/config', {
+        method: 'POST',
+        token: adminToken,
+        body: { mode },
+      });
+      setBiddingDash({ config: res.config, state: res.state });
+      flash(mode === 'curated_only' ? 'Switched to Curated Queue Only (no random drops).' : 'Switched to Queue + Approved Pool Rotation.');
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Failed to update bidding mode');
+    } finally {
+      setBiddingBusy(false);
+    }
+  }
+
+  async function launchOrQueueBiddingItem(launchNow: boolean, overrideItem?: { kind: TradeItemRef['kind']; itemId: string; startingBid?: number; minIncrement?: number; durationMinutes?: number; description?: string }) {
+    if (!adminToken || biddingBusy) return;
+    const targetKind = overrideItem?.kind ?? selectedBiddingCatalogItem?.kind;
+    const targetId = overrideItem?.itemId ?? selectedBiddingCatalogItem?.id;
+    if (!targetKind || !targetId) {
+      flash('Select an item from the catalog first.');
+      return;
+    }
+    setBiddingBusy(true);
+    onAdminActivity?.();
+    try {
+      const res = await apiFetch<{ config: BiddingAdminConfig; state: BiddingRoomState }>('/api/admin/bidding/queue', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          kind: targetKind,
+          itemId: targetId,
+          startingBid: overrideItem?.startingBid ?? biddingPickStartBid,
+          minIncrement: overrideItem?.minIncrement ?? biddingPickInc,
+          durationMinutes: overrideItem?.durationMinutes ?? biddingPickMinutes,
+          description: overrideItem?.description ?? biddingPickDesc,
+          launchNow,
+        },
+      });
+      setBiddingDash({ config: res.config, state: res.state });
+      flash(launchNow ? 'Auction lot launched LIVE now!' : 'Lot added to upcoming queue.');
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Failed to queue/launch auction lot');
+    } finally {
+      setBiddingBusy(false);
+    }
+  }
+
+  async function addSelectedToApprovedPool() {
+    if (!adminToken || biddingBusy || !selectedBiddingCatalogItem) return;
+    setBiddingBusy(true);
+    onAdminActivity?.();
+    try {
+      const res = await apiFetch<{ config: BiddingAdminConfig; state: BiddingRoomState }>('/api/admin/bidding/config', {
+        method: 'POST',
+        token: adminToken,
+        body: {
+          addApproved: {
+            kind: selectedBiddingCatalogItem.kind,
+            itemId: selectedBiddingCatalogItem.id,
+            startingBid: biddingPickStartBid,
+            minIncrement: biddingPickInc,
+            durationMinutes: biddingPickMinutes,
+            description: biddingPickDesc,
+          },
+        },
+      });
+      setBiddingDash({ config: res.config, state: res.state });
+      flash(`Added "${selectedBiddingCatalogItem.name}" to Approved Auction Pool!`);
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Failed to add to Approved Pool');
+    } finally {
+      setBiddingBusy(false);
+    }
+  }
+
+  async function removeApprovedPoolItem(id: string) {
+    if (!adminToken || biddingBusy) return;
+    setBiddingBusy(true);
+    onAdminActivity?.();
+    try {
+      const res = await apiFetch<{ config: BiddingAdminConfig; state: BiddingRoomState }>('/api/admin/bidding/config', {
+        method: 'POST',
+        token: adminToken,
+        body: { removeApprovedId: id },
+      });
+      setBiddingDash({ config: res.config, state: res.state });
+      flash('Removed item from Approved Pool.');
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Failed to remove item');
+    } finally {
+      setBiddingBusy(false);
+    }
+  }
+
+  async function runBiddingControlAction(action: 'award_now' | 'cancel_refund' | 'remove_queue', targetId?: string) {
+    if (!adminToken || biddingBusy) return;
+    setBiddingBusy(true);
+    onAdminActivity?.();
+    try {
+      const res = await apiFetch<{ config: BiddingAdminConfig; state: BiddingRoomState }>('/api/admin/bidding/action', {
+        method: 'POST',
+        token: adminToken,
+        body: { action, targetId },
+      });
+      setBiddingDash({ config: res.config, state: res.state });
+      flash(
+        action === 'award_now'
+          ? 'Auction lot awarded immediately!'
+          : action === 'cancel_refund'
+            ? 'Current auction cancelled and active bids refunded.'
+            : 'Removed lot from upcoming queue.',
+      );
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Auction action failed');
+    } finally {
+      setBiddingBusy(false);
+    }
   }
 
   if (!adminToken) {
@@ -5965,6 +6304,820 @@ export function AdminPanel({
           </div>
         )}
 
+        {/* TAB: RUN CREWS FULL ADMIN MANAGEMENT */}
+        {tab === 'crews' && hasAdminPerm('tab_crews') && adminToken && (
+          <div className="space-y-4">
+            <div className="rounded-2xl bg-slate-900/90 border border-cyan-500/40 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-extrabold text-cyan-300 flex items-center gap-2">
+                  <Users className="w-5 h-5" /> Run Crews &amp; Weekly Wars Manager ({crewsList.length})
+                </h2>
+                <p className="text-xs text-slate-300">
+                  Edit crew profiles, emblems, points, Discord-style Boost tiers, member roles, leadership transfers, pending requests, or delete crews. All changes persist to Supabase.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    value={crewSearch}
+                    onChange={e => setCrewSearch(e.target.value)}
+                    placeholder="Search crew name, tag, leader..."
+                    className="pl-8 pr-3 py-1.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white w-56"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => loadAll(adminToken).catch(() => {})}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-white/15 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> Refresh
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* Left: Crew List */}
+              <div className="lg:col-span-5 space-y-2 max-h-[72vh] overflow-y-auto game-scroll pr-1">
+                {filteredCrews.length === 0 ? (
+                  <div className="rounded-2xl bg-slate-900/70 border border-white/10 p-6 text-center text-xs text-slate-400">
+                    No Run Crews found.
+                  </div>
+                ) : (
+                  filteredCrews.map(c => {
+                    const bMeta = getCrewBoostMeta(c.boostCount || 0);
+                    const active = selectedCrewId === c.id;
+                    const reqCount = (c.joinRequests || []).length;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => setSelectedCrewId(c.id)}
+                        className={`w-full text-left rounded-2xl p-3 border transition-all cursor-pointer flex items-center gap-3 ${
+                          active
+                            ? 'bg-cyan-950/60 border-cyan-400 ring-1 ring-cyan-400/60'
+                            : 'bg-slate-900/80 border-white/10 hover:border-white/25'
+                        }`}
+                      >
+                        <div
+                          className="w-11 h-11 rounded-xl border-2 flex items-center justify-center text-2xl shrink-0"
+                          style={{ borderColor: c.color, background: `${c.color}22` }}
+                        >
+                          {resolveCrewEmblem(c.emblem)}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span
+                              className="px-1.5 py-0.5 rounded text-[10px] font-extrabold text-slate-950"
+                              style={{ backgroundColor: c.color }}
+                            >
+                              [{c.tag}]
+                            </span>
+                            <span className="font-display font-bold text-sm text-white truncate">{c.name}</span>
+                            {bMeta.level > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-bold text-amber-200">
+                                {bMeta.badge}
+                              </span>
+                            )}
+                            {reqCount > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-500/25 border border-rose-400/60 text-[10px] font-bold text-rose-200">
+                                {reqCount} req
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-300 mt-0.5 flex items-center gap-2 flex-wrap">
+                            <span>👑 {c.leaderUsername}</span>
+                            <span>· {c.members.length}/{bMeta.maxMembers} members</span>
+                            <span>· ⚡ {c.boostCount || 0} boosts</span>
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <div className="font-num font-bold text-amber-300 text-xs">{c.weeklyPoints.toLocaleString()}</div>
+                          <div className="text-[10px] text-slate-400 font-num">{c.totalPoints.toLocaleString()} total</div>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Right: Selected Crew Inspector & Editor */}
+              <div className="lg:col-span-7">
+                {!selectedCrew ? (
+                  <div className="rounded-2xl bg-slate-900/75 border border-white/10 p-8 text-center text-sm text-slate-400">
+                    Select a Run Crew on the left to inspect and edit its details, boosts, members, and requests.
+                  </div>
+                ) : (
+                  <div className="rounded-2xl bg-slate-900/90 border border-white/15 p-4 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-white/10">
+                      <div className="flex items-center gap-3">
+                        <div
+                          className="w-12 h-12 rounded-2xl border-2 flex items-center justify-center text-2xl"
+                          style={{ borderColor: selectedCrew.color, background: `${selectedCrew.color}25` }}
+                        >
+                          {resolveCrewEmblem(selectedCrew.emblem)}
+                        </div>
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-display text-lg font-extrabold text-white">
+                              [{selectedCrew.tag}] {selectedCrew.name}
+                            </span>
+                            <span className="text-[10px] text-slate-400 font-mono">ID: {selectedCrew.id}</span>
+                          </div>
+                          <div className="text-xs text-slate-300">
+                            {getCrewBoostMeta(selectedCrew.boostCount || 0).label} · Leader: <strong className="text-amber-300">{selectedCrew.leaderUsername}</strong>
+                          </div>
+                        </div>
+                      </div>
+                      {confirmDeleteCrewId === selectedCrew.id ? (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={crewAdminBusy}
+                            onClick={() => adminDeleteSelectedCrew(selectedCrew.id)}
+                            className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-bold cursor-pointer"
+                          >
+                            Confirm Delete Crew
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteCrewId(null)}
+                            className="px-2.5 py-1.5 rounded-xl bg-slate-700 text-xs font-bold cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteCrewId(selectedCrew.id)}
+                          className="px-3 py-1.5 rounded-xl bg-rose-900/70 hover:bg-rose-700 border border-rose-400/50 text-rose-200 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" /> Delete Crew
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Profile & Points Editor */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                      <div>
+                        <label className="block text-slate-300 font-bold mb-1">Crew Name</label>
+                        <input
+                          value={crewEditForm.name}
+                          onChange={e => setCrewEditForm(f => ({ ...f, name: e.target.value }))}
+                          maxLength={24}
+                          className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-300 font-bold mb-1">Crew Tag (2–5 chars)</label>
+                        <input
+                          value={crewEditForm.tag}
+                          onChange={e => setCrewEditForm(f => ({ ...f, tag: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5) }))}
+                          maxLength={5}
+                          className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white uppercase font-mono"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <label className="block text-slate-300 font-bold mb-1">Description / Motto</label>
+                        <input
+                          value={crewEditForm.description}
+                          onChange={e => setCrewEditForm(f => ({ ...f, description: e.target.value }))}
+                          maxLength={120}
+                          className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-300 font-bold mb-1">Weekly War Points</label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={crewEditForm.weeklyPoints}
+                          onChange={e => setCrewEditForm(f => ({ ...f, weeklyPoints: Math.max(0, Number(e.target.value) || 0) }))}
+                          className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-amber-300 font-num font-bold"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-300 font-bold mb-1">All-Time Total Points</label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={crewEditForm.totalPoints}
+                          onChange={e => setCrewEditForm(f => ({ ...f, totalPoints: Math.max(0, Number(e.target.value) || 0) }))}
+                          className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sky-300 font-num font-bold"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Emblem & Color Pickers */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                      <div>
+                        <label className="block text-slate-300 font-bold mb-1">Emblem</label>
+                        <div className="flex flex-wrap gap-1.5">
+                          {CREW_EMBLEMS.map(em => (
+                            <button
+                              key={em.id}
+                              type="button"
+                              onClick={() => setCrewEditForm(f => ({ ...f, emblem: em.icon }))}
+                              title={em.label}
+                              className={`w-8 h-8 rounded-lg border flex items-center justify-center text-base cursor-pointer ${
+                                resolveCrewEmblem(crewEditForm.emblem) === em.icon
+                                  ? 'border-cyan-400 bg-cyan-500/25'
+                                  : 'border-slate-700 bg-slate-950 hover:bg-slate-800'
+                              }`}
+                            >
+                              {em.icon}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-slate-300 font-bold mb-1">Theme Color</label>
+                        <div className="flex flex-wrap gap-2 items-center pt-1">
+                          {CREW_COLORS.map(col => (
+                            <button
+                              key={col}
+                              type="button"
+                              onClick={() => setCrewEditForm(f => ({ ...f, color: col }))}
+                              style={{ backgroundColor: col }}
+                              className={`w-7 h-7 rounded-full border-2 cursor-pointer ${
+                                crewEditForm.color === col ? 'border-white scale-110 ring-2 ring-cyan-300' : 'border-slate-900'
+                              }`}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={crewAdminBusy}
+                      onClick={() =>
+                        adminPatchCrew(
+                          selectedCrew.id,
+                          {
+                            name: crewEditForm.name,
+                            tag: crewEditForm.tag,
+                            emblem: crewEditForm.emblem,
+                            color: crewEditForm.color,
+                            description: crewEditForm.description,
+                            weeklyPoints: crewEditForm.weeklyPoints,
+                            totalPoints: crewEditForm.totalPoints,
+                          },
+                          `Saved changes for [${crewEditForm.tag}] ${crewEditForm.name}`,
+                        )
+                      }
+                      className="w-full py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 hover:from-cyan-400 hover:to-emerald-400 text-slate-950 font-display font-extrabold text-xs cursor-pointer disabled:opacity-50"
+                    >
+                      Save Crew Profile &amp; Points
+                    </button>
+
+                    {/* Boost Management */}
+                    <div className="rounded-xl bg-slate-950/80 border border-amber-400/35 p-3 space-y-2 text-xs">
+                      <div className="flex items-center justify-between flex-wrap gap-2">
+                        <div className="font-bold text-amber-300 flex items-center gap-1.5">
+                          <Zap className="w-4 h-4" /> Crew Boosts ({selectedCrew.boostCount || 0} boosts · Tier {getCrewBoostMeta(selectedCrew.boostCount || 0).level}/3)
+                        </div>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            disabled={crewAdminBusy}
+                            onClick={() => adminBoostSelectedCrew(selectedCrew.id, { addBoosts: 1 }, 'Added +1 Crew Boost!')}
+                            className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 font-bold cursor-pointer"
+                          >
+                            +1 Boost
+                          </button>
+                          <button
+                            type="button"
+                            disabled={crewAdminBusy}
+                            onClick={() => adminBoostSelectedCrew(selectedCrew.id, { addBoosts: 5 }, 'Added +5 Crew Boosts!')}
+                            className="px-2.5 py-1 rounded-lg bg-orange-600 hover:bg-orange-500 font-bold cursor-pointer"
+                          >
+                            +5 Boosts
+                          </button>
+                          <input
+                            type="number"
+                            min={0}
+                            max={999}
+                            value={crewEditForm.exactBoostCount}
+                            onChange={e => setCrewEditForm(f => ({ ...f, exactBoostCount: Math.max(0, Number(e.target.value) || 0) }))}
+                            className="w-16 px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-white font-num"
+                          />
+                          <button
+                            type="button"
+                            disabled={crewAdminBusy}
+                            onClick={() =>
+                              adminBoostSelectedCrew(
+                                selectedCrew.id,
+                                { exactBoostCount: crewEditForm.exactBoostCount },
+                                `Set Crew Boost count to ${crewEditForm.exactBoostCount}`,
+                              )
+                            }
+                            className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 font-bold cursor-pointer"
+                          >
+                            Set Exact
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Pending Join Requests */}
+                    {(selectedCrew.joinRequests || []).length > 0 && (
+                      <div className="rounded-xl bg-slate-950/80 border border-rose-400/35 p-3 space-y-2 text-xs">
+                        <div className="font-bold text-rose-300">Pending Join Requests ({selectedCrew.joinRequests!.length})</div>
+                        <div className="space-y-1.5">
+                          {selectedCrew.joinRequests!.map(req => (
+                            <div key={req.username} className="flex items-center justify-between gap-2 bg-slate-900 px-3 py-2 rounded-lg border border-white/10">
+                              <div className="flex items-center gap-2">
+                                <SkinThumb skinId={req.skin} size={26} />
+                                <div>
+                                  <div className="font-bold text-white">{req.username}</div>
+                                  <div className="text-[10px] text-slate-400">Lv.{req.level}</div>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={crewAdminBusy}
+                                  onClick={() =>
+                                    adminPatchCrew(
+                                      selectedCrew.id,
+                                      { approveRequestUsername: req.username },
+                                      `Approved ${req.username} into [${selectedCrew.tag}]!`,
+                                    )
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 font-bold cursor-pointer"
+                                >
+                                  Approve
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={crewAdminBusy}
+                                  onClick={() =>
+                                    adminPatchCrew(
+                                      selectedCrew.id,
+                                      { rejectRequestUsername: req.username },
+                                      `Rejected join request from ${req.username}.`,
+                                    )
+                                  }
+                                  className="px-2.5 py-1 rounded-lg bg-rose-700 hover:bg-rose-600 font-bold cursor-pointer"
+                                >
+                                  Decline
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Crew Roster, Roles & Leadership Transfer */}
+                    <div className="space-y-2 text-xs">
+                      <div className="font-bold text-slate-200">
+                        Crew Roster ({selectedCrew.members.length}/{getCrewBoostMeta(selectedCrew.boostCount || 0).maxMembers})
+                      </div>
+                      <div className="max-h-64 overflow-y-auto game-scroll space-y-1.5 pr-1">
+                        {selectedCrew.members.map(m => {
+                          const isLeader = m.role === 'leader' || m.username.toLowerCase() === selectedCrew.leaderUsername.toLowerCase();
+                          return (
+                            <div
+                              key={m.username}
+                              className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/90 border border-white/10 rounded-xl px-3 py-2"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <SkinThumb skinId={m.skin} size={28} />
+                                <div className="min-w-0">
+                                  <div className="font-bold text-white flex items-center gap-1.5">
+                                    <span className="truncate">{m.username}</span>
+                                    {isLeader && (
+                                      <span className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 text-[10px] font-bold text-amber-300 flex items-center gap-0.5">
+                                        <Crown className="w-3 h-3" /> Leader
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[10px] text-slate-400 font-num">
+                                    Lv.{m.level} · Weekly: {m.weeklyPoints} · Total: {m.totalPoints}
+                                  </div>
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5">
+                                {!isLeader && (
+                                  <>
+                                    <select
+                                      value={m.role}
+                                      disabled={crewAdminBusy}
+                                      onChange={e =>
+                                        adminPatchCrew(
+                                          selectedCrew.id,
+                                          { memberRole: { username: m.username, role: e.target.value as Exclude<CrewRole, 'leader'> } },
+                                          `Updated ${m.username}'s crew role to ${e.target.value}.`,
+                                        )
+                                      }
+                                      className="px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 text-xs font-bold text-white"
+                                    >
+                                      <option value="admin">Admin</option>
+                                      <option value="mod">Mod</option>
+                                      <option value="member">Member</option>
+                                    </select>
+                                    <button
+                                      type="button"
+                                      disabled={crewAdminBusy}
+                                      onClick={() =>
+                                        adminPatchCrew(
+                                          selectedCrew.id,
+                                          { leaderUsername: m.username },
+                                          `Transferred Crew Leadership to ${m.username}!`,
+                                        )
+                                      }
+                                      className="px-2 py-1 rounded-lg bg-amber-600/80 hover:bg-amber-500 text-xs font-bold cursor-pointer"
+                                      title="Transfer ownership (demotes current leader to Admin)"
+                                    >
+                                      Make Leader
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={crewAdminBusy}
+                                  onClick={() =>
+                                    adminPatchCrew(
+                                      selectedCrew.id,
+                                      { kickUsername: m.username },
+                                      `Removed ${m.username} from [${selectedCrew.tag}].`,
+                                    )
+                                  }
+                                  className="px-2 py-1 rounded-lg bg-rose-800 hover:bg-rose-700 text-xs font-bold cursor-pointer"
+                                >
+                                  Kick
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: LIVE BIDDING WARS CURATED STUDIO */}
+        {tab === 'bidding' && hasAdminPerm('tab_bidding') && adminToken && (
+          <div className="space-y-4">
+            {/* Header + Rotation Mode Toggle */}
+            <div className="rounded-2xl bg-slate-900/90 border border-amber-400/40 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-extrabold text-amber-300 flex items-center gap-2">
+                  <Gavel className="w-5 h-5" /> Curated Live Bidding Studio
+                </h2>
+                <p className="text-xs text-slate-300">
+                  Control exact items auctioned in the Live Bidding Room — zero unapproved random drops. Launch lots live, queue upcoming items, or manage the approved pool.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={biddingBusy}
+                  onClick={() => saveBiddingMode('curated_only')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer transition-all ${
+                    biddingDash?.config.mode !== 'approved_pool'
+                      ? 'bg-amber-500 text-slate-950 border-amber-300'
+                      : 'bg-slate-950 text-slate-300 border-slate-700 hover:border-slate-500'
+                  }`}
+                >
+                  🔒 Curated Queue Only (Pause if empty)
+                </button>
+                <button
+                  type="button"
+                  disabled={biddingBusy}
+                  onClick={() => saveBiddingMode('approved_pool')}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer transition-all ${
+                    biddingDash?.config.mode === 'approved_pool'
+                      ? 'bg-emerald-500 text-slate-950 border-emerald-300'
+                      : 'bg-slate-950 text-slate-300 border-slate-700 hover:border-slate-500'
+                  }`}
+                >
+                  ♻️ Queue + Approved Pool Rotation
+                </button>
+              </div>
+            </div>
+
+            {/* Live Lot Monitor */}
+            {biddingDash?.state && (
+              <div className="rounded-2xl bg-slate-900/90 border border-white/15 p-4 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3 min-w-0">
+                  {biddingDash.state.item?.id && renderCatalogThumb(biddingDash.state.item.kind, biddingDash.state.item.id, 52)}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase ${
+                          biddingDash.state.status === 'active'
+                            ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-400/50'
+                            : biddingDash.state.status === 'waiting'
+                              ? 'bg-amber-500/20 text-amber-300 border border-amber-400/50'
+                              : 'bg-sky-500/20 text-sky-300 border border-sky-400/50'
+                        }`}
+                      >
+                        {biddingDash.state.status === 'waiting'
+                          ? 'PAUSED / WAITING FOR LOT'
+                          : biddingDash.state.status.toUpperCase()}
+                      </span>
+                      <span className="font-display font-bold text-base text-white truncate">
+                        Lot #{biddingDash.state.lotNumber}: {biddingDash.state.item?.name || 'No Item Loaded'}
+                      </span>
+                    </div>
+                    <div className="text-xs text-slate-300 mt-1 flex flex-wrap items-center gap-3">
+                      <span>
+                        Current Bid:{' '}
+                        <strong className="text-sky-300 font-num">
+                          {biddingDash.state.currentBid > 0
+                            ? `${biddingDash.state.currentBid} 💎 TC`
+                            : `Start ${biddingDash.state.startingBid} 💎 TC`}
+                        </strong>
+                      </span>
+                      <span>
+                        Highest Bidder:{' '}
+                        <strong className="text-amber-300">
+                          {biddingDash.state.highestBidder || 'No bids yet'}
+                        </strong>
+                      </span>
+                      <span className="text-slate-400">
+                        ({biddingDash.state.bidCount} bids · {biddingDash.state.onlineCount} watching)
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={biddingBusy || biddingDash.state.status !== 'active'}
+                    onClick={() => runBiddingControlAction('award_now')}
+                    className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-xs font-bold cursor-pointer"
+                  >
+                    🏆 Force Award Now
+                  </button>
+                  <button
+                    type="button"
+                    disabled={biddingBusy || biddingDash.state.status === 'waiting'}
+                    onClick={() => runBiddingControlAction('cancel_refund')}
+                    className="px-3 py-2 rounded-xl bg-rose-700 hover:bg-rose-600 disabled:opacity-40 text-xs font-bold cursor-pointer"
+                  >
+                    ⛔ Cancel &amp; Refund Bids
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Catalog Picker & Launch Controls */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-7 rounded-2xl bg-slate-900/90 border border-white/15 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-display font-bold text-sm text-white">Pick Catalog Item to Auction</div>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      value={biddingPickerSearch}
+                      onChange={e => setBiddingPickerSearch(e.target.value)}
+                      placeholder="Filter items..."
+                      className="pl-8 pr-3 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white w-44"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5 text-[11px]">
+                  {(
+                    [
+                      { id: 'all', label: 'All' },
+                      { id: 'skin', label: 'Skins' },
+                      { id: 'pack', label: 'Mystery Packs' },
+                      { id: 'bg', label: 'Backgrounds' },
+                      { id: 'dog', label: 'Dogs' },
+                      { id: 'head', label: 'Head' },
+                      { id: 'eyes', label: 'Eyes' },
+                      { id: 'mouth', label: 'Mouth' },
+                      { id: 'neck', label: 'Neck' },
+                      { id: 'hands', label: 'Hands' },
+                      { id: 'shoes', label: 'Shoes' },
+                      { id: 'wings', label: 'Wings' },
+                    ] as const
+                  ).map(k => (
+                    <button
+                      key={k.id}
+                      type="button"
+                      onClick={() => setBiddingPickKind(k.id)}
+                      className={`px-2 py-1 rounded-lg font-bold cursor-pointer ${
+                        biddingPickKind === k.id
+                          ? 'bg-amber-500 text-slate-950'
+                          : 'bg-slate-950 border border-slate-700 text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      {k.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 max-h-64 overflow-y-auto game-scroll p-2 rounded-xl bg-slate-950/80 border border-slate-800">
+                  {biddingFilteredEntries.map(entry => {
+                    const selected = selectedBiddingCatalogItem?.id === entry.id && selectedBiddingCatalogItem?.kind === entry.kind;
+                    const meta = getRarityMeta(entry.rarity);
+                    return (
+                      <button
+                        key={`${entry.kind}:${entry.id}`}
+                        type="button"
+                        onClick={() => {
+                          setBiddingPickKind(entry.kind);
+                          setBiddingPickId(entry.id);
+                        }}
+                        className={`flex flex-col items-center p-2 rounded-xl border-2 text-center cursor-pointer transition-all ${
+                          selected
+                            ? 'border-amber-300 bg-amber-500/20 ring-2 ring-amber-300'
+                            : `${meta.borderClass} bg-slate-900/80 hover:bg-slate-800`
+                        }`}
+                      >
+                        {renderCatalogThumb(entry.kind, entry.id, 36)}
+                        <span className="text-[11px] font-bold text-white truncate w-full mt-1">{entry.name}</span>
+                        <span className={`text-[9px] uppercase font-bold ${meta.textClass}`}>{meta.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Lot Parameters */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs pt-1">
+                  <div>
+                    <label className="block text-slate-300 font-bold mb-1">Starting Bid (💎 TC)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={10000}
+                      value={biddingPickStartBid}
+                      onChange={e => setBiddingPickStartBid(Math.max(1, Number(e.target.value) || 1))}
+                      className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-sky-300 font-num font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-300 font-bold mb-1">Min Increment (💎 TC)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={biddingPickInc}
+                      onChange={e => setBiddingPickInc(Math.max(1, Number(e.target.value) || 1))}
+                      className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-num font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-300 font-bold mb-1">Duration (Minutes)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={180}
+                      value={biddingPickMinutes}
+                      onChange={e => setBiddingPickMinutes(Math.max(1, Number(e.target.value) || 5))}
+                      className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white font-num font-bold"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="block text-slate-300 font-bold mb-1">Custom Auction Description (Optional)</label>
+                    <input
+                      value={biddingPickDesc}
+                      onChange={e => setBiddingPickDesc(e.target.value)}
+                      maxLength={140}
+                      placeholder="Highlight rarity, special drop, or collector value..."
+                      className="w-full px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-white"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1 text-xs">
+                  <button
+                    type="button"
+                    disabled={biddingBusy || !selectedBiddingCatalogItem}
+                    onClick={() => launchOrQueueBiddingItem(true)}
+                    className="py-2.5 px-3 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-display font-extrabold cursor-pointer disabled:opacity-40"
+                  >
+                    ⚡ Launch Immediately
+                  </button>
+                  <button
+                    type="button"
+                    disabled={biddingBusy || !selectedBiddingCatalogItem}
+                    onClick={() => launchOrQueueBiddingItem(false)}
+                    className="py-2.5 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white font-bold cursor-pointer disabled:opacity-40"
+                  >
+                    📥 Add to Queue
+                  </button>
+                  <button
+                    type="button"
+                    disabled={biddingBusy || !selectedBiddingCatalogItem}
+                    onClick={addSelectedToApprovedPool}
+                    className="py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer disabled:opacity-40"
+                  >
+                    ♻️ Add to Approved Pool
+                  </button>
+                </div>
+              </div>
+
+              {/* Right Column: Upcoming Queue & Approved Pool */}
+              <div className="lg:col-span-5 space-y-4">
+                {/* Upcoming Queue */}
+                <div className="rounded-2xl bg-slate-900/90 border border-white/15 p-4 space-y-2.5 text-xs">
+                  <div className="font-display font-bold text-sm text-sky-300 flex items-center justify-between">
+                    <span>Upcoming Queue ({biddingDash?.config.queue.length || 0})</span>
+                  </div>
+                  {(biddingDash?.config.queue || []).length === 0 ? (
+                    <div className="text-slate-400 py-4 text-center bg-slate-950/60 rounded-xl border border-white/5">
+                      No items queued.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto game-scroll pr-1">
+                      {biddingDash!.config.queue.map((q, idx) => (
+                        <div key={q.id} className="flex items-center justify-between gap-2 bg-slate-950/85 border border-white/10 rounded-xl px-2.5 py-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-[10px] font-num font-bold text-slate-400">#{idx + 1}</span>
+                            {renderCatalogThumb(q.item.kind, q.item.id, 30)}
+                            <div className="min-w-0">
+                              <div className="font-bold text-white truncate">{q.item.name}</div>
+                              <div className="text-[10px] text-slate-400 font-num">
+                                Start {q.startingBid} 💎 · +{q.minIncrement} · {q.durationMinutes}m
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={biddingBusy}
+                            onClick={() => runBiddingControlAction('remove_queue', q.id)}
+                            className="px-2 py-1 rounded-lg bg-rose-800 hover:bg-rose-700 font-bold text-[11px] cursor-pointer shrink-0"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Approved Pool */}
+                <div className="rounded-2xl bg-slate-900/90 border border-white/15 p-4 space-y-2.5 text-xs">
+                  <div className="font-display font-bold text-sm text-emerald-300 flex items-center justify-between">
+                    <span>Approved Pool ({biddingDash?.config.approvedPool.length || 0})</span>
+                  </div>
+                  {(biddingDash?.config.approvedPool || []).length === 0 ? (
+                    <div className="text-slate-400 py-4 text-center bg-slate-950/60 rounded-xl border border-white/5">
+                      Approved pool is empty. Use &ldquo;Add to Approved Pool&rdquo; to curate safe rotation items.
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5 max-h-56 overflow-y-auto game-scroll pr-1">
+                      {biddingDash!.config.approvedPool.map(p => (
+                        <div key={p.id} className="flex items-center justify-between gap-2 bg-slate-950/85 border border-white/10 rounded-xl px-2.5 py-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            {renderCatalogThumb(p.item.kind, p.item.id, 30)}
+                            <div className="min-w-0">
+                              <div className="font-bold text-white truncate">{p.item.name}</div>
+                              <div className="text-[10px] text-slate-400 font-num">
+                                Start {p.startingBid} 💎 · +{p.minIncrement} · {p.durationMinutes}m
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={biddingBusy}
+                              onClick={() =>
+                                launchOrQueueBiddingItem(false, {
+                                  kind: p.item.kind,
+                                  itemId: p.item.id,
+                                  startingBid: p.startingBid,
+                                  minIncrement: p.minIncrement,
+                                  durationMinutes: p.durationMinutes,
+                                  description: p.description,
+                                })
+                              }
+                              className="px-2 py-1 rounded-lg bg-sky-700 hover:bg-sky-600 font-bold text-[11px] cursor-pointer"
+                            >
+                              Queue
+                            </button>
+                            <button
+                              type="button"
+                              disabled={biddingBusy}
+                              onClick={() => removeApprovedPoolItem(p.id)}
+                              className="px-2 py-1 rounded-lg bg-rose-800 hover:bg-rose-700 font-bold text-[11px] cursor-pointer"
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* TAB: BOT MONITORING (SEPARATED LIVE LOGS & FLEET STATUS) */}
         {tab === 'bot-monitor' && hasAdminPerm('tab_bot_monitor') && adminToken && (
           <BotMonitoringTab
@@ -6018,10 +7171,10 @@ export function AdminPanel({
 
       {/* RANK & ADMIN ACCESS CONFIRMATION POPUP MODAL */}
       {rankPopup && (
-        <div className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
+        <div className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 animate-modal-backdrop-in">
           <form
             onSubmit={submitRankAccessPopup}
-            className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto game-scroll bg-slate-900 border-2 border-amber-400 rounded-2xl p-4 sm:p-5 space-y-4 shadow-2xl"
+            className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto game-scroll bg-slate-900 border-2 border-amber-400 rounded-2xl p-4 sm:p-5 space-y-4 shadow-2xl animate-modal-spring-in"
           >
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
@@ -6269,8 +7422,8 @@ export function AdminPanel({
 
       {/* GRANT / REVOKE PLAYER ITEMS MODAL (VISUAL THUMBNAILS) */}
       {grantTarget && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-          <div className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto game-scroll bg-slate-900 border-2 border-purple-400 rounded-2xl p-4 sm:p-5 space-y-4">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 animate-modal-backdrop-in">
+          <div className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto game-scroll bg-slate-900 border-2 border-purple-400 rounded-2xl p-4 sm:p-5 space-y-4 animate-modal-spring-in">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <SkinThumb skinId={grantTarget.skin} size={36} />
@@ -6513,8 +7666,8 @@ export function AdminPanel({
 
       {/* EDIT ECONOMY ITEM PRICE MODAL */}
       {priceEdit && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-          <div className="w-full max-w-sm max-h-[92dvh] overflow-y-auto bg-slate-900 border-2 border-amber-400 rounded-2xl p-4 sm:p-5 space-y-3">
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 animate-modal-backdrop-in">
+          <div className="w-full max-w-sm max-h-[92dvh] overflow-y-auto bg-slate-900 border-2 border-amber-400 rounded-2xl p-4 sm:p-5 space-y-3 animate-modal-spring-in">
             <h3 className="font-display text-lg font-bold text-amber-300">Edit Price: {priceEdit.name}</h3>
             <div>
               <label className="block text-xs text-slate-400 mb-1">Price</label>
@@ -6551,8 +7704,8 @@ export function AdminPanel({
 
       {/* ADMIN LIVE OFFER SPECTATE & PRIVATE OFFER CHAT MODAL */}
       {spectateOffer && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-          <div className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto game-scroll rounded-2xl bg-slate-900 border-2 border-purple-400 p-4 text-white shadow-2xl space-y-3">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 animate-modal-backdrop-in">
+          <div className="w-full max-w-2xl max-h-[92dvh] overflow-y-auto game-scroll rounded-2xl bg-slate-900 border-2 border-purple-400 p-4 text-white shadow-2xl space-y-3 animate-modal-spring-in">
             <div className="flex items-center justify-between border-b border-slate-700 pb-2">
               <div className="font-display text-lg font-bold text-purple-300 flex items-center gap-2">
                 <Eye className="w-5 h-5" />
@@ -6646,8 +7799,8 @@ export function AdminPanel({
 
       {/* ADMIN WHAT'S NEW CHANGELOG MODAL */}
       {whatsNewOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-5">
-          <div className="w-full max-w-2xl max-h-[88dvh] overflow-y-auto game-scroll rounded-3xl bg-slate-900/95 border border-sky-400/40 p-5 text-white shadow-2xl space-y-4">
+        <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-5 animate-modal-backdrop-in">
+          <div className="w-full max-w-2xl max-h-[88dvh] overflow-y-auto game-scroll rounded-3xl bg-slate-900/95 border border-sky-400/40 p-5 text-white shadow-2xl space-y-4 animate-modal-spring-in">
             <div className="flex items-center justify-between gap-2 pb-3 border-b border-white/10">
               <div className="flex items-center gap-2.5">
                 <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-sky-400 to-indigo-600 flex items-center justify-center">
@@ -6722,8 +7875,8 @@ export function AdminPanel({
 
       {/* RECENT REGISTRATION DETAIL & IP BAN MODAL */}
       {inspectRecentPlayer && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto game-scroll rounded-2xl bg-slate-900 border-2 border-amber-400 p-5 text-white shadow-2xl space-y-3.5 text-xs">
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 animate-modal-backdrop-in">
+          <div className="w-full max-w-md max-h-[90dvh] overflow-y-auto game-scroll rounded-2xl bg-slate-900 border-2 border-amber-400 p-5 text-white shadow-2xl space-y-3.5 text-xs animate-modal-spring-in">
             <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
               <div>
                 <h3 className="font-display text-xl font-bold text-amber-300 flex items-center gap-2 flex-wrap">
@@ -6849,8 +8002,8 @@ export function AdminPanel({
 
       {/* PER-PLAYER TRADES, MINI-GAMES & PARTNER CO-PLAY INSPECTOR MODAL */}
       {playerActivity && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-          <div className="w-full max-w-4xl max-h-[92dvh] overflow-y-auto game-scroll rounded-2xl bg-slate-900 border-2 border-indigo-400 p-4 sm:p-5 text-white shadow-2xl space-y-4 text-xs">
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 animate-modal-backdrop-in">
+          <div className="w-full max-w-4xl max-h-[92dvh] overflow-y-auto game-scroll rounded-2xl bg-slate-900 border-2 border-indigo-400 p-4 sm:p-5 text-white shadow-2xl space-y-4 text-xs animate-modal-spring-in">
             <div className="flex items-center justify-between border-b border-white/10 pb-3">
               <div className="flex items-center gap-3">
                 {playerActivity.data && <SkinThumb skinId={playerActivity.data.player.skin} size={44} />}

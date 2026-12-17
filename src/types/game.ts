@@ -133,6 +133,8 @@ export type AdminTabPermission =
   | 'tab_players'
   | 'tab_items'
   | 'tab_trades'
+  | 'tab_crews'
+  | 'tab_bidding'
   | 'tab_levels'
   | 'tab_world'
   | 'tab_bot_monitor'
@@ -170,6 +172,8 @@ export const ADMIN_PANEL_TAB_PERMISSIONS: Array<{
   { key: 'tab_players', tabId: 'players', label: '👥 Players', desc: 'Search players, view IPs, edit & moderate' },
   { key: 'tab_items', tabId: 'items', label: '🎨 Items, Skins & Offsets', desc: 'Create items/skins, sprites & offsets' },
   { key: 'tab_trades', tabId: 'trades', label: '🏪 Marketplace', desc: 'Spectate offers, trade logs & match logs' },
+  { key: 'tab_crews', tabId: 'crews', label: '🛡️ Run Crews', desc: 'Manage Run Crews, members, boosts & leadership' },
+  { key: 'tab_bidding', tabId: 'bidding', label: '🔨 Live Bidding', desc: 'Approve auction items, manage queue & active lots' },
   { key: 'tab_levels', tabId: 'levels', label: '🗺️ Levels', desc: 'Manage Top Rated, Hardest & custom levels' },
   { key: 'tab_world', tabId: 'world', label: '🌐 World & Rooms', desc: 'Room/station locks, room bans & alerts' },
   { key: 'tab_bot_monitor', tabId: 'bot-monitor', label: '📡 Bot Monitoring', desc: 'View live bot logs & analytics' },
@@ -216,6 +220,8 @@ export const DEFAULT_RANK_PERMISSION_PRESETS: Record<UserRank, AdminCommandPermi
     'tab_dashboard',
     'tab_players',
     'tab_trades',
+    'tab_crews',
+    'tab_bidding',
     'tab_levels',
     'tab_world',
     'clear',
@@ -372,6 +378,8 @@ export interface UserProfile {
   crewTag?: string;
   crewName?: string;
   crewColor?: string;
+  crewInvites?: CrewInviteEntry[];
+  lastDailyLeaderboardClaimDate?: string;
   dailyFriendGifts?: {
     dateKey: string;
     sentTo: string[];
@@ -1428,10 +1436,28 @@ export interface BiddingHistoryEntry {
   endedAt: number;
 }
 
+export interface BiddingLotTemplate {
+  id: string;
+  item: TradeItemRef;
+  rarity: Rarity;
+  description: string;
+  startingBid: number;
+  minIncrement: number;
+  durationMinutes: number;
+  addedBy?: string;
+  createdAt?: number;
+}
+
+export interface BiddingAdminConfig {
+  mode: 'curated_only' | 'approved_pool';
+  approvedPool: BiddingLotTemplate[];
+  queue: BiddingLotTemplate[];
+}
+
 export interface BiddingRoomState {
   auctionId: string;
   lotNumber: number;
-  status: 'active' | 'intermission';
+  status: 'active' | 'intermission' | 'waiting';
   item: TradeItemRef;
   rarity: Rarity;
   description: string;
@@ -1456,14 +1482,41 @@ export interface BiddingRoomState {
 }
 
 // ---------- RUN CREWS (CLANS & WEEKLY WARS) ----------
+export type CrewRole = 'leader' | 'admin' | 'mod' | 'member';
+
 export interface CrewMemberEntry {
   username: string;
-  role: 'leader' | 'officer' | 'member';
+  role: CrewRole;
   skin: string;
   level: number;
   weeklyPoints: number;
   totalPoints: number;
   joinedAt: number;
+}
+
+export interface CrewJoinRequest {
+  username: string;
+  skin: string;
+  level: number;
+  requestedAt: number;
+}
+
+export interface CrewInviteEntry {
+  crewId: string;
+  crewName: string;
+  crewTag: string;
+  crewEmblem: string;
+  crewColor: string;
+  fromUsername: string;
+  ts: number;
+}
+
+export interface CrewBoostHistoryEntry {
+  id: string;
+  byUsername: string;
+  amount: number;
+  method: 'stripe' | 'tc' | 'admin';
+  ts: number;
 }
 
 export interface RunCrew {
@@ -1475,6 +1528,10 @@ export interface RunCrew {
   description: string;
   leaderUsername: string;
   members: CrewMemberEntry[];
+  joinRequests?: CrewJoinRequest[];
+  boostCount?: number;
+  boostLevel?: number;
+  boostHistory?: CrewBoostHistoryEntry[];
   weekKey: string;
   weeklyPoints: number;
   totalPoints: number;
@@ -1491,8 +1548,13 @@ export interface CrewLeaderboardEntry {
   description: string;
   leaderUsername: string;
   memberCount: number;
+  maxMembers?: number;
+  boostCount?: number;
+  boostLevel?: number;
   weeklyPoints: number;
   totalPoints: number;
+  hasPendingRequest?: boolean;
+  pendingRequestCount?: number;
   topMembers: Array<{ username: string; skin: string; weeklyPoints: number }>;
 }
 

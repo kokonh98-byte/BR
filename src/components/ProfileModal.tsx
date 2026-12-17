@@ -18,6 +18,7 @@ import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { CharacterPreview } from './CharacterPreview';
 import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 export interface AvatarFrameDef {
   id: AvatarFrameId;
@@ -87,6 +88,7 @@ interface ProfileModalProps {
 type ProfileTab = 'info' | 'customize' | 'security';
 
 export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModalProps) {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [tab, setTab] = useState<ProfileTab>('info');
   const [bio, setBio] = useState(user.bio || '');
   const [avatarFrame, setAvatarFrame] = useState<AvatarFrameId>(user.avatarFrame || 'classic');
@@ -188,11 +190,11 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 select-none"
-      onClick={onClose}
+      className={`fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 select-none ${backdropClass}`}
+      onClick={handleClose}
     >
       <div
-        className="w-full max-w-3xl max-h-[92dvh] rounded-3xl border-[3px] border-amber-400/90 bg-slate-900 text-white shadow-2xl flex flex-col overflow-hidden"
+        className={`w-full max-w-3xl max-h-[92dvh] rounded-3xl border-[3px] border-amber-400/90 bg-slate-900 text-white shadow-2xl flex flex-col overflow-hidden ${panelClass}`}
         onClick={e => e.stopPropagation()}
       >
         {/* HEADER */}
@@ -214,7 +216,7 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
             type="button"
             onClick={() => {
               sound.click();
-              onClose();
+              handleClose();
             }}
             className="w-8 h-8 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 flex items-center justify-center cursor-pointer shrink-0"
           >

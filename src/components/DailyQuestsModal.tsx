@@ -17,6 +17,7 @@ import {
 import type { DailyQuestMetric, DailyQuestsState, UserProfile } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface DailyQuestsModalProps {
   token: string;
@@ -60,6 +61,7 @@ export function DailyQuestsModal({ token, user, onUserUpdate, onClose }: DailyQu
   const [claimingBonus, setClaimingBonus] = useState(false);
   const [msg, setMsg] = useState('');
   const [resetLabel, setResetLabel] = useState(formatTimeUntilUtcMidnight());
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
 
   useEffect(() => {
     apiFetch<{ dailyQuests: DailyQuestsState; user: UserProfile }>('/api/quests', { token })
@@ -80,12 +82,12 @@ export function DailyQuestsModal({ token, user, onUserUpdate, onClose }: DailyQu
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         sound.click();
-        onClose();
+        handleClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [handleClose]);
 
   async function handleClaim(questId: string) {
     setClaimingId(questId);
@@ -137,8 +139,14 @@ export function DailyQuestsModal({ token, user, onUserUpdate, onClose }: DailyQu
   const bonusClaimed = Boolean(questsState?.bonusClaimed);
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-6 select-none">
-      <div className="w-full max-w-[680px] max-h-[92dvh] flex flex-col rounded-2xl bg-slate-900 border-[4px] border-emerald-400 text-white shadow-2xl overflow-hidden">
+    <div
+      className={`fixed inset-0 z-50 bg-black/65 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-6 select-none ${backdropClass}`}
+      onClick={handleClose}
+    >
+      <div
+        className={`w-full max-w-[680px] max-h-[92dvh] flex flex-col rounded-2xl bg-slate-900 border-[4px] border-emerald-400 text-white shadow-2xl overflow-hidden ${panelClass}`}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="bg-gradient-to-b from-slate-800 to-slate-900 border-b-2 border-slate-700 px-5 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <Target className="w-6 h-6 text-emerald-400 shrink-0" />
@@ -157,7 +165,7 @@ export function DailyQuestsModal({ token, user, onUserUpdate, onClose }: DailyQu
           <button
             onClick={() => {
               sound.click();
-              onClose();
+              handleClose();
             }}
             className="arcade-btn w-8 h-8 rounded-full bg-red-600 border-2 border-slate-950 text-white flex items-center justify-center cursor-pointer shrink-0"
           >

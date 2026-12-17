@@ -3,6 +3,7 @@ import { CheckCircle2, CreditCard, ExternalLink, ShieldCheck } from 'lucide-reac
 import type { PremShopItem, StripePublicConfig, UserProfile } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface Props {
   user: UserProfile;
@@ -12,6 +13,7 @@ interface Props {
 }
 
 export const PremShopModal: React.FC<Props> = ({ token, onClose, onUpdateUser }) => {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [items, setItems] = useState<PremShopItem[]>([]);
   const [config, setConfig] = useState<StripePublicConfig | null>(null);
   const [loading, setLoading] = useState(true);
@@ -136,10 +138,19 @@ export const PremShopModal: React.FC<Props> = ({ token, onClose, onUpdateUser })
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl rounded-3xl bg-slate-950 border-2 border-indigo-400/60 p-6 shadow-2xl text-white relative">
+    <div
+      className={`fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 ${backdropClass}`}
+      onClick={handleClose}
+    >
+      <div
+        className={`w-full max-w-2xl rounded-3xl bg-slate-950 border-2 border-indigo-400/60 p-6 shadow-2xl text-white relative ${panelClass}`}
+        onClick={e => e.stopPropagation()}
+      >
         <button
-          onClick={onClose}
+          onClick={() => {
+            sound.click();
+            handleClose();
+          }}
           className="absolute top-4 right-4 w-9 h-9 rounded-full bg-slate-800 hover:bg-slate-700 flex items-center justify-center text-slate-300 font-bold cursor-pointer"
         >
           ✕

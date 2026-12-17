@@ -25,6 +25,7 @@ import { apiFetch } from '../utils/api';
 import { getRarityMeta } from '../utils/rarity';
 import { sound } from '../utils/sound';
 import { ItemThumb, SkinThumb } from './CharacterPreview';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface ShopModalProps {
   user: UserProfile;
@@ -53,6 +54,7 @@ const TABS: Array<{ id: ShopTab; label: string }> = [
 ];
 
 export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps) {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [shopMode, setShopMode] = useState<ShopMode>('normal');
   const [currencyFilter, setCurrencyFilter] = useState<CurrencyFilter>('all');
   const [tab, setTab] = useState<ShopTab>('all');
@@ -251,13 +253,17 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
   const nothingVisible = !hasVisiblePacks && !hasVisibleOutfit && !hasVisibleSkins && !hasVisibleBgs && !hasVisiblePowerups;
 
   return (
-    <div className="fixed inset-0 z-40 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-2 sm:p-6">
+    <div
+      className={`fixed inset-0 z-40 bg-slate-950/75 backdrop-blur-md flex items-center justify-center p-2 sm:p-6 ${backdropClass}`}
+      onClick={handleClose}
+    >
       <div
-        className={`w-full max-w-[740px] max-h-[92dvh] flex flex-col rounded-3xl border shadow-2xl overflow-hidden ${
+        className={`w-full max-w-[740px] max-h-[92dvh] flex flex-col rounded-3xl border shadow-2xl overflow-hidden ${panelClass} ${
           isPrem
             ? 'bg-slate-900/95 border-indigo-400/50 text-white'
             : 'bg-slate-900/95 border-amber-400/45 text-white'
         }`}
+        onClick={e => e.stopPropagation()}
       >
         {/* HEADER */}
         <div
@@ -287,7 +293,7 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
             <button
               onClick={() => {
                 sound.click();
-                onClose();
+                handleClose();
               }}
               className="arcade-btn w-8 h-8 rounded-full bg-red-600/90 hover:bg-red-500 border border-white/25 text-white flex items-center justify-center cursor-pointer"
             >

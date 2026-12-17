@@ -23,6 +23,7 @@ import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
 import { StaffRankBadge, formatPlayerId } from './RankBadge';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface OnlinePlayerEntry {
   username: string;
@@ -83,6 +84,7 @@ export function FriendsModal({
   const [invitedUsernames, setInvitedUsernames] = useState<Record<string, boolean>>({});
   const [giftingUsername, setGiftingUsername] = useState<string | null>(null);
   const [showOnlinePicker, setShowOnlinePicker] = useState(false);
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
 
   const flashStatus = useCallback((text: string, ok = true) => {
     setStatusMsg({ text, ok });
@@ -133,11 +135,11 @@ export function FriendsModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') handleClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [handleClose]);
 
   const sendRequest = async (username: string) => {
     const clean = username.trim();
@@ -231,8 +233,14 @@ export function FriendsModal({
   const onlineFriendsCount = useMemo(() => friends.filter(f => f.online).length, [friends]);
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
-      <div className="w-full max-w-5xl max-h-[94dvh] rounded-2xl sm:rounded-3xl bg-slate-900 border-[3px] border-sky-400 text-white shadow-2xl flex flex-col overflow-hidden">
+    <div
+      className={`fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 ${backdropClass}`}
+      onClick={handleClose}
+    >
+      <div
+        className={`w-full max-w-5xl max-h-[94dvh] rounded-2xl sm:rounded-3xl bg-slate-900 border-[3px] border-sky-400 text-white shadow-2xl flex flex-col overflow-hidden ${panelClass}`}
+        onClick={e => e.stopPropagation()}
+      >
         {/* HEADER */}
         <div className="px-3.5 sm:px-5 py-2.5 sm:py-3.5 bg-gradient-to-r from-slate-900 via-sky-950/70 to-slate-900 border-b border-slate-700/80 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
@@ -261,7 +269,7 @@ export function FriendsModal({
             <button
               onClick={() => {
                 sound.click();
-                onClose();
+                handleClose();
               }}
               aria-label="Close Friends"
               className="w-8 h-8 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 flex items-center justify-center cursor-pointer"

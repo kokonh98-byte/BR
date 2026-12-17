@@ -38,6 +38,7 @@ import { sound } from '../utils/sound';
 import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
 import { getAvatarFrameDef } from './ProfileModal';
 import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface PlayerInspectorModalProps {
   targetUsername: string;
@@ -134,6 +135,7 @@ export function PlayerInspectorModal({
   onInviteCoinFlip,
   onDirectTrade,
 }: PlayerInspectorModalProps) {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [profile, setProfile] = useState<InspectedPlayerProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -165,22 +167,22 @@ export function PlayerInspectorModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') handleClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [handleClose]);
 
   const isSelf = targetUsername.toLowerCase() === currentUsername.toLowerCase();
   const activeSkin = profile ? getSkinDef(profile.skin) : undefined;
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 select-none"
-      onClick={onClose}
+      className={`fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 select-none ${backdropClass}`}
+      onClick={handleClose}
     >
       <div
-        className="w-full max-w-lg rounded-2xl border-2 border-amber-400 bg-slate-900 text-white shadow-2xl overflow-hidden"
+        className={`w-full max-w-lg rounded-2xl border-2 border-amber-400 bg-slate-900 text-white shadow-2xl overflow-hidden ${panelClass}`}
         onClick={e => e.stopPropagation()}
       >
         <div className="px-4 py-2.5 bg-gradient-to-r from-slate-950 via-amber-950/35 to-slate-950 border-b border-slate-800 flex items-center justify-between">
@@ -194,7 +196,7 @@ export function PlayerInspectorModal({
             type="button"
             onClick={() => {
               sound.click();
-              onClose();
+              handleClose();
             }}
             className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 flex items-center justify-center cursor-pointer"
           >

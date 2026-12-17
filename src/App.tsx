@@ -276,10 +276,32 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     const stripeSessionId = params.get('stripe_session_id');
     const stripeCancelled = params.get('stripe_cancelled');
-    if (!stripeSessionId && !stripeCancelled) return;
+    const crewBoostSessionId = params.get('crew_boost_session_id');
+    const crewBoostCancelled = params.get('crew_boost_cancelled');
+    if (!stripeSessionId && !stripeCancelled && !crewBoostSessionId && !crewBoostCancelled) return;
     window.history.replaceState({}, document.title, window.location.pathname);
-    if (stripeCancelled) {
+    if (stripeCancelled || crewBoostCancelled) {
       showToast('Stripe checkout was cancelled.');
+      return;
+    }
+    if (crewBoostSessionId) {
+      apiFetch<{ crew: { name: string; tag: string }; amount?: number }>(
+        '/api/crews/boost/verify-stripe',
+        {
+          method: 'POST',
+          token,
+          body: { sessionId: crewBoostSessionId },
+        },
+      )
+        .then(res => {
+          sound.victory();
+          showToast(
+            `⚡ Crew Boost confirmed (+${res.amount || 1}) for [${res.crew?.tag || 'CREW'}] ${res.crew?.name || ''}!`,
+          );
+        })
+        .catch(err => {
+          showToast(err instanceof Error ? err.message : 'Unable to verify Crew Boost payment.');
+        });
       return;
     }
     if (stripeSessionId) {
@@ -358,6 +380,35 @@ export default function App() {
       sound.victory();
       showToastRef.current(
         `🏆 Weekly Cycle #${cycle?.cycleId || ''} started! Top 10 & Crew War prizes awarded!`,
+      );
+    });
+    s.on('crew:join_request', (d: { crewTag?: string; crewName?: string; requesterUsername?: string }) => {
+      sound.challengeAlert();
+      showToastRef.current(
+        `🛡️ ${d?.requesterUsername || 'A player'} requested to join [${d?.crewTag || 'CREW'}] ${d?.crewName || ''}! Open Run Crews to review.`,
+      );
+    });
+    s.on('crew:request_result', (d: { approved?: boolean; promotedLeader?: boolean; crewTag?: string; crewName?: string }) => {
+      if (d?.promotedLeader) {
+        sound.victory();
+        showToastRef.current(`👑 You are now the Leader of [${d?.crewTag || ''}] ${d?.crewName || 'your crew'}!`);
+      } else if (d?.approved) {
+        sound.victory();
+        showToastRef.current(`🛡️ Your request to join [${d?.crewTag || ''}] ${d?.crewName || 'the crew'} was accepted!`);
+      } else {
+        showToastRef.current(`Your request to join [${d?.crewTag || ''}] ${d?.crewName || 'the crew'} was declined.`);
+      }
+    });
+    s.on('crew:invite_incoming', (d: { crewTag?: string; crewName?: string; fromUsername?: string }) => {
+      sound.powerup();
+      showToastRef.current(
+        `✉️ Crew Invite from [${d?.crewTag || ''}] ${d?.crewName || 'Crew'} (by ${d?.fromUsername || 'staff'}) — open Run Crews to respond!`,
+      );
+    });
+    s.on('crew:boosted', (d: { boostedBy?: string; crewTag?: string; crewName?: string; amount?: number }) => {
+      sound.coin(false);
+      showToastRef.current(
+        `⚡ ${d?.boostedBy || 'A player'} boosted [${d?.crewTag || ''}] ${d?.crewName || 'Crew'} (+${d?.amount || 1})!`,
       );
     });
     s.on('user:sync', (updated: UserProfile) => {
@@ -716,8 +767,8 @@ export default function App() {
           onExit={handleExitGameCanvas}
         />
         {incomingRaceInvite && (
-          <div className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="w-full max-w-sm rounded-2xl bg-slate-900 border-[3px] border-emerald-400 p-5 text-white text-center shadow-2xl space-y-3">
+          <div className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop-in">
+            <div className="w-full max-w-sm rounded-2xl bg-slate-900 border-[3px] border-emerald-400 p-5 text-white text-center shadow-2xl space-y-3 animate-modal-spring-in">
               <div className="flex justify-center">
                 <SkinThumb skinId={incomingRaceInvite.hostSkin} size={52} />
               </div>
@@ -1103,8 +1154,8 @@ export default function App() {
 
       {/* INCOMING PRIVATE RACE INVITE MODAL */}
       {incomingRaceInvite && (
-        <div className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-2xl bg-slate-900 border-[3px] border-emerald-400 p-5 text-white text-center shadow-2xl space-y-3">
+        <div className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop-in">
+          <div className="w-full max-w-sm rounded-2xl bg-slate-900 border-[3px] border-emerald-400 p-5 text-white text-center shadow-2xl space-y-3 animate-modal-spring-in">
             <div className="flex justify-end -mb-2">
               <button
                 onClick={() => setIncomingRaceInvite(null)}
@@ -1159,8 +1210,8 @@ export default function App() {
 
       {/* INCOMING MINI-GAME CHALLENGE INVITE MODAL */}
       {incomingMiniInvite && (
-        <div className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-sm rounded-2xl bg-slate-900 border-[3px] border-amber-400 p-5 text-white text-center shadow-2xl space-y-3">
+        <div className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop-in">
+          <div className="w-full max-w-sm rounded-2xl bg-slate-900 border-[3px] border-amber-400 p-5 text-white text-center shadow-2xl space-y-3 animate-modal-spring-in">
             <div className="flex justify-end -mb-2">
               <button
                 onClick={() => setIncomingMiniInvite(null)}
@@ -1213,8 +1264,8 @@ export default function App() {
 
       {/* PRIVATE SPAM AUTO-MUTE POPUP ALERT (ONLY VISIBLE TO THE MUTED USER) */}
       {spamMuteAlert && (
-        <div className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl bg-slate-900 border-[3px] border-rose-500 p-6 text-white text-center shadow-2xl space-y-3">
+        <div className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop-in">
+          <div className="w-full max-w-md rounded-2xl bg-slate-900 border-[3px] border-rose-500 p-6 text-white text-center shadow-2xl space-y-3 animate-modal-spring-in">
             <ShieldAlert className="w-12 h-12 text-rose-500 mx-auto" />
             <h2 className="font-display text-2xl font-bold text-rose-400">Anti-Spam Auto-Mute</h2>
             <p className="text-sm text-slate-200">{spamMuteAlert.message}</p>

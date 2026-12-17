@@ -1,5 +1,18 @@
 import { useEffect, useState } from 'react';
-import { ArrowLeft, Ban, Compass, Dices, Footprints, Gavel, Lock, Shield, Store, Swords, Users, X } from 'lucide-react';
+import {
+  ArrowLeft,
+  Ban,
+  Compass,
+  Dices,
+  Footprints,
+  Gavel,
+  Lock,
+  Shield,
+  Store,
+  Swords,
+  Users,
+  X,
+} from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import {
   isStaffRank,
@@ -12,6 +25,7 @@ import {
 } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface MultiplayerModalProps {
   socket: Socket | null;
@@ -57,6 +71,7 @@ const EMPTY_COUNTS: RoomCountsResponse = {
 };
 
 type PublicRaceRoomId = 'fast-lane' | 'chill-runs' | 'run-crew' | 'speed-trials';
+type HubTab = 'all' | 'races' | 'market' | 'world' | 'minigames';
 
 const RUNNING_LOBBIES: Array<{ id: PublicRaceRoomId; name: string }> = [
   { id: 'fast-lane', name: 'Fast Lane' },
@@ -75,8 +90,8 @@ const MINIGAME_ROOMS: Array<{ id: MiniGameKind; lockId: string; name: string; de
   { id: 'coinflip', lockId: 'minigame:coinflip', name: 'CoinFlip Arena', desc: '1v1 Heads vs Tails · Coins & Items', icon: '🪙' },
   { id: 'tictactoe', lockId: 'minigame:tictactoe', name: 'Tic-Tac-Toe 1v1', desc: 'Classic 3×3 duel · Optional stakes', icon: '⭕' },
   { id: 'dotsandboxes', lockId: 'minigame:dotsandboxes', name: 'Dots & Boxes', desc: 'Claim squares in turn-based 1v1', icon: '🔲' },
-  { id: 'mills', lockId: 'minigame:mills', name: 'Mills (Morris)', desc: 'Classic 9-piece board strategy 1v1', icon: '♟️' },
-  { id: 'rps', lockId: 'minigame:rps', name: 'Rock-Paper-Scissors', desc: 'Best of 3 (2 wins) · Coins & Items', icon: '✊' },
+  { id: 'mills', lockId: 'minigame:mills', name: 'Mills (Morris)', desc: '9-piece board strategy 1v1', icon: '♟️' },
+  { id: 'rps', lockId: 'minigame:rps', name: 'Rock-Paper-Scissors', desc: 'Best of 3 · Coins & Items', icon: '✊' },
 ];
 
 const WORLD_ROOMS: Array<{ id: OpenWorldRoomId; label: string; desc: string; icon: string }> = [
@@ -98,8 +113,10 @@ export function MultiplayerModal({
   onOpenCrews,
   onClose,
 }: MultiplayerModalProps) {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [counts, setCounts] = useState<RoomCountsResponse>(EMPTY_COUNTS);
   const [selectedRoom, setSelectedRoom] = useState<{ id: PublicRaceRoomId; name: string } | null>(null);
+  const [hubTab, setHubTab] = useState<HubTab>('all');
 
   useEffect(() => {
     apiFetch<RoomCountsResponse>('/api/rooms')
@@ -121,12 +138,12 @@ export function MultiplayerModal({
       if (e.key === 'Escape') {
         sound.click();
         if (selectedRoom) setSelectedRoom(null);
-        else onClose();
+        else handleClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, selectedRoom]);
+  }, [handleClose, selectedRoom]);
 
   const lockedSet = new Set(counts.lockedRooms || []);
   const isRoomBanned = (roomId: string) => {
@@ -134,429 +151,455 @@ export function MultiplayerModal({
     return list.some(u => u.toLowerCase() === username.toLowerCase());
   };
 
+  const raceTotal = Object.values(counts.race || {}).reduce((s, n) => s + (n || 0), 0);
+  const marketTotal = Object.values(counts.marketplace || {}).reduce((s, n) => s + (n || 0), 0) + (counts.bidding || 0);
+  const worldTotal = Object.values(counts.world || {}).reduce((s, n) => s + (n || 0), 0);
+  const miniTotal = Object.values(counts.minigame || {}).reduce((s, n) => s + (n || 0), 0);
+
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-4 select-none">
+    <div
+      className={`fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-4 select-none ${backdropClass}`}
+      onClick={handleClose}
+    >
       <div
-        className="relative w-full max-w-5xl max-h-[92dvh] overflow-y-auto game-scroll rounded-3xl bg-slate-900/95 border border-white/15 shadow-2xl p-3.5 sm:p-6 text-white"
+        className={`relative w-full max-w-5xl max-h-[90dvh] flex flex-col rounded-3xl bg-slate-900/95 border border-white/15 shadow-2xl text-white overflow-hidden ${panelClass}`}
+        onClick={e => e.stopPropagation()}
       >
-        <div className="flex items-start justify-between mb-4 [@media(max-height:500px)]:mb-3">
+        {/* Compact Header */}
+        <div className="px-4 sm:px-5 py-3 bg-slate-950/80 border-b border-white/10 flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div>
-            <h2 className="font-display text-2xl sm:text-4xl font-bold tracking-tight leading-none">
-              {selectedRoom ? `${selectedRoom.name} · Choose Mode` : 'Multiplayer'}
+            <h2 className="font-display text-xl sm:text-3xl font-bold tracking-tight leading-none">
+              {selectedRoom ? `${selectedRoom.name} · Choose Mode` : 'Multiplayer Hub'}
             </h2>
-            <p className="text-xs sm:text-sm text-slate-400 font-medium mt-1">
+            <p className="text-[11px] sm:text-xs text-slate-400 font-medium mt-1">
               {selectedRoom
-                ? `Pick whether to play a Wager Match or normal multiplayer race in ${selectedRoom.name}`
-                : 'Race up to 4 players, trade in Marketplace Sectors, or duel 1v1 in Mini-Games'}
+                ? `Pick Wager Match or Standard Championship Race in ${selectedRoom.name}`
+                : 'Jump into Race Lobbies, Marketplace Sectors, Live Bidding, 3D Hubs, or Mini-Games'}
             </p>
           </div>
           <button
             onClick={() => {
               sound.click();
-              onClose();
+              handleClose();
             }}
-            className="arcade-btn w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-gradient-to-b from-red-500 to-red-700 border border-white/25 flex items-center justify-center shadow-lg cursor-pointer shrink-0"
+            className="arcade-btn w-9 h-9 rounded-full bg-gradient-to-b from-red-500 to-red-700 border border-white/25 flex items-center justify-center shadow-lg cursor-pointer shrink-0"
           >
-            <X className="w-5 h-5 stroke-[3]" />
+            <X className="w-4 h-4 stroke-[3]" />
           </button>
         </div>
 
-        {selectedRoom ? (
-          <div className="space-y-4">
-            <div className="flex items-center justify-between bg-[#111317] border-2 border-slate-800 rounded-xl px-4 py-2.5">
-              <div className="flex items-center gap-2.5">
-                <Footprints className="w-5 h-5 text-sky-400" />
-                <span className="font-display text-base sm:text-lg font-bold">{selectedRoom.name}</span>
+        {/* Category Tabs (hidden when picking wager vs normal race inside selectedRoom) */}
+        {!selectedRoom && (
+          <div className="px-4 sm:px-5 py-2 bg-slate-950/50 border-b border-white/10 flex items-center gap-1.5 overflow-x-auto game-scroll shrink-0">
+            {[
+              { id: 'all' as HubTab, label: 'All Rooms', count: raceTotal + marketTotal + worldTotal + miniTotal },
+              { id: 'races' as HubTab, label: '🏃 Races & Crews', count: raceTotal },
+              { id: 'market' as HubTab, label: '🏪 Market & Bidding', count: marketTotal },
+              { id: 'world' as HubTab, label: '🏙️ 3D World Hubs', count: worldTotal },
+              { id: 'minigames' as HubTab, label: '🎲 Mini-Games', count: miniTotal },
+            ].map(t => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => {
+                  sound.tab();
+                  setHubTab(t.id);
+                }}
+                className={`px-3 py-1.5 rounded-xl font-display text-xs font-bold flex items-center gap-1.5 whitespace-nowrap border cursor-pointer transition ${
+                  hubTab === t.id
+                    ? 'bg-sky-400 text-slate-950 border-sky-200 shadow'
+                    : 'bg-slate-800/80 text-slate-300 border-slate-700 hover:bg-slate-800'
+                }`}
+              >
+                <span>{t.label}</span>
+                {t.count > 0 && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full font-num text-[10px] font-extrabold ${
+                      hubTab === t.id ? 'bg-slate-950/20 text-slate-950' : 'bg-emerald-500/20 text-emerald-300'
+                    }`}
+                  >
+                    {t.count}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Scrollable Compact Content Area */}
+        <div className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3.5 game-scroll">
+          {selectedRoom ? (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between bg-[#111317] border-2 border-slate-800 rounded-xl px-4 py-2.5">
+                <div className="flex items-center gap-2.5">
+                  <Footprints className="w-5 h-5 text-sky-400" />
+                  <span className="font-display text-base sm:text-lg font-bold">{selectedRoom.name}</span>
+                </div>
+                <span className="font-num text-xs font-extrabold px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300">
+                  {counts.race[selectedRoom.id] || 0} / 4 Runners Online
+                </span>
               </div>
-              <span className="font-num text-xs font-extrabold px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300">
-                {counts.race[selectedRoom.id] || 0} / 4 Runners Online
-              </span>
-            </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <button
-                type="button"
-                onClick={() => {
-                  sound.click();
-                  onJoinRaceLobby(selectedRoom.id, false);
-                }}
-                className="arcade-btn rounded-2xl bg-gradient-to-b from-sky-500 via-blue-600 to-indigo-700 border-[3px] border-slate-950 p-5 text-left shadow-[0_6px_0_#09111e] flex flex-col justify-between gap-3 cursor-pointer"
-              >
-                <div className="flex items-center justify-between">
-                  <div className="w-12 h-12 rounded-xl bg-slate-950/35 border border-white/25 flex items-center justify-center">
-                    <Users className="w-6 h-6 text-white" />
-                  </div>
-                  <span className="px-2.5 py-1 rounded-lg bg-slate-950/50 text-sky-200 font-num text-xs font-bold">
-                    No Stake Needed
-                  </span>
-                </div>
-                <div>
-                  <div className="font-display text-xl sm:text-2xl font-bold text-white text-outline-sm">
-                    3-Round Championship Race
-                  </div>
-                  <p className="text-xs sm:text-sm text-sky-100/90 mt-1">
-                    Championship race across 3 full rounds! Points per round: 1st 10 · 2nd 6 · 3rd 4 · 4th 3. Highest total points wins the podium prizes!
-                  </p>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  sound.click();
-                  onJoinRaceLobby(selectedRoom.id, true);
-                }}
-                className="arcade-btn rounded-2xl bg-gradient-to-b from-amber-400 via-orange-500 to-red-600 border-[3px] border-slate-950 p-5 text-left shadow-[0_6px_0_#09111e] flex flex-col justify-between gap-3 cursor-pointer"
-              >
-                <div className="flex items-center justify-between">
-                  <div className="w-12 h-12 rounded-xl bg-slate-950/35 border border-white/25 flex items-center justify-center">
-                    <Swords className="w-6 h-6 text-amber-200" />
-                  </div>
-                  <span className="px-2.5 py-1 rounded-lg bg-slate-950/60 text-amber-300 font-num text-xs font-bold">
-                    3 Rounds · Winner Takes All
-                  </span>
-                </div>
-                <div>
-                  <div className="font-display text-xl sm:text-2xl font-bold text-white text-outline-sm">
-                    3-Round Wager Match
-                  </div>
-                  <p className="text-xs sm:text-sm text-amber-50/95 mt-1">
-                    Bet Gold, Blue Gems, or up to 6 items! Compete over 3 rounds; the racer with the most championship points takes the entire wager pot!
-                  </p>
-                </div>
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  sound.click();
-                  setSelectedRoom(null);
-                }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-bold text-slate-200 cursor-pointer"
-              >
-                <ArrowLeft className="w-4 h-4" />
-                <span>Back to All Rooms</span>
-              </button>
-
-              {selectedRoom.id === 'run-crew' && onOpenCrews && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <button
                   type="button"
                   onClick={() => {
                     sound.click();
-                    onOpenCrews();
+                    onJoinRaceLobby(selectedRoom.id, false);
                   }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400 text-xs font-display font-bold text-cyan-200 cursor-pointer"
+                  className="arcade-btn rounded-2xl bg-gradient-to-b from-sky-500 via-blue-600 to-indigo-700 border-[3px] border-slate-950 p-5 text-left shadow-[0_6px_0_#09111e] flex flex-col justify-between gap-3 cursor-pointer"
                 >
-                  <Shield className="w-4 h-4 text-cyan-300" />
-                  <span>Manage / Browse Run Crews (2x Crew War Points Here!)</span>
-                </button>
-              )}
-            </div>
-          </div>
-        ) : (
-          <div className="space-y-5">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-              {/* LEFT: RUNNING LOBBIES */}
-              <div>
-                <div className="flex items-center justify-between text-xs font-extrabold uppercase tracking-widest text-slate-400 mb-2">
-                  <span>RUNNING LOBBIES</span>
-                  <span className="text-amber-300">Max 4 · Play or Wager</span>
-                </div>
-                <div className="space-y-2">
-                  {RUNNING_LOBBIES.map(lobby => {
-                    const online = counts.race[lobby.id] || 0;
-                    const isFull = online >= 4;
-                    const isLocked = lockedSet.has(lobby.id);
-                    const bannedHere = isRoomBanned(lobby.id);
-                    const blocked = (isLocked || bannedHere) && !isStaffRank(userRank);
-                    return (
-                      <button
-                        key={lobby.id}
-                        disabled={blocked}
-                        onClick={() => {
-                          sound.click();
-                          setSelectedRoom(lobby);
-                        }}
-                        className={`arcade-btn w-full h-13 px-3.5 py-2 rounded-2xl bg-slate-950/80 border border-white/10 flex items-center justify-between shadow ${
-                          blocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-slate-800/80 hover:border-sky-400/50 cursor-pointer'
-                        }`}
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <Footprints className="w-5 h-5 text-sky-400 shrink-0" />
-                          <div className="text-left min-w-0">
-                            <div className="font-display text-sm sm:text-base font-bold text-white leading-none flex items-center gap-1.5 flex-wrap">
-                              <span>{lobby.name}</span>
-                              {lobby.id === 'run-crew' && (
-                                <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/50 text-[10px] text-cyan-300 font-num font-extrabold">
-                                  2x Crew Pts
-                                </span>
-                              )}
-                              {isLocked && (
-                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[10px] text-rose-300">
-                                  <Lock className="w-2.5 h-2.5" /> Locked
-                                </span>
-                              )}
-                              {bannedHere && (
-                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-red-600/25 border border-red-400/60 text-[10px] text-red-300">
-                                  <Ban className="w-2.5 h-2.5" /> Banned
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[11px] text-slate-400 mt-1 truncate">
-                              Click to choose: Wager Game or Play with Others
-                            </div>
-                          </div>
-                        </div>
-                        <span
-                          className={`font-num text-xs font-extrabold px-2.5 py-1 rounded-lg border shrink-0 ${
-                            isFull
-                              ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
-                              : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                          }`}
-                        >
-                          {online} / 4
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* RIGHT: MARKETPLACE SECTORS */}
-              <div>
-                <div className="flex items-center justify-between text-xs font-extrabold uppercase tracking-widest text-slate-400 mb-2">
-                  <span>MARKETPLACE SECTORS</span>
-                  <span className="text-emerald-400">Unlimited Deals</span>
-                </div>
-                <div className="space-y-2.5">
-                  {MARKETPLACE_SECTORS.map(sec => {
-                    const online = counts.marketplace[sec.id] || 0;
-                    const isLocked = lockedSet.has(sec.id);
-                    const bannedHere = isRoomBanned(sec.id);
-                    const blocked = (isLocked || bannedHere) && !isStaffRank(userRank);
-                    return (
-                      <button
-                        key={sec.id}
-                        disabled={blocked}
-                        onClick={() => {
-                          sound.click();
-                          onJoinMarketplace(sec.id);
-                        }}
-                        className={`arcade-btn w-full p-3 rounded-2xl bg-slate-950/80 border border-white/10 flex items-center justify-between gap-2 shadow ${
-                          blocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-slate-800/80 hover:border-emerald-400/50 cursor-pointer'
-                        }`}
-                      >
-                        <div className="flex items-center gap-3 text-left min-w-0">
-                          <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/40 flex items-center justify-center shrink-0">
-                            <Store className="w-5 h-5 text-emerald-400" />
-                          </div>
-                          <div className="min-w-0">
-                            <div className="font-display text-sm sm:text-base font-bold text-emerald-300 leading-none flex items-center gap-1.5 flex-wrap">
-                              <span>Marketplace · {sec.label}</span>
-                              {isLocked && (
-                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/50 text-[10px] text-rose-300">
-                                  <Lock className="w-2.5 h-2.5" /> Locked
-                                </span>
-                              )}
-                              {bannedHere && (
-                                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-red-600/25 border border-red-400/60 text-[10px] text-red-300">
-                                  <Ban className="w-2.5 h-2.5" /> Banned
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[11px] text-slate-400 mt-1 truncate">{sec.desc}</div>
-                          </div>
-                        </div>
-                        <span className="font-num text-xs font-extrabold px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 shrink-0">
-                          {online} online
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-
-            {/* LIVE BIDDING WARS & RUN CREWS WARS FEATURED ROW */}
-            {(onOpenBiddingRoom || onOpenCrews) && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {onOpenBiddingRoom && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      sound.click();
-                      onOpenBiddingRoom();
-                    }}
-                    className="arcade-btn p-3.5 rounded-2xl bg-gradient-to-r from-amber-500/20 via-orange-500/15 to-slate-950 border-2 border-amber-400/75 hover:border-amber-300 text-left flex items-center justify-between gap-3 cursor-pointer shadow-lg"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="w-11 h-11 rounded-xl bg-amber-400/20 border border-amber-300 flex items-center justify-center text-amber-300 shrink-0">
-                        <Gavel className="w-6 h-6" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="font-display text-base font-bold text-amber-300 leading-none">
-                          Live Bidding Wars Room
-                        </div>
-                        <div className="text-[11px] text-slate-300 mt-1 truncate">
-                          Hourly ultra-rare auctions · Bid with TC (💎) &amp; overtime snipes!
-                        </div>
-                      </div>
+                  <div className="flex items-center justify-between">
+                    <div className="w-11 h-11 rounded-xl bg-slate-950/35 border border-white/25 flex items-center justify-center">
+                      <Users className="w-6 h-6 text-white" />
                     </div>
-                    <span className="font-num text-xs font-extrabold px-2.5 py-1 rounded-lg bg-amber-400/20 border border-amber-400/60 text-amber-200 shrink-0">
-                      {counts.bidding || 0} live
+                    <span className="px-2.5 py-1 rounded-lg bg-slate-950/50 text-sky-200 font-num text-xs font-bold">
+                      No Stake Needed
                     </span>
-                  </button>
-                )}
+                  </div>
+                  <div>
+                    <div className="font-display text-xl font-bold text-white text-outline-sm">
+                      3-Round Championship Race
+                    </div>
+                    <p className="text-xs text-sky-100/90 mt-1">
+                      3 rounds: 1st 10 · 2nd 6 · 3rd 4 · 4th 3. Highest points wins podium Gold &amp; Crew War Pts!
+                    </p>
+                  </div>
+                </button>
 
-                {onOpenCrews && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.click();
+                    onJoinRaceLobby(selectedRoom.id, true);
+                  }}
+                  className="arcade-btn rounded-2xl bg-gradient-to-b from-amber-400 via-orange-500 to-red-600 border-[3px] border-slate-950 p-5 text-left shadow-[0_6px_0_#09111e] flex flex-col justify-between gap-3 cursor-pointer"
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="w-11 h-11 rounded-xl bg-slate-950/35 border border-white/25 flex items-center justify-center">
+                      <Swords className="w-6 h-6 text-amber-200" />
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg bg-slate-950/60 text-amber-300 font-num text-xs font-bold">
+                      3 Rounds · Winner Takes All
+                    </span>
+                  </div>
+                  <div>
+                    <div className="font-display text-xl font-bold text-white text-outline-sm">
+                      3-Round Wager Match
+                    </div>
+                    <p className="text-xs text-amber-50/95 mt-1">
+                      Bet Gold, Blue Gems, or up to 6 items! Top championship score takes the entire pot!
+                    </p>
+                  </div>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.click();
+                    setSelectedRoom(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-bold text-slate-200 cursor-pointer"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Back to All Rooms</span>
+                </button>
+
+                {selectedRoom.id === 'run-crew' && onOpenCrews && (
                   <button
                     type="button"
                     onClick={() => {
                       sound.click();
                       onOpenCrews();
                     }}
-                    className="arcade-btn p-3.5 rounded-2xl bg-gradient-to-r from-cyan-500/20 via-sky-500/15 to-slate-950 border-2 border-cyan-400/75 hover:border-cyan-300 text-left flex items-center justify-between gap-3 cursor-pointer shadow-lg"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400 text-xs font-display font-bold text-cyan-200 cursor-pointer"
                   >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <div className="w-11 h-11 rounded-xl bg-cyan-400/20 border border-cyan-300 flex items-center justify-center text-cyan-300 shrink-0">
-                        <Shield className="w-6 h-6" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="font-display text-base font-bold text-cyan-300 leading-none">
-                          Run Crews &amp; Weekly Wars
-                        </div>
-                        <div className="text-[11px] text-slate-300 mt-1 truncate">
-                          Join a squad, win Weekly War Mystery Packs &amp; earn 2x in Run Crew!
-                        </div>
-                      </div>
-                    </div>
-                    <span className="font-display text-xs font-extrabold px-2.5 py-1 rounded-lg bg-cyan-400/20 border border-cyan-400/60 text-cyan-200 shrink-0">
-                      Open Wars
-                    </span>
+                    <Shield className="w-4 h-4 text-cyan-300" />
+                    <span>Manage / Browse Run Crews (2x Crew War Points Here!)</span>
                   </button>
                 )}
               </div>
-            )}
-
-            {/* OPEN WORLD ROOMS (PLAZA, BANK & CASINO) */}
-            <div>
-              <div className="flex items-center justify-between text-xs font-extrabold uppercase tracking-widest text-slate-400 mb-2">
-                <span className="flex items-center gap-1.5">
-                  <Compass className="w-4 h-4 text-sky-400" />
-                  <span>OPEN WORLD HUBS, BANK &amp; CASINO</span>
-                </span>
-                <span className="text-sky-300">6 World Rooms</span>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-                {WORLD_ROOMS.map(wr => {
-                  const online = counts.world?.[wr.id] || 0;
-                  const isLocked = lockedSet.has(wr.id);
-                  const bannedHere = isRoomBanned(wr.id);
-                  const blocked = (isLocked || bannedHere) && !isStaffRank(userRank);
-                  return (
+            </div>
+          ) : (
+            <>
+              {/* FEATURED ROW: BIDDING WARS & RUN CREWS (shown on all/races/market) */}
+              {(hubTab === 'all' || hubTab === 'races' || hubTab === 'market') && (onOpenBiddingRoom || onOpenCrews) && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {onOpenBiddingRoom && (hubTab === 'all' || hubTab === 'market') && (
                     <button
-                      key={wr.id}
                       type="button"
-                      disabled={blocked}
                       onClick={() => {
                         sound.click();
-                        onJoinWorldRoom(wr.id);
+                        onOpenBiddingRoom();
                       }}
-                      className={`arcade-btn p-2.5 rounded-2xl bg-slate-950/80 border border-white/10 text-left flex flex-col justify-between gap-1.5 shadow ${
-                        blocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-slate-800/80 hover:border-sky-400/55 cursor-pointer'
-                      }`}
+                      className="arcade-btn p-3 rounded-2xl bg-gradient-to-r from-amber-500/20 via-orange-500/15 to-slate-950 border-2 border-amber-400/75 hover:border-amber-300 text-left flex items-center justify-between gap-2.5 cursor-pointer shadow"
                     >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="text-lg">{wr.icon}</span>
-                        <span className="font-num text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-sky-300">
-                          {online} online
-                        </span>
-                      </div>
-                      <div>
-                        <div className="font-display text-xs sm:text-sm font-bold text-sky-200 flex items-center gap-1 flex-wrap">
-                          <span>{wr.label}</span>
-                          {isLocked && (
-                            <span className="inline-flex items-center gap-0.5 px-1 rounded bg-rose-500/20 text-[9px] text-rose-300">
-                              <Lock className="w-2.5 h-2.5" />
-                            </span>
-                          )}
-                          {bannedHere && (
-                            <span className="inline-flex items-center gap-0.5 px-1 rounded bg-red-600/25 text-[9px] text-red-300">
-                              <Ban className="w-2.5 h-2.5" />
-                            </span>
-                          )}
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-amber-400/20 border border-amber-300 flex items-center justify-center text-amber-300 shrink-0">
+                          <Gavel className="w-5 h-5" />
                         </div>
-                        <div className="text-[10px] text-slate-400 mt-0.5 leading-tight">{wr.desc}</div>
+                        <div className="min-w-0">
+                          <div className="font-display text-sm sm:text-base font-bold text-amber-300 leading-none">
+                            Live Bidding Wars Room
+                          </div>
+                          <div className="text-[11px] text-slate-300 mt-1 truncate">
+                            Curated rare auctions · Bid with TC (💎) &amp; overtime snipes
+                          </div>
+                        </div>
                       </div>
+                      <span className="font-num text-xs font-extrabold px-2.5 py-1 rounded-lg bg-amber-400/20 border border-amber-400/60 text-amber-200 shrink-0">
+                        {counts.bidding || 0} live
+                      </span>
                     </button>
-                  );
-                })}
-              </div>
-            </div>
+                  )}
 
-            {/* MINI-GAMES ARENA (5 ROOMS) */}
-            <div>
-              <div className="flex items-center justify-between text-xs font-extrabold uppercase tracking-widest text-slate-400 mb-2">
-                <span className="flex items-center gap-1.5">
-                  <Dices className="w-4 h-4 text-amber-400" />
-                  <span>MINI-GAMES ARENA (1V1 ROOMS &amp; LIVE PLAZA)</span>
-                </span>
-                <span className="text-amber-300">5 Game Modes</span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-                {MINIGAME_ROOMS.map(room => {
-                  const online = counts.minigame?.[room.id] || 0;
-                  const isLocked = lockedSet.has(room.lockId);
-                  const bannedHere = isRoomBanned(room.lockId);
-                  const blocked = (isLocked || bannedHere) && !isStaffRank(userRank);
-                  return (
+                  {onOpenCrews && (hubTab === 'all' || hubTab === 'races') && (
                     <button
-                      key={room.id}
-                      disabled={blocked}
+                      type="button"
                       onClick={() => {
                         sound.click();
-                        onOpenMiniGames(room.id);
+                        onOpenCrews();
                       }}
-                      className={`arcade-btn p-3 rounded-2xl bg-slate-950/80 border border-white/10 text-left flex flex-col justify-between gap-2 shadow ${
-                        blocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-slate-800/80 hover:border-amber-400/55 cursor-pointer'
-                      }`}
+                      className="arcade-btn p-3 rounded-2xl bg-gradient-to-r from-cyan-500/20 via-sky-500/15 to-slate-950 border-2 border-cyan-400/75 hover:border-cyan-300 text-left flex items-center justify-between gap-2.5 cursor-pointer shadow"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xl">{room.icon}</span>
-                        <span className="font-num text-[11px] font-extrabold px-2 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 text-amber-300">
-                          {online} online
-                        </span>
-                      </div>
-                      <div>
-                        <div className="font-display text-sm font-bold text-amber-300 flex items-center gap-1 flex-wrap">
-                          <span>{room.name}</span>
-                          {isLocked && (
-                            <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-rose-500/20 text-[9px] text-rose-300">
-                              <Lock className="w-2.5 h-2.5" /> Locked
-                            </span>
-                          )}
-                          {bannedHere && (
-                            <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-red-600/25 text-[9px] text-red-300">
-                              <Ban className="w-2.5 h-2.5" /> Banned
-                            </span>
-                          )}
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-cyan-400/20 border border-cyan-300 flex items-center justify-center text-cyan-300 shrink-0">
+                          <Shield className="w-5 h-5" />
                         </div>
-                        <div className="text-[11px] text-slate-400 mt-0.5">{room.desc}</div>
+                        <div className="min-w-0">
+                          <div className="font-display text-sm sm:text-base font-bold text-cyan-300 leading-none">
+                            Run Crews &amp; Weekly Wars
+                          </div>
+                          <div className="text-[11px] text-slate-300 mt-1 truncate">
+                            Boost crews, invite squadmates &amp; win Weekly Mystery Packs
+                          </div>
+                        </div>
                       </div>
+                      <span className="font-display text-xs font-extrabold px-2.5 py-1 rounded-lg bg-cyan-400/20 border border-cyan-400/60 text-cyan-200 shrink-0">
+                        Open Wars
+                      </span>
                     </button>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        )}
+                  )}
+                </div>
+              )}
 
-        <div className="mt-5 pt-3 border-t border-white/10 flex items-center gap-2 text-xs text-slate-400 font-medium">
-          <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]" />
+              {/* RACES + MARKETPLACE COMPACT GRID */}
+              {(hubTab === 'all' || hubTab === 'races' || hubTab === 'market') && (
+                <div className={`grid grid-cols-1 ${hubTab === 'all' ? 'md:grid-cols-2' : ''} gap-3.5`}>
+                  {(hubTab === 'all' || hubTab === 'races') && (
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] font-extrabold uppercase tracking-widest text-slate-400 mb-1.5">
+                        <span>🏃 Running Lobbies</span>
+                        <span className="text-amber-300">Max 4 · Play or Wager</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {RUNNING_LOBBIES.map(lobby => {
+                          const online = counts.race[lobby.id] || 0;
+                          const isFull = online >= 4;
+                          const isLocked = lockedSet.has(lobby.id);
+                          const bannedHere = isRoomBanned(lobby.id);
+                          const blocked = (isLocked || bannedHere) && !isStaffRank(userRank);
+                          return (
+                            <button
+                              key={lobby.id}
+                              disabled={blocked}
+                              onClick={() => {
+                                sound.click();
+                                setSelectedRoom(lobby);
+                              }}
+                              className={`arcade-btn px-3 py-2.5 rounded-2xl bg-slate-950/80 border border-white/10 flex items-center justify-between gap-2 shadow ${
+                                blocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-slate-800/80 hover:border-sky-400/50 cursor-pointer'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <Footprints className="w-4 h-4 text-sky-400 shrink-0" />
+                                <div className="text-left min-w-0">
+                                  <div className="font-display text-sm font-bold text-white leading-tight flex items-center gap-1 flex-wrap">
+                                    <span className="truncate">{lobby.name}</span>
+                                    {lobby.id === 'run-crew' && (
+                                      <span className="px-1 py-0.2 rounded bg-cyan-500/20 border border-cyan-400/50 text-[9px] text-cyan-300 font-num font-extrabold">
+                                        2x
+                                      </span>
+                                    )}
+                                    {isLocked && <Lock className="w-3 h-3 text-rose-400" />}
+                                    {bannedHere && <Ban className="w-3 h-3 text-red-400" />}
+                                  </div>
+                                  <div className="text-[10px] text-slate-400 truncate">Play or Wager</div>
+                                </div>
+                              </div>
+                              <span
+                                className={`font-num text-[11px] font-extrabold px-2 py-0.5 rounded-lg border shrink-0 ${
+                                  isFull
+                                    ? 'bg-rose-500/20 border-rose-500/50 text-rose-300'
+                                    : 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                }`}
+                              >
+                                {online}/4
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {(hubTab === 'all' || hubTab === 'market') && (
+                    <div>
+                      <div className="flex items-center justify-between text-[11px] font-extrabold uppercase tracking-widest text-slate-400 mb-1.5">
+                        <span>🏪 Marketplace Sectors</span>
+                        <span className="text-emerald-400">Unlimited Deals</span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {MARKETPLACE_SECTORS.map(sec => {
+                          const online = counts.marketplace[sec.id] || 0;
+                          const isLocked = lockedSet.has(sec.id);
+                          const bannedHere = isRoomBanned(sec.id);
+                          const blocked = (isLocked || bannedHere) && !isStaffRank(userRank);
+                          return (
+                            <button
+                              key={sec.id}
+                              disabled={blocked}
+                              onClick={() => {
+                                sound.click();
+                                onJoinMarketplace(sec.id);
+                              }}
+                              className={`arcade-btn w-full px-3 py-2 rounded-2xl bg-slate-950/80 border border-white/10 flex items-center justify-between gap-2 shadow ${
+                                blocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-slate-800/80 hover:border-emerald-400/50 cursor-pointer'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2.5 text-left min-w-0">
+                                <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-400/40 flex items-center justify-center shrink-0">
+                                  <Store className="w-4 h-4 text-emerald-400" />
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="font-display text-sm font-bold text-emerald-300 leading-tight flex items-center gap-1.5">
+                                    <span>Marketplace · {sec.label}</span>
+                                    {isLocked && <Lock className="w-3 h-3 text-rose-400" />}
+                                    {bannedHere && <Ban className="w-3 h-3 text-red-400" />}
+                                  </div>
+                                  <div className="text-[10px] text-slate-400 truncate">{sec.desc}</div>
+                                </div>
+                              </div>
+                              <span className="font-num text-[11px] font-extrabold px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 shrink-0">
+                                {online} online
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* OPEN WORLD ROOMS */}
+              {(hubTab === 'all' || hubTab === 'world') && (
+                <div>
+                  <div className="flex items-center justify-between text-[11px] font-extrabold uppercase tracking-widest text-slate-400 mb-1.5">
+                    <span className="flex items-center gap-1.5">
+                      <Compass className="w-3.5 h-3.5 text-sky-400" />
+                      <span>3D World Hubs &amp; Casinos</span>
+                    </span>
+                    <span className="text-sky-300">Plaza, Bank, Bar &amp; Tables</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {WORLD_ROOMS.map(wr => {
+                      const online = counts.world?.[wr.id] || 0;
+                      const isLocked = lockedSet.has(wr.id);
+                      const bannedHere = isRoomBanned(wr.id);
+                      const blocked = (isLocked || bannedHere) && !isStaffRank(userRank);
+                      return (
+                        <button
+                          key={wr.id}
+                          type="button"
+                          disabled={blocked}
+                          onClick={() => {
+                            sound.click();
+                            onJoinWorldRoom(wr.id);
+                          }}
+                          className={`arcade-btn p-2.5 rounded-2xl bg-slate-950/80 border border-white/10 text-left flex flex-col justify-between gap-1.5 shadow ${
+                            blocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-slate-800/80 hover:border-sky-400/55 cursor-pointer'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-base">{wr.icon}</span>
+                            <span className="font-num text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-sky-300">
+                              {online} online
+                            </span>
+                          </div>
+                          <div>
+                            <div className="font-display text-xs sm:text-sm font-bold text-sky-200 flex items-center gap-1 flex-wrap">
+                              <span>{wr.label}</span>
+                              {isLocked && <Lock className="w-3 h-3 text-rose-400" />}
+                              {bannedHere && <Ban className="w-3 h-3 text-red-400" />}
+                            </div>
+                            <div className="text-[10px] text-slate-400 mt-0.5 leading-tight truncate">{wr.desc}</div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* MINI-GAMES ARENA */}
+              {(hubTab === 'all' || hubTab === 'minigames') && (
+                <div>
+                  <div className="flex items-center justify-between text-[11px] font-extrabold uppercase tracking-widest text-slate-400 mb-1.5">
+                    <span className="flex items-center gap-1.5">
+                      <Dices className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Mini-Games Arena (1v1)</span>
+                    </span>
+                    <span className="text-amber-300">5 Game Modes</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                    {MINIGAME_ROOMS.map(room => {
+                      const online = counts.minigame?.[room.id] || 0;
+                      const isLocked = lockedSet.has(room.lockId);
+                      const bannedHere = isRoomBanned(room.lockId);
+                      const blocked = (isLocked || bannedHere) && !isStaffRank(userRank);
+                      return (
+                        <button
+                          key={room.id}
+                          disabled={blocked}
+                          onClick={() => {
+                            sound.click();
+                            onOpenMiniGames(room.id);
+                          }}
+                          className={`arcade-btn p-2.5 rounded-2xl bg-slate-950/80 border border-white/10 text-left flex flex-col justify-between gap-1.5 shadow ${
+                            blocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-slate-800/80 hover:border-amber-400/55 cursor-pointer'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-lg">{room.icon}</span>
+                            <span className="font-num text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 text-amber-300">
+                              {online} online
+                            </span>
+                          </div>
+                          <div>
+                            <div className="font-display text-xs sm:text-sm font-bold text-amber-300 flex items-center gap-1 flex-wrap">
+                              <span className="truncate">{room.name}</span>
+                              {isLocked && <Lock className="w-3 h-3 text-rose-400" />}
+                              {bannedHere && <Ban className="w-3 h-3 text-red-400" />}
+                            </div>
+                            <div className="text-[10px] text-slate-400 mt-0.5 truncate">{room.desc}</div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="px-4 sm:px-5 py-2.5 bg-slate-950/75 border-t border-white/10 flex items-center gap-2 text-[11px] text-slate-400 font-medium shrink-0">
+          <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]" />
           <span>
-            Server online · Race (1st: 100🪙 · 2nd: 50🪙 · 3rd: 25🪙), post deals in Marketplace, or duel in Mini-Games
+            Server online · Race (1st: 100🪙 · 2nd: 50🪙 · 3rd: 25🪙), trade in Marketplace, or duel in Mini-Games
           </span>
         </div>
       </div>

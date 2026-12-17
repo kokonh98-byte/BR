@@ -204,3 +204,70 @@
   animation: hud-float-up 920ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+/* Smooth spring entrance & exit animations for main modals and popup dialogs */
+@keyframes modal-backdrop-in {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+
+@keyframes modal-backdrop-out {
+  0% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@keyframes modal-spring-in {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0) scale(0.91);
+  }
+  62% {
+    opacity: 1;
+    transform: translate3d(0, -3px, 0) scale(1.018);
+  }
+  84% {
+    opacity: 1;
+    transform: translate3d(0, 1px, 0) scale(0.996);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes modal-spring-out {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.93);
+  }
+}
+
+.animate-modal-backdrop-in {
+  animation: modal-backdrop-in 210ms ease-out forwards;
+}
+
+.animate-modal-backdrop-out {
+  animation: modal-backdrop-out 160ms ease-in forwards;
+}
+
+.animate-modal-spring-in {
+  animation: modal-spring-in 310ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.animate-modal-spring-out {
+  animation: modal-spring-out 160ms cubic-bezier(0.4, 0, 1, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-modal-backdrop-in,
+  .animate-modal-backdrop-out,
+  .animate-modal-spring-in,
+  .animate-modal-spring-out {
+    animation-duration: 0.01ms !important;
+  }
+}

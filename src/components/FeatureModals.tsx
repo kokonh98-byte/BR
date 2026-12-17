@@ -16,6 +16,7 @@ import { sound } from '../utils/sound';
 import { DailyCheckInModal } from './DailyCheckInModal';
 import { ItemVisualTile } from './ItemVisualTile';
 import type { ActiveModal } from './MainMenu';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface FeatureModalsProps {
   modal: Exclude<ActiveModal, null | 'friends' | 'crews' | 'shop' | 'leaderboard' | 'missions' | 'profile' | 'luckySpin'>;
@@ -36,6 +37,7 @@ export function FeatureModals({
   onLogout,
   onOpenAdmin,
 }: FeatureModalsProps) {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [packReward, setPackReward] = useState<{
     kind: string;
     id: string;
@@ -125,13 +127,19 @@ export function FeatureModals({
   };
 
   return (
-    <div className="fixed inset-0 z-40 bg-black/60 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-6">
-      <div className="w-full max-w-[680px] max-h-[92dvh] flex flex-col rounded-2xl bg-slate-900 border-[4px] border-amber-400 text-white shadow-2xl overflow-hidden">
+    <div
+      className={`fixed inset-0 z-40 bg-black/60 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-6 ${backdropClass}`}
+      onClick={handleClose}
+    >
+      <div
+        className={`w-full max-w-[680px] max-h-[92dvh] flex flex-col rounded-2xl bg-slate-900 border-[4px] border-amber-400 text-white shadow-2xl overflow-hidden ${panelClass}`}
+        onClick={e => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="bg-gradient-to-b from-slate-800 to-slate-900 border-b-2 border-slate-700 px-5 py-3 flex items-center justify-between">
           <h2 className="font-display text-2xl font-bold text-amber-300">{headerTitle[modal]}</h2>
           <button
-            onClick={() => { sound.click(); onClose(); }}
+            onClick={() => { sound.click(); handleClose(); }}
             className="arcade-btn w-8 h-8 rounded-full bg-red-600 border-2 border-slate-950 text-white flex items-center justify-center cursor-pointer"
           >
             <X className="w-4 h-4 stroke-[3]" />

@@ -34,6 +34,7 @@ import { sound } from '../utils/sound';
 import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
 import { AVATAR_FRAMES, getAvatarFrameDef } from './ProfileModal';
 import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface AdminEditablePlayer {
   playerId?: number;
@@ -99,6 +100,7 @@ export const AdminPlayerEditModal: React.FC<Props> = ({
   onClose,
   onSaved,
 }) => {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [tab, setTab] = useState<EditTab>('profile');
   const [username, setUsername] = useState(player.username);
   const [email, setEmail] = useState(player.email || '');
@@ -224,8 +226,14 @@ export const AdminPlayerEditModal: React.FC<Props> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-2 sm:p-5 select-none">
-      <div className="w-full max-w-[820px] max-h-[94dvh] flex flex-col rounded-3xl bg-slate-900 border-[3px] border-amber-400/75 text-white shadow-2xl overflow-hidden">
+    <div
+      className={`fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-2 sm:p-5 select-none ${backdropClass}`}
+      onClick={handleClose}
+    >
+      <div
+        className={`w-full max-w-[820px] max-h-[94dvh] flex flex-col rounded-3xl bg-slate-900 border-[3px] border-amber-400/75 text-white shadow-2xl overflow-hidden ${panelClass}`}
+        onClick={e => e.stopPropagation()}
+      >
         {/* TOP HEADER (ProfileModal style) */}
         <div className="bg-gradient-to-r from-slate-950 via-amber-950/35 to-slate-950 border-b border-white/10 px-5 py-3.5 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -238,7 +246,7 @@ export const AdminPlayerEditModal: React.FC<Props> = ({
             type="button"
             onClick={() => {
               sound.click();
-              onClose();
+              handleClose();
             }}
             className="arcade-btn w-8 h-8 rounded-full bg-red-600/90 hover:bg-red-500 border border-white/25 text-white flex items-center justify-center cursor-pointer shrink-0"
           >

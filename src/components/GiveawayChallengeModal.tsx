@@ -3,6 +3,7 @@ import { BookOpen, Calculator, Check, Gift, Sparkles, Timer, X } from 'lucide-re
 import type { GiveawayChallengePayload, TradeItemRef } from '../types/game';
 import { sound } from '../utils/sound';
 import { ItemVisualTile } from './ItemVisualTile';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface GiveawayChallengeModalProps {
   challenge: GiveawayChallengePayload;
@@ -19,6 +20,7 @@ export function GiveawayChallengeModal({
   onSubmitAnswer,
   onDismiss,
 }: GiveawayChallengeModalProps) {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onDismiss);
   const [answer, setAnswer] = useState('');
   const [secondsLeft, setSecondsLeft] = useState(() =>
     Math.max(0, Math.ceil((challenge.expiresAt - Date.now()) / 1000)),
@@ -56,11 +58,15 @@ export function GiveawayChallengeModal({
   }
 
   return (
-    <div className="fixed inset-0 z-[80] bg-slate-950/75 flex items-center justify-center p-4">
+    <div
+      className={`fixed inset-0 z-[80] bg-slate-950/75 flex items-center justify-center p-4 ${backdropClass}`}
+      onClick={handleClose}
+    >
       <div
-        className={`w-full max-w-md rounded-2xl bg-slate-900 border-[3px] shadow-2xl overflow-hidden text-white ${
+        className={`w-full max-w-md rounded-2xl bg-slate-900 border-[3px] shadow-2xl overflow-hidden text-white ${panelClass} ${
           isMath ? 'border-cyan-400' : 'border-amber-400'
         }`}
+        onClick={e => e.stopPropagation()}
       >
         <div
           className={`px-5 py-3 flex items-center justify-between border-b-2 border-slate-950 ${
@@ -86,7 +92,7 @@ export function GiveawayChallengeModal({
               type="button"
               onClick={() => {
                 sound.click();
-                onDismiss();
+                handleClose();
               }}
               aria-label="Close giveaway challenge"
               className={`p-1 rounded-lg cursor-pointer ${

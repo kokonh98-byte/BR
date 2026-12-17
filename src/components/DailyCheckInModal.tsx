@@ -5,6 +5,7 @@ import type { OutfitCategory, UserProfile } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { ItemThumb, SkinThumb } from './CharacterPreview';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface StreakStatusResponse {
   username: string;
@@ -29,6 +30,7 @@ interface DailyCheckInModalProps {
 }
 
 export function DailyCheckInModal({ user, token, onUserUpdate, onClose }: DailyCheckInModalProps) {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [status, setStatus] = useState<StreakStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [claiming, setClaiming] = useState(false);
@@ -119,8 +121,14 @@ export function DailyCheckInModal({ user, token, onUserUpdate, onClose }: DailyC
   const cloudBacked = status?.storageMode === 'postgres' || status?.storageMode === 'supabase-rest';
 
   return (
-    <div className="fixed inset-0 z-40 bg-black/65 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-6">
-      <div className="w-full max-w-[700px] max-h-[92dvh] flex flex-col rounded-3xl bg-slate-900/95 border border-amber-400/50 text-white shadow-2xl overflow-hidden">
+    <div
+      className={`fixed inset-0 z-40 bg-black/65 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-6 ${backdropClass}`}
+      onClick={handleClose}
+    >
+      <div
+        className={`w-full max-w-[700px] max-h-[92dvh] flex flex-col rounded-3xl bg-slate-900/95 border border-amber-400/50 text-white shadow-2xl overflow-hidden ${panelClass}`}
+        onClick={e => e.stopPropagation()}
+      >
         {/* Header */}
         <div className="bg-gradient-to-b from-slate-800 to-slate-900 border-b-2 border-slate-700 px-5 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -158,7 +166,7 @@ export function DailyCheckInModal({ user, token, onUserUpdate, onClose }: DailyC
               type="button"
               onClick={() => {
                 sound.click();
-                onClose();
+                handleClose();
               }}
               className="arcade-btn w-8 h-8 rounded-full bg-red-600 border-2 border-slate-950 text-white flex items-center justify-center cursor-pointer"
             >

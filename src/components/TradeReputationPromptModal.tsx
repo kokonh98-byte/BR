@@ -4,6 +4,7 @@ import type { TradeReputationPromptPayload } from '../types/game';
 import { sound } from '../utils/sound';
 import { SkinThumb } from './CharacterPreview';
 import { StaffRankBadge } from './RankBadge';
+import { useSpringClose } from '../hooks/useSpringClose';
 
 interface TradeReputationPromptModalProps {
   prompt: TradeReputationPromptPayload;
@@ -20,11 +21,18 @@ export function TradeReputationPromptModal({
   onSubmitVote,
   onDismiss,
 }: TradeReputationPromptModalProps) {
+  const { handleClose, backdropClass, panelClass } = useSpringClose(onDismiss);
   const [reason, setReason] = useState('');
 
   return (
-    <div className="fixed inset-0 z-[80] bg-slate-950/75 flex items-center justify-center p-4">
-      <div className="w-full max-w-md rounded-2xl bg-slate-900 border-[3px] border-amber-400 shadow-2xl overflow-hidden text-white">
+    <div
+      className={`fixed inset-0 z-[80] bg-slate-950/75 flex items-center justify-center p-4 ${backdropClass}`}
+      onClick={handleClose}
+    >
+      <div
+        className={`w-full max-w-md rounded-2xl bg-slate-900 border-[3px] border-amber-400 shadow-2xl overflow-hidden text-white ${panelClass}`}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="px-5 py-3 bg-gradient-to-r from-slate-800 to-slate-900 border-b border-slate-700 flex items-center justify-between">
           <div className="font-display font-extrabold text-sm text-amber-300 uppercase tracking-wide flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-emerald-400" />
@@ -34,7 +42,7 @@ export function TradeReputationPromptModal({
             type="button"
             onClick={() => {
               sound.click();
-              onDismiss();
+              handleClose();
             }}
             aria-label="Close review prompt"
             className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"

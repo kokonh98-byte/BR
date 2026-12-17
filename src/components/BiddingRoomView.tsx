@@ -356,18 +356,22 @@ export function BiddingRoomView({ user, socket, onUserUpdate, onLeave }: Bidding
                 <div className="flex items-center gap-2 flex-wrap">
                   <span
                     className={`px-3 py-1 rounded-full text-xs font-display font-extrabold border uppercase tracking-wide ${
-                      state.status === 'intermission'
-                        ? 'bg-sky-500/20 border-sky-400 text-sky-200'
-                        : isOvertimeZone
-                          ? 'bg-rose-500/25 border-rose-400 text-rose-200 animate-pulse'
-                          : 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
+                      state.status === 'waiting'
+                        ? 'bg-slate-800 border-slate-600 text-slate-300'
+                        : state.status === 'intermission'
+                          ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                          : isOvertimeZone
+                            ? 'bg-rose-500/25 border-rose-400 text-rose-200 animate-pulse'
+                            : 'bg-emerald-500/20 border-emerald-400 text-emerald-200'
                     }`}
                   >
-                    {state.status === 'intermission'
-                      ? 'Next Lot Incoming'
-                      : isOvertimeZone
-                        ? '🔥 Going Once! (<15s Overtime)'
-                        : '🟢 Live Auction Open'}
+                    {state.status === 'waiting'
+                      ? '⏸️ Awaiting Curated Lot'
+                      : state.status === 'intermission'
+                        ? 'Next Lot Incoming'
+                        : isOvertimeZone
+                          ? '🔥 Going Once! (<15s Overtime)'
+                          : '🟢 Live Auction Open'}
                   </span>
                   {state.overtimeExtendedSec > 0 && state.status === 'active' && (
                     <span className="px-2.5 py-0.5 rounded-full bg-amber-400/15 border border-amber-400/50 text-[11px] font-num font-bold text-amber-300">
@@ -378,18 +382,33 @@ export function BiddingRoomView({ user, socket, onUserUpdate, onLeave }: Bidding
 
                 <div
                   className={`px-4 py-1.5 rounded-2xl border-2 font-num text-xl sm:text-2xl font-extrabold flex items-center gap-2 ${
-                    isOvertimeZone
-                      ? 'bg-rose-600/30 border-rose-400 text-rose-200 animate-pulse'
-                      : 'bg-slate-950/90 border-slate-700 text-amber-300'
+                    state.status === 'waiting'
+                      ? 'bg-slate-950/90 border-slate-700 text-slate-400'
+                      : isOvertimeZone
+                        ? 'bg-rose-600/30 border-rose-400 text-rose-200 animate-pulse'
+                        : 'bg-slate-950/90 border-slate-700 text-amber-300'
                   }`}
                 >
                   <Timer className="w-5 h-5" />
-                  <span>{formatClock(remainingMs)}</span>
+                  <span>{state.status === 'waiting' ? '--:--' : formatClock(remainingMs)}</span>
                 </div>
               </div>
 
               {/* Showcase Area */}
-              {state.status === 'intermission' ? (
+              {state.status === 'waiting' ? (
+                <div className="py-10 text-center space-y-2.5 rounded-2xl bg-slate-950/75 border border-slate-800 px-4">
+                  <Gavel className="w-11 h-11 text-amber-300/80 mx-auto" />
+                  <h2 className="font-display text-2xl font-bold text-amber-200">
+                    Waiting for Next Admin-Approved Lot
+                  </h2>
+                  <p className="text-sm text-slate-300 max-w-md mx-auto">
+                    {state.lastWinnerUsername
+                      ? `Last lot sold to ${state.lastWinnerUsername} for ${state.lastWinningBid} TC. `
+                      : ''}
+                    The Auction Floor only runs curated &amp; approved items. Stay tuned for the next scheduled drop!
+                  </p>
+                </div>
+              ) : state.status === 'intermission' ? (
                 <div className="py-8 text-center space-y-2 rounded-2xl bg-slate-950/75 border border-slate-800 px-4">
                   <Sparkles className="w-10 h-10 text-amber-300 mx-auto" />
                   <h2 className="font-display text-2xl font-bold text-amber-300">

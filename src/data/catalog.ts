@@ -1232,6 +1232,69 @@ export const CREW_EMBLEMS: Array<{ id: string; icon: string; label: string }> = 
   { id: 'skull', icon: '💀', label: 'Reaper' },
 ];
 
+export function resolveCrewEmblem(emblemOrId?: string | null): string {
+  const raw = String(emblemOrId || '').trim();
+  if (!raw) return '⚡';
+  const found = CREW_EMBLEMS.find(e => e.id === raw.toLowerCase() || e.icon === raw);
+  return found ? found.icon : raw;
+}
+
+export interface CrewBoostTierMeta {
+  level: number;
+  boostCount: number;
+  label: string;
+  badge: string;
+  warMultiplier: number;
+  maxMembers: number;
+  nextAt: number | null;
+}
+
+export function getCrewBoostMeta(boostCountRaw?: number): CrewBoostTierMeta {
+  const boostCount = Math.max(0, Math.floor(Number(boostCountRaw) || 0));
+  if (boostCount >= 10) {
+    return {
+      level: 3,
+      boostCount,
+      label: 'Apex Vault (+60% War Pts · 75 Cap)',
+      badge: '👑 Tier 3',
+      warMultiplier: 1.6,
+      maxMembers: 75,
+      nextAt: null,
+    };
+  }
+  if (boostCount >= 5) {
+    return {
+      level: 2,
+      boostCount,
+      label: 'Supercharged (+35% War Pts · 50 Cap)',
+      badge: '🔥 Tier 2',
+      warMultiplier: 1.35,
+      maxMembers: 50,
+      nextAt: 10,
+    };
+  }
+  if (boostCount >= 2) {
+    return {
+      level: 1,
+      boostCount,
+      label: 'Powered Crew (+15% War Pts · 35 Cap)',
+      badge: '⚡ Tier 1',
+      warMultiplier: 1.15,
+      maxMembers: 35,
+      nextAt: 5,
+    };
+  }
+  return {
+    level: 0,
+    boostCount,
+    label: 'Base Crew (1.0x War Pts · 25 Cap)',
+    badge: '',
+    warMultiplier: 1,
+    maxMembers: 25,
+    nextAt: 2,
+  };
+}
+
 export const CREW_COLORS: string[] = [
   '#f59e0b',
   '#0ea5e9',
@@ -1260,6 +1323,24 @@ export const WEEKLY_LEADERBOARD_REWARDS: Array<{
   { rank: 8, gold: 80, blue: 0, label: '80 Gold' },
   { rank: 9, gold: 50, blue: 0, label: '50 Gold' },
   { rank: 10, gold: 10, blue: 0, label: '10 Gold' },
+];
+
+export const DAILY_LEADERBOARD_REWARDS: Array<{
+  rank: number;
+  gold: number;
+  blue: number;
+  xp: number;
+}> = [
+  { rank: 1, gold: 500, blue: 15, xp: 150 },
+  { rank: 2, gold: 350, blue: 10, xp: 100 },
+  { rank: 3, gold: 250, blue: 7, xp: 80 },
+  { rank: 4, gold: 180, blue: 4, xp: 60 },
+  { rank: 5, gold: 180, blue: 4, xp: 60 },
+  { rank: 6, gold: 120, blue: 2, xp: 40 },
+  { rank: 7, gold: 120, blue: 2, xp: 40 },
+  { rank: 8, gold: 120, blue: 2, xp: 40 },
+  { rank: 9, gold: 120, blue: 2, xp: 40 },
+  { rank: 10, gold: 120, blue: 2, xp: 40 },
 ];
 
 

@@ -380,10 +380,35 @@ app.get('/api/leaderboard/global', (req, res) => {
           ? 'playtime'
           : 'coins';
   store.checkAndRolloverWeeklyCycle();
+  const authHeader = String(req.headers.authorization || '');
+  const tok = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const authUser = tok ? store.userByToken(tok) : null;
+  let myBestRank: number | null = null;
+  let myBestCategoryLabel = '';
+  if (authUser) {
+    const cats: Array<{ key: 'coins' | 'tc' | 'mpWins' | 'playtime'; label: string }> = [
+      { key: 'coins', label: 'Top 10 Coins' },
+      { key: 'tc', label: 'Top 10 TC' },
+      { key: 'mpWins', label: 'Top 10 MP Winners' },
+      { key: 'playtime', label: 'Top 10 Time in Game' },
+    ];
+    for (const c of cats) {
+      const board = store.getGlobalLeaderboard(c.key);
+      const found = board.find(e => e.username.toLowerCase() === authUser.username.toLowerCase());
+      if (found && (myBestRank === null || found.rank < myBestRank)) {
+        myBestRank = found.rank;
+        myBestCategoryLabel = c.label;
+      }
+    }
+  }
+  const todayUtc = new Date().toISOString().slice(0, 10);
   res.json({
     entries: store.getGlobalLeaderboard(category),
     category,
     weeklyCycle: store.getWeeklyCycleInfo(),
+    myBestRank,
+    myBestCategoryLabel,
+    todayUtc,
   });
 });
 
@@ -394,6 +419,18 @@ app.post('/api/leaderboard/dismiss-reward', requireAuth, (req, res) => {
     res.status(404).json(r);
     return;
   }
+  res.json(r);
+});
+
+app.post('/api/leaderboard/claim-daily', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.claimDailyLeaderboardReward(user.username);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  pushUpdatedUserToSockets(r.user.username, r.user);
   res.json(r);
 });
 
@@ -1205,38 +1242,426 @@ app.post('/api/crews/create', requireAuth, (req, res) => {
   res.json(r);
 });
 
-app.post('/api/crews/join', requireAuth, (req, res) => {
+app.post('/api/crews/request-join', requireAuth, async (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
-  const r = store.joinCrew(user.username, String(req.body?.crewId || ''));
+  const r = store.requestJoinCrew(user.username, String(req.body?.crewId || ''));
   if ('error' in r) {
     res.status(400).json(r);
     return;
   }
-  if (r.user) pushUpdatedUserToSockets(user.username, r.user);
+  await store.flushPendingSave();
+  for (const staffName of r.staffUsernames || []) {
+    emitToUsername(staffName, 'crew:join_request', {
+      crewId: r.crew.id,
+      crewName: r.crew.name,
+      crewTag: r.crew.tag,
+      requesterUsername: r.requesterUsername,
+    });
+  }
   io.emit('crews:updated');
   res.json(r);
 });
 
-app.post('/api/crews/leave', requireAuth, (req, res) => {
+app.post('/api/crews/cancel-request', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.cancelJoinCrewRequest(user.username, String(req.body?.crewId || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+app.post('/api/crews/request-respond', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.respondJoinCrewRequest(
+    user.username,
+    String(req.body?.targetUsername || ''),
+    Boolean(req.body?.approve),
+  );
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  if (r.acceptedUser) {
+    pushUpdatedUserToSockets(r.acceptedUser.username, r.acceptedUser);
+    syncUserIntoLiveWorld(r.acceptedUser.username);
+  }
+  emitToUsername(r.targetUsername, 'crew:request_result', {
+    approved: r.approved,
+    crewId: r.crew.id,
+    crewName: r.crew.name,
+    crewTag: r.crew.tag,
+  });
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+app.post('/api/crews/invite', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.invitePlayerToCrew(user.username, String(req.body?.targetUsername || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  if (r.targetUser) {
+    pushUpdatedUserToSockets(r.targetUser.username, r.targetUser);
+    emitToUsername(r.targetUser.username, 'crew:invite_incoming', r.invite);
+  }
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+app.post('/api/crews/invite/respond', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.respondCrewInvite(
+    user.username,
+    String(req.body?.crewId || ''),
+    Boolean(req.body?.accept),
+  );
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  if (r.user) {
+    pushUpdatedUserToSockets(r.user.username, r.user);
+    syncUserIntoLiveWorld(r.user.username);
+  }
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+app.post('/api/crews/edit', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.editCrewDetails(user.username, {
+    name: typeof req.body?.name === 'string' ? req.body.name : undefined,
+    tag: typeof req.body?.tag === 'string' ? req.body.tag : undefined,
+    emblem: typeof req.body?.emblem === 'string' ? req.body.emblem : undefined,
+    color: typeof req.body?.color === 'string' ? req.body.color : undefined,
+    description: typeof req.body?.description === 'string' ? req.body.description : undefined,
+  });
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  for (const u of r.updatedUsers || []) {
+    pushUpdatedUserToSockets(u.username, u);
+  }
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+app.post('/api/crews/role', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const role = String(req.body?.role || 'member') as 'admin' | 'mod' | 'member';
+  const r = store.setCrewMemberRole(user.username, String(req.body?.targetUsername || ''), role);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+app.post('/api/crews/transfer-leader', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.transferCrewLeadership(user.username, String(req.body?.newLeaderUsername || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  emitToUsername(r.newLeaderUsername, 'crew:request_result', {
+    approved: true,
+    crewId: r.crew.id,
+    crewName: r.crew.name,
+    crewTag: r.crew.tag,
+    promotedLeader: true,
+  });
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+app.post('/api/crews/boost/tc', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const crewId = String(req.body?.crewId || '');
+  const amount = Math.max(1, Math.min(20, Math.floor(Number(req.body?.amount) || 1)));
+  const r = store.applyCrewBoost(crewId, user.username, amount, 'tc');
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  if (r.updatedUser) pushUpdatedUserToSockets(r.updatedUser.username, r.updatedUser);
+  io.emit('crew:boosted', {
+    crewId: r.crew.id,
+    crewName: r.crew.name,
+    crewTag: r.crew.tag,
+    boostedBy: r.boostedBy,
+    amount: r.amount,
+    boostCount: r.crew.boostCount,
+    boostLevel: r.crew.boostLevel,
+  });
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+app.post('/api/crews/boost/stripe-session', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const crewId = String(req.body?.crewId || '').trim();
+  const amount = Number(req.body?.amount) === 5 ? 5 : 1;
+  const crewsState = store.getCrewsState(user.username);
+  const targetCrew = crewsState.crews.find(c => c.id === crewId);
+  if (!targetCrew) {
+    res.status(404).json({ error: 'Run Crew not found.' });
+    return;
+  }
+
+  const cfg = store.getPublicStripeConfig();
+  if (!cfg.enabled) {
+    res.status(400).json({ error: 'Stripe Checkout is currently disabled by Administrator.' });
+    return;
+  }
+
+  const priceUsd = amount === 5 ? 7.99 : 1.99;
+  const amountStr = priceUsd.toFixed(2);
+  const amountCents = Math.round(priceUsd * 100);
+  const currency = (cfg.currency || 'USD').toLowerCase();
+  const secretKey = String(process.env.STRIPE_SECRET_KEY || '').trim();
+
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  for (const [sid, s] of pendingCrewBoostSessions.entries()) {
+    if (s.createdAt < cutoff) pendingCrewBoostSessions.delete(sid);
+  }
+
+  if (secretKey) {
+    try {
+      const originUrl = resolveClientOriginUrl(req);
+      const params = new URLSearchParams();
+      params.set('mode', 'payment');
+      params.set('success_url', `${originUrl}/?crew_boost_session_id={CHECKOUT_SESSION_ID}`);
+      params.set('cancel_url', `${originUrl}/?crew_boost_cancelled=1`);
+      params.set('line_items[0][price_data][currency]', currency);
+      params.set(
+        'line_items[0][price_data][product_data][name]',
+        `${cfg.merchantLabel} — +${amount} Crew Boost${amount > 1 ? 's' : ''} for [${targetCrew.tag}] ${targetCrew.name}`,
+      );
+      params.set('line_items[0][price_data][unit_amount]', String(amountCents));
+      params.set('line_items[0][quantity]', '1');
+      params.set('client_reference_id', `${user.username}:${crewId}:${amount}`);
+      params.set('metadata[username]', user.username);
+      params.set('metadata[crewId]', crewId);
+      params.set('metadata[boostAmount]', String(amount));
+
+      const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secretKey}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: params.toString(),
+      });
+      const stripeData = (await stripeRes.json().catch(() => ({}))) as {
+        id?: string;
+        url?: string;
+        error?: { message?: string };
+      };
+      if (!stripeRes.ok || !stripeData.id) {
+        res.status(502).json({ error: stripeData.error?.message || 'Stripe Checkout session creation failed.' });
+        return;
+      }
+      pendingCrewBoostSessions.set(stripeData.id, {
+        username: user.username,
+        crewId,
+        amount,
+        isDemo: false,
+        createdAt: Date.now(),
+      });
+      res.json({
+        sessionId: stripeData.id,
+        checkoutUrl: stripeData.url || '',
+        mode: cfg.mode,
+        isDemo: false,
+        amountStr,
+        currency: currency.toUpperCase(),
+      });
+      return;
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Stripe API error.' });
+      return;
+    }
+  }
+
+  if (cfg.mode === 'live') {
+    res.status(400).json({ error: 'Stripe Live mode requires server STRIPE_SECRET_KEY environment variable.' });
+    return;
+  }
+
+  const demoSessionId = `CREWBOOST-TEST-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+  pendingCrewBoostSessions.set(demoSessionId, {
+    username: user.username,
+    crewId,
+    amount,
+    isDemo: true,
+    createdAt: Date.now(),
+  });
+  res.json({
+    sessionId: demoSessionId,
+    checkoutUrl: '',
+    mode: 'test',
+    isDemo: true,
+    amountStr,
+    currency: currency.toUpperCase(),
+  });
+});
+
+app.post('/api/crews/boost/verify-stripe', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const sessionId = String(req.body?.sessionId || '').trim();
+  if (!sessionId) {
+    res.status(400).json({ error: 'Missing Stripe sessionId.' });
+    return;
+  }
+  if (consumedStripeSessions.has(sessionId)) {
+    res.status(400).json({ error: 'This Crew Boost session has already been claimed.' });
+    return;
+  }
+
+  const pending = pendingCrewBoostSessions.get(sessionId);
+  let targetCrewId = '';
+  let boostAmount = 1;
+  let isDemo = false;
+
+  if (pending?.isDemo) {
+    if (pending.username.toLowerCase() !== user.username.toLowerCase()) {
+      res.status(403).json({ error: 'Unauthorized test session.' });
+      return;
+    }
+    const cfg = store.getPublicStripeConfig();
+    if (cfg.mode !== 'test') {
+      res.status(400).json({ error: 'Test checkout sessions are disabled in Live mode.' });
+      return;
+    }
+    targetCrewId = pending.crewId;
+    boostAmount = pending.amount;
+    isDemo = true;
+  } else {
+    const secretKey = String(process.env.STRIPE_SECRET_KEY || '').trim();
+    if (!secretKey) {
+      res.status(400).json({ error: 'Server STRIPE_SECRET_KEY is missing or session is invalid.' });
+      return;
+    }
+    try {
+      const stripeRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${secretKey}` },
+      });
+      const stripeData = (await stripeRes.json().catch(() => ({}))) as {
+        id?: string;
+        payment_status?: string;
+        metadata?: { username?: string; crewId?: string; boostAmount?: string };
+        error?: { message?: string };
+      };
+      if (!stripeRes.ok || !stripeData.id) {
+        res.status(400).json({ error: stripeData.error?.message || 'Unable to verify Stripe session.' });
+        return;
+      }
+      if (stripeData.payment_status !== 'paid') {
+        res.status(400).json({ error: `Stripe payment not completed (${stripeData.payment_status || 'unpaid'}).` });
+        return;
+      }
+      const ownerMeta = String(stripeData.metadata?.username || pending?.username || '').trim();
+      if (!ownerMeta || ownerMeta.toLowerCase() !== user.username.toLowerCase()) {
+        res.status(403).json({ error: 'This Stripe session does not belong to your account.' });
+        return;
+      }
+      targetCrewId = String(stripeData.metadata?.crewId || pending?.crewId || '').trim();
+      boostAmount = Math.max(1, Math.min(20, Number(stripeData.metadata?.boostAmount || pending?.amount || 1)));
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Stripe verification failed.' });
+      return;
+    }
+  }
+
+  if (!targetCrewId) {
+    res.status(400).json({ error: 'Missing Crew reference in Stripe session.' });
+    return;
+  }
+
+  pendingCrewBoostSessions.delete(sessionId);
+  consumedStripeSessions.add(sessionId);
+
+  const r = store.applyCrewBoost(targetCrewId, user.username, boostAmount, 'stripe');
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  io.emit('crew:boosted', {
+    crewId: r.crew.id,
+    crewName: r.crew.name,
+    crewTag: r.crew.tag,
+    boostedBy: r.boostedBy,
+    amount: r.amount,
+    boostCount: r.crew.boostCount,
+    boostLevel: r.crew.boostLevel,
+  });
+  io.emit('crews:updated');
+  res.json({ ...r, isDemo });
+});
+
+app.post('/api/crews/join', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.requestJoinCrew(user.username, String(req.body?.crewId || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  for (const staffName of r.staffUsernames || []) {
+    emitToUsername(staffName, 'crew:join_request', {
+      crewId: r.crew.id,
+      crewName: r.crew.name,
+      crewTag: r.crew.tag,
+      requesterUsername: r.requesterUsername,
+    });
+  }
+  io.emit('crews:updated');
+  res.json(r);
+});
+
+app.post('/api/crews/leave', requireAuth, async (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
   const r = store.leaveCrew(user.username);
   if ('error' in r) {
     res.status(400).json(r);
     return;
   }
+  await store.flushPendingSave();
   if (r.user) pushUpdatedUserToSockets(user.username, r.user);
   io.emit('crews:updated');
   res.json(r);
 });
 
-app.post('/api/crews/kick', requireAuth, (req, res) => {
+app.post('/api/crews/kick', requireAuth, async (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
   const r = store.kickCrewMember(user.username, String(req.body?.username || ''));
   if ('error' in r) {
     res.status(400).json(r);
     return;
   }
-  if (r.kickedUser) pushUpdatedUserToSockets(r.kickedUser.username, r.kickedUser);
+  await store.flushPendingSave();
+  if (r.kickedUser) {
+    pushUpdatedUserToSockets(r.kickedUser.username, r.kickedUser);
+    syncUserIntoLiveWorld(r.kickedUser.username);
+  }
   io.emit('crews:updated');
   res.json(r);
 });
@@ -4083,6 +4508,12 @@ function pushUpdatedUserToSockets(username: string, pubUser?: ReturnType<typeof 
   if (!pubUser) return;
   for (const sid of findSocketsByUsername(username)) {
     io.to(sid).emit('user:sync', pubUser);
+  }
+}
+
+function emitToUsername(username: string, event: string, payload: unknown) {
+  for (const sid of findSocketsByUsername(username)) {
+    io.to(sid).emit(event, payload);
   }
 }
 
@@ -7581,6 +8012,10 @@ const pendingStripeSessions = new Map<
   string,
   { username: string; itemId: string; amountCents: number; currency: string; mode: 'test' | 'live'; isDemo: boolean; createdAt: number }
 >();
+const pendingCrewBoostSessions = new Map<
+  string,
+  { username: string; crewId: string; amount: number; isDemo: boolean; createdAt: number }
+>();
 const consumedStripeSessions = new Set<string>();
 
 function resolveClientOriginUrl(req: express.Request): string {
@@ -8063,6 +8498,145 @@ app.post('/api/admin/players/:username/update', requireAdmin, requireAdminPerm('
   if (!res.headersSent) {
     pushUpdatedUserToSockets(r.user.username, r.user);
     syncUserIntoLiveWorld(r.user.username);
+    res.json(r);
+  }
+});
+
+// ---------- ADMIN RUN CREWS & BIDDING WARS ROUTES ----------
+app.get('/api/admin/crews', requireAdmin, requireAdminPerm('tab_crews'), (_req, res) => {
+  res.json(store.adminListCrews());
+});
+
+app.post('/api/admin/crews/update', requireAdmin, requireAdminPerm('tab_crews'), async (req, res) => {
+  const actor = getAdminActor(req);
+  const crewId = String(req.body?.crewId || '');
+  const r = store.adminUpdateCrew(crewId, req.body?.patch || {});
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('crew.update', actor, `Updated Run Crew ${crewId}`);
+  await commitAdminMutation(res);
+  if (!res.headersSent) {
+    for (const u of r.updatedUsers || []) {
+      pushUpdatedUserToSockets(u.username, u);
+    }
+    io.emit('crews:updated');
+    res.json(r);
+  }
+});
+
+app.post('/api/admin/crews/boost', requireAdmin, requireAdminPerm('tab_crews'), async (req, res) => {
+  const actor = getAdminActor(req);
+  const crewId = String(req.body?.crewId || '');
+  const r = store.adminBoostCrew(crewId, actor, {
+    addBoosts: typeof req.body?.addBoosts === 'number' ? req.body.addBoosts : undefined,
+    exactBoostCount: typeof req.body?.exactBoostCount === 'number' ? req.body.exactBoostCount : undefined,
+  });
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('crew.boost', actor, `Adjusted boosts for Crew ${crewId}`);
+  await commitAdminMutation(res);
+  if (!res.headersSent) {
+    io.emit('crews:updated');
+    res.json(r);
+  }
+});
+
+app.post('/api/admin/crews/delete', requireAdmin, requireAdminPerm('tab_crews'), async (req, res) => {
+  const actor = getAdminActor(req);
+  const crewId = String(req.body?.crewId || '');
+  const r = store.adminDeleteCrew(crewId);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('crew.delete', actor, `Deleted Run Crew ${crewId}`);
+  await commitAdminMutation(res);
+  if (!res.headersSent) {
+    for (const u of r.updatedUsers || []) {
+      pushUpdatedUserToSockets(u.username, u);
+    }
+    io.emit('crews:updated');
+    res.json(r);
+  }
+});
+
+app.get('/api/admin/bidding', requireAdmin, requireAdminPerm('tab_bidding'), (_req, res) => {
+  res.json(store.adminGetBiddingDashboard(biddingUsers.size));
+});
+
+app.post('/api/admin/bidding/config', requireAdmin, requireAdminPerm('tab_bidding'), async (req, res) => {
+  const actor = getAdminActor(req);
+  const r = store.adminSaveBiddingConfig(actor, req.body || {});
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('bidding.config', actor, `Updated Live Bidding approved pool & mode (${r.config.mode})`);
+  await commitAdminMutation(res);
+  if (!res.headersSent) {
+    io.to('bidding').emit('bidding:state', r.state);
+    res.json(r);
+  }
+});
+
+app.post('/api/admin/bidding/queue', requireAdmin, requireAdminPerm('tab_bidding'), async (req, res) => {
+  const actor = getAdminActor(req);
+  const launchNow = Boolean(req.body?.launchNow);
+  const r = store.adminQueueOrLaunchBiddingLot(
+    actor,
+    {
+      kind: req.body?.kind,
+      itemId: req.body?.itemId,
+      startingBid: req.body?.startingBid,
+      minIncrement: req.body?.minIncrement,
+      durationMinutes: req.body?.durationMinutes,
+      description: req.body?.description,
+    },
+    launchNow,
+    biddingUsers.size,
+  );
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit(
+    launchNow ? 'bidding.launch' : 'bidding.queue',
+    actor,
+    `${launchNow ? 'Launched immediate' : 'Queued'} auction lot ${req.body?.kind}:${req.body?.itemId}`,
+  );
+  await commitAdminMutation(res);
+  if (!res.headersSent) {
+    if (r.refundedUser) {
+      pushUpdatedUserToSockets(r.refundedUser.username, r.refundedUser);
+    }
+    io.to('bidding').emit('bidding:state', r.state);
+    res.json(r);
+  }
+});
+
+app.post('/api/admin/bidding/action', requireAdmin, requireAdminPerm('tab_bidding'), async (req, res) => {
+  const actor = getAdminActor(req);
+  const action = String(req.body?.action || '') as 'award_now' | 'cancel_refund' | 'remove_queue';
+  const targetId = typeof req.body?.targetId === 'string' ? req.body.targetId : undefined;
+  const r = store.adminControlAuction(action, targetId, biddingUsers.size);
+  store.recordAdminAudit('bidding.action', actor, `Admin Bidding action: ${action}`);
+  await commitAdminMutation(res);
+  if (!res.headersSent) {
+    if (r.updatedUser) {
+      pushUpdatedUserToSockets(r.updatedUser.username, r.updatedUser);
+    }
+    if (r.endedResult?.winnerUsername) {
+      io.to('bidding').emit('bidding:won', {
+        winnerUsername: r.endedResult.winnerUsername,
+        finalBid: r.endedResult.finalBid,
+        itemName: r.endedResult.item?.name || 'Auction Lot',
+      });
+    }
+    io.to('bidding').emit('bidding:state', r.state);
     res.json(r);
   }
 });

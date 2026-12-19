@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Coins,
@@ -12,8 +12,17 @@ import {
   User as UserIcon,
   X,
 } from 'lucide-react';
-import { ACHIEVEMENTS, DOGS, getAchievementBadgeMeta, getSkinDef, xpForNextLevel } from '../data/catalog';
-import type { AvatarFrameId, UserProfile } from '../types/game';
+import {
+  ACHIEVEMENTS,
+  DOGS,
+  getAchievementBadgeMeta,
+  getEffectiveAvatarFrames,
+  getSkinDef,
+  isUserFrameOwned,
+  subscribeCatalog,
+  xpForNextLevel,
+} from '../data/catalog';
+import type { AvatarFrameId, CustomAvatarFrameDef, UserProfile } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { CharacterPreview } from './CharacterPreview';
@@ -27,6 +36,12 @@ export interface AvatarFrameDef {
   ringClass: string;
   badgeClass: string;
   glowStyle?: string;
+  borderColor?: string;
+  glowColor?: string;
+  imageUrl?: string;
+  price?: number;
+  currency?: 'gold' | 'blue';
+  notForSale?: boolean;
 }
 
 export const AVATAR_FRAMES: AvatarFrameDef[] = [
@@ -74,8 +89,32 @@ export const AVATAR_FRAMES: AvatarFrameDef[] = [
   },
 ];
 
+function toAvatarFrameDef(cf: CustomAvatarFrameDef): AvatarFrameDef {
+  const builtin = AVATAR_FRAMES.find(b => b.id === cf.id);
+  return {
+    id: cf.id,
+    name: cf.name || builtin?.name || cf.id,
+    desc: cf.desc || builtin?.desc || 'Custom avatar frame',
+    ringClass: cf.ringClass || builtin?.ringClass || 'border-[3px] border-sky-400 ring-2 ring-sky-600/50',
+    badgeClass: cf.badgeClass || builtin?.badgeClass || 'bg-sky-500 text-white',
+    borderColor: cf.borderColor,
+    glowColor: cf.glowColor,
+    imageUrl: cf.imageUrl,
+    price: cf.price,
+    currency: cf.currency,
+    notForSale: cf.notForSale,
+  };
+}
+
+export function getAllAvatarFrameDefs(): AvatarFrameDef[] {
+  return getEffectiveAvatarFrames().map(toAvatarFrameDef);
+}
+
 export function getAvatarFrameDef(frameId?: AvatarFrameId): AvatarFrameDef {
-  return AVATAR_FRAMES.find(f => f.id === frameId) || AVATAR_FRAMES[0];
+  const clean = String(frameId || 'classic').toLowerCase();
+  const effective = getEffectiveAvatarFrames().find(f => f.id === clean);
+  if (effective) return toAvatarFrameDef(effective);
+  return AVATAR_FRAMES.find(f => f.id === clean) || AVATAR_FRAMES[0];
 }
 
 interface ProfileModalProps {
@@ -104,10 +143,17 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
   const [savingPass, setSavingPass] = useState(false);
   const [passFeedback, setPassFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
+  const [, setCatTick] = useState(0);
+  const allFrames = getAllAvatarFrameDefs();
   const activeFrame = getAvatarFrameDef(tab === 'customize' ? avatarFrame : user.avatarFrame);
   const skinDef = getSkinDef(user.skin);
   const nextXp = xpForNextLevel(user.level || 1);
   const xpPct = Math.min(100, Math.round(((user.xp || 0) / nextXp) * 100));
+
+  useEffect(() => {
+    const unsub = subscribeCatalog(() => setCatTick(t => t + 1));
+    return unsub;
+  }, []);
 
   const ownedAccessoriesCount = Object.values(user.ownedItems || {}).reduce(
     (sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0),
@@ -513,31 +559,57 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
             <form onSubmit={handleSaveCustomization} className="space-y-4">
               {/* AVATAR FRAME SELECTION */}
               <div className="rounded-2xl bg-slate-950/60 border border-slate-800 p-4 space-y-2.5">
-                <div className="flex items-center gap-2 text-sm font-display font-bold text-amber-300">
-                  <Sparkles className="w-4 h-4" />
-                  <span>Select Avatar Frame</span>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-display font-bold text-amber-300">
+                    <Sparkles className="w-4 h-4" />
+                    <span>Select Avatar Frame</span>
+                  </div>
+                  <span className="text-[10px] font-bold text-slate-400">Unlock more in Prem Shop</span>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                  {AVATAR_FRAMES.map(f => {
+                  {allFrames.map(f => {
+                    const owned = isUserFrameOwned(user, f.id);
                     const selected = avatarFrame === f.id;
+                    const customBorderStyle =
+                      f.borderColor && !AVATAR_FRAMES.some(b => b.id === f.id)
+                        ? {
+                            borderColor: f.borderColor,
+                            boxShadow: f.glowColor ? `0 0 14px ${f.glowColor}` : undefined,
+                          }
+                        : undefined;
                     return (
                       <button
                         key={f.id}
                         type="button"
+                        disabled={!owned}
                         onClick={() => {
+                          if (!owned) return;
                           sound.click();
                           setAvatarFrame(f.id);
                         }}
-                        className={`p-2.5 rounded-xl border text-left flex items-center gap-2.5 cursor-pointer transition ${
-                          selected
-                            ? 'bg-amber-400/15 border-amber-400'
-                            : 'bg-slate-900/80 border-slate-800 hover:border-slate-600'
+                        className={`relative p-2.5 rounded-xl border text-left flex items-center gap-2.5 transition ${
+                          !owned
+                            ? 'bg-slate-900/40 border-slate-800/70 opacity-65 cursor-not-allowed'
+                            : selected
+                              ? 'bg-amber-400/15 border-amber-400 cursor-pointer'
+                              : 'bg-slate-900/80 border-slate-800 hover:border-slate-600 cursor-pointer'
                         }`}
                       >
-                        <div className={`w-10 h-10 rounded-xl bg-slate-800 shrink-0 ${f.ringClass}`} />
-                        <div className="min-w-0">
+                        <div
+                          className={`w-10 h-10 rounded-xl bg-slate-800 shrink-0 flex items-center justify-center overflow-hidden ${f.ringClass}`}
+                          style={customBorderStyle}
+                        >
+                          {f.imageUrl ? (
+                            <img src={f.imageUrl} alt={f.name} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                          ) : !owned ? (
+                            <Lock className="w-3.5 h-3.5 text-slate-400" />
+                          ) : null}
+                        </div>
+                        <div className="min-w-0 flex-1">
                           <div className="text-xs font-bold text-white truncate">{f.name}</div>
-                          <div className="text-[10px] text-slate-400 truncate">{f.desc}</div>
+                          <div className="text-[10px] text-slate-400 truncate">
+                            {owned ? f.desc : `${f.price || 0} ${f.currency === 'gold' ? 'Gold' : 'BC'}`}
+                          </div>
                         </div>
                       </button>
                     );

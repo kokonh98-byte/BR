@@ -2000,6 +2000,8 @@ export interface AvatarRig3D {
   stickmanTexture: THREE.CanvasTexture;
   petGroup: THREE.Group | null;
   petTail: THREE.Mesh | null;
+  petLegs: THREE.Mesh[];
+  petEars: THREE.Mesh[];
   badgeSprite: THREE.Sprite;
   badgeCanvas: HTMLCanvasElement;
   badgeTexture: THREE.CanvasTexture;
@@ -2082,6 +2084,8 @@ export function createAvatar3D(
   // Companion 3D Dog Pet with sculpted legs, snout, collar & wagging tail
   let petGroup: THREE.Group | null = null;
   let petTail: THREE.Mesh | null = null;
+  const petLegs: THREE.Mesh[] = [];
+  const petEars: THREE.Mesh[] = [];
   const dogId = p.dog || 'none';
   if (dogId !== 'none') {
     const dogDef = DOGS.find(d => d.id === dogId) || DOGS[1];
@@ -2098,9 +2102,12 @@ export function createAvatar3D(
     petGroup.add(pBody);
 
     for (const [lx, lz] of [[-0.07, 0.12], [0.07, 0.12], [-0.07, -0.12], [0.07, -0.12]]) {
-      const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.024, 0.14, 6), dogBodyMat);
-      leg.position.set(lx, 0.07, lz);
+      const legGeo = new THREE.CylinderGeometry(0.028, 0.024, 0.14, 6);
+      legGeo.translate(0, -0.07, 0);
+      const leg = new THREE.Mesh(legGeo, dogBodyMat);
+      leg.position.set(lx, 0.14, lz);
       petGroup.add(leg);
+      petLegs.push(leg);
     }
 
     const pHead = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.2), dogBodyMat);
@@ -2111,20 +2118,42 @@ export function createAvatar3D(
     snout.position.set(0, 0.3, 0.31);
     petGroup.add(snout);
 
+    const noseMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.2 });
+    const nose = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.035, 0.03), noseMat);
+    nose.position.set(0, 0.325, 0.365);
+    petGroup.add(nose);
+
+    for (const ex of [-0.05, 0.05]) {
+      const eye = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.03, 0.02), noseMat);
+      eye.position.set(ex, 0.37, 0.295);
+      petGroup.add(eye);
+    }
+
     const collar = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.02, 6, 12), collarMat);
     collar.rotation.x = Math.PI / 2.4;
     collar.position.set(0, 0.27, 0.14);
     petGroup.add(collar);
 
+    const tagMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, metalness: 0.65, roughness: 0.25 });
+    const tag = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.012, 8), tagMat);
+    tag.rotation.x = Math.PI / 2;
+    tag.position.set(0, 0.22, 0.22);
+    petGroup.add(tag);
+
     for (const ex of [-0.08, 0.08]) {
-      const ear = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.09, 0.05), dogAccentMat);
-      ear.position.set(ex, 0.46, 0.17);
+      const earGeo = new THREE.BoxGeometry(0.05, 0.1, 0.05);
+      earGeo.translate(0, 0.04, 0);
+      const ear = new THREE.Mesh(earGeo, dogAccentMat);
+      ear.position.set(ex, 0.43, 0.17);
       petGroup.add(ear);
+      petEars.push(ear);
     }
 
-    petTail = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.16, 0.04), dogAccentMat);
-    petTail.position.set(0, 0.32, -0.2);
-    petTail.rotation.x = -0.5;
+    const tailGeo = new THREE.BoxGeometry(0.042, 0.18, 0.042);
+    tailGeo.translate(0, 0.08, 0);
+    petTail = new THREE.Mesh(tailGeo, dogAccentMat);
+    petTail.position.set(0, 0.26, -0.18);
+    petTail.rotation.x = -0.55;
     petGroup.add(petTail);
 
     root.add(petGroup);
@@ -2168,6 +2197,8 @@ export function createAvatar3D(
     stickmanTexture,
     petGroup,
     petTail,
+    petLegs,
+    petEars,
     badgeSprite,
     badgeCanvas,
     badgeTexture,
@@ -2305,10 +2336,53 @@ export function animateAvatar3D(
   }
 
   if (rig.petGroup) {
-    rig.petGroup.rotation.y = camYaw;
-    rig.petGroup.position.y = isMoving ? Math.abs(Math.sin(nowSec * 14)) * 0.06 : Math.sin(nowSec * 3.5) * 0.015;
+    const isFlying = Boolean(p.flying);
+    const baseYaw = isMoving
+      ? camYaw + (rig.facingSide === 1 ? 0.55 : -0.55)
+      : camYaw + Math.sin(nowSec * 1.1) * 0.28;
+    rig.petGroup.rotation.y = baseYaw;
+    if (isFlying) {
+      rig.petGroup.position.y = 0.24 + Math.sin(nowSec * 5.2) * 0.14;
+      rig.petGroup.rotation.x = Math.sin(nowSec * 3.8) * 0.1;
+      rig.petGroup.rotation.z = Math.cos(nowSec * 3.2) * 0.08;
+    } else if (isMoving) {
+      rig.petGroup.position.y = Math.abs(Math.sin(nowSec * 14)) * 0.1;
+      rig.petGroup.rotation.x = Math.sin(nowSec * 14) * 0.08;
+      rig.petGroup.rotation.z = Math.cos(nowSec * 7) * 0.06;
+    } else {
+      const idleHop = Math.max(0, Math.sin(nowSec * 2.2) - 0.88) * 0.65;
+      rig.petGroup.position.y = Math.sin(nowSec * 3.6) * 0.018 + idleHop;
+      rig.petGroup.rotation.x = 0;
+      rig.petGroup.rotation.z = Math.sin(nowSec * 2.4) * 0.03;
+    }
+
+    const legFreq = isFlying ? 19 : isMoving ? 16 : 0;
+    if (rig.petLegs.length === 4) {
+      if (legFreq > 0) {
+        const swing = Math.sin(nowSec * legFreq) * (isFlying ? 0.72 : 0.65);
+        rig.petLegs[0].rotation.x = swing;
+        rig.petLegs[1].rotation.x = -swing;
+        rig.petLegs[2].rotation.x = -swing;
+        rig.petLegs[3].rotation.x = swing;
+      } else {
+        const breathe = Math.sin(nowSec * 2.8) * 0.04;
+        rig.petLegs[0].rotation.x = breathe;
+        rig.petLegs[1].rotation.x = -breathe;
+        rig.petLegs[2].rotation.x = -breathe;
+        rig.petLegs[3].rotation.x = breathe;
+      }
+    }
+
+    if (rig.petEars.length === 2) {
+      const earBase = isMoving || isFlying ? 0.25 : 0.08;
+      const earTwitch = Math.sin(nowSec * (isMoving || isFlying ? 14 : 4.2)) * (isMoving || isFlying ? 0.28 : 0.08);
+      rig.petEars[0].rotation.z = -(earBase + earTwitch);
+      rig.petEars[1].rotation.z = earBase + earTwitch;
+    }
+
     if (rig.petTail) {
-      rig.petTail.rotation.z = Math.sin(nowSec * 11) * 0.45;
+      rig.petTail.rotation.z = Math.sin(nowSec * (isMoving || isFlying ? 20 : 12)) * (isMoving || isFlying ? 0.72 : 0.52);
+      rig.petTail.rotation.x = -0.55 + Math.cos(nowSec * (isMoving || isFlying ? 14 : 6)) * 0.14;
     }
   }
 }

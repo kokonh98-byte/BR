@@ -20,6 +20,7 @@ import { MarketplaceView } from './components/MarketplaceView';
 import { MiniGamesRoom } from './components/MiniGamesRoom';
 import { MultiplayerModal } from './components/MultiplayerModal';
 import { OpenWorld } from './components/OpenWorld';
+import { PrankOverlay } from './components/PrankOverlay';
 import { ProfileModal } from './components/ProfileModal';
 import { LandscapePromptBanner, OfflineIndicator } from './components/PWAControls';
 import { RunCrewsModal } from './components/RunCrewsModal';
@@ -41,6 +42,7 @@ import {
   type MiniGameInvitePayload,
   type MiniGameKind,
   type OpenWorldRoomId,
+  type PrankHitPayload,
   type PrivateRaceInvitePayload,
   type RaceLobbyId,
   type TradeItemRef,
@@ -143,6 +145,23 @@ export default function App() {
   const [activeRepPrompt, setActiveRepPrompt] = useState<TradeReputationPromptPayload | null>(null);
   const [repSubmitting, setRepSubmitting] = useState(false);
   const [repError, setRepError] = useState('');
+  const [activePrank, setActivePrank] = useState<PrankHitPayload | null>(null);
+  const [theme, setTheme] = useState<'dark' | 'normal'>(() => {
+    try {
+      return window.localStorage.getItem('ballrun_theme') === 'normal' ? 'normal' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
+
+  useEffect(() => {
+    try {
+      document.documentElement.classList.toggle('theme-normal', theme === 'normal');
+      window.localStorage.setItem('ballrun_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
 
   const friendBadgeTimerRef = useRef<number | null>(null);
   const lastFriendFetchAtRef = useRef(0);
@@ -278,10 +297,32 @@ export default function App() {
     const stripeCancelled = params.get('stripe_cancelled');
     const crewBoostSessionId = params.get('crew_boost_session_id');
     const crewBoostCancelled = params.get('crew_boost_cancelled');
-    if (!stripeSessionId && !stripeCancelled && !crewBoostSessionId && !crewBoostCancelled) return;
+    const prankSessionId = params.get('prank_session_id');
+    const prankCancelled = params.get('prank_cancelled');
+    if (!stripeSessionId && !stripeCancelled && !crewBoostSessionId && !crewBoostCancelled && !prankSessionId && !prankCancelled) return;
     window.history.replaceState({}, document.title, window.location.pathname);
-    if (stripeCancelled || crewBoostCancelled) {
+    if (stripeCancelled || crewBoostCancelled || prankCancelled) {
       showToast('Stripe checkout was cancelled.');
+      return;
+    }
+    if (prankSessionId) {
+      apiFetch<{ prank?: { effectName?: string; targetUsername?: string } }>(
+        '/api/prank/verify-stripe',
+        {
+          method: 'POST',
+          token,
+          body: { sessionId: prankSessionId },
+        },
+      )
+        .then(res => {
+          sound.victory();
+          showToast(
+            `🎭 Prank sent to ${res.prank?.targetUsername || 'player'}: ${res.prank?.effectName || 'Surprise'}!`,
+          );
+        })
+        .catch(err => {
+          showToast(err instanceof Error ? err.message : 'Unable to verify prank payment.');
+        });
       return;
     }
     if (crewBoostSessionId) {
@@ -503,9 +544,17 @@ export default function App() {
 
     // Room-scoped /gc giveaway challenge & post-trade reputation review prompts
     s.on('giveaway:challenge', (payload: GiveawayChallengePayload) => {
+      sound.challengeAlert();
       setGiveawayError('');
       setGiveawaySubmitting(false);
       setActiveGiveaway(payload);
+    });
+    s.on('giveaway:alert_sound', () => {
+      sound.challengeAlert();
+    });
+    s.on('prank:hit', (payload: PrankHitPayload) => {
+      sound.prankHit();
+      setActivePrank(payload);
     });
     s.on('giveaway:wrong', (d: { challengeId?: string; message?: string }) => {
       sound.errorBuzz();
@@ -947,6 +996,8 @@ export default function App() {
           onOpenInventory={() => setScreen('inventory')}
           onOpenModal={setActiveModal}
           onOpenAdminPanel={() => setScreen('admin')}
+          theme={theme}
+          onToggleTheme={() => setTheme(prev => (prev === 'normal' ? 'dark' : 'normal'))}
         />
       )}
 
@@ -1312,6 +1363,14 @@ export default function App() {
             setActiveRepPrompt(null);
             setRepError('');
           }}
+        />
+      )}
+
+      {/* FULL-SCREEN PRANK OVERLAY */}
+      {activePrank && (
+        <PrankOverlay
+          prank={activePrank}
+          onDismiss={() => setActivePrank(null)}
         />
       )}
 

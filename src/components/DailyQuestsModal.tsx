@@ -134,9 +134,36 @@ export function DailyQuestsModal({ token, user, onUserUpdate, onClose }: DailyQu
   }
 
   const quests = questsState?.quests || [];
+  const readyQuests = quests.filter(q => Math.min(q.target, q.progress || 0) >= q.target && !q.claimed);
   const completedCount = quests.filter(q => q.claimed).length;
   const allClaimed = quests.length > 0 && completedCount === quests.length;
   const bonusClaimed = Boolean(questsState?.bonusClaimed);
+
+  async function handleClaimAll() {
+    if (readyQuests.length === 0 || claimingId) return;
+    setClaimingId('__all__');
+    let latestUser: UserProfile | null = null;
+    try {
+      for (const rq of readyQuests) {
+        const res = await apiFetch<{ user: UserProfile; dailyQuests?: DailyQuestsState }>('/api/quests/claim', {
+          method: 'POST',
+          token,
+          body: { questId: rq.id },
+        });
+        latestUser = res.user;
+        setQuestsState(res.user.dailyQuests || res.dailyQuests || null);
+      }
+      if (latestUser) onUserUpdate(latestUser);
+      sound.victory();
+      setMsg(`Quick-claimed ${readyQuests.length} mission${readyQuests.length === 1 ? '' : 's'}!`);
+      window.setTimeout(() => setMsg(''), 3000);
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Unable to claim all missions');
+      window.setTimeout(() => setMsg(''), 2500);
+    } finally {
+      setClaimingId(null);
+    }
+  }
 
   return (
     <div
@@ -162,15 +189,27 @@ export function DailyQuestsModal({ token, user, onUserUpdate, onClose }: DailyQu
               </p>
             </div>
           </div>
-          <button
-            onClick={() => {
-              sound.click();
-              handleClose();
-            }}
-            className="arcade-btn w-8 h-8 rounded-full bg-red-600 border-2 border-slate-950 text-white flex items-center justify-center cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4 stroke-[3]" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {readyQuests.length > 1 && (
+              <button
+                type="button"
+                disabled={Boolean(claimingId)}
+                onClick={handleClaimAll}
+                className="arcade-btn px-3 py-1.5 rounded-xl bg-gradient-to-r from-emerald-400 to-lime-400 text-slate-950 font-display text-xs font-extrabold shadow-lg cursor-pointer disabled:opacity-60"
+              >
+                {claimingId === '__all__' ? 'Claiming...' : `Claim All (${readyQuests.length})`}
+              </button>
+            )}
+            <button
+              onClick={() => {
+                sound.click();
+                handleClose();
+              }}
+              className="arcade-btn w-8 h-8 rounded-full bg-red-600 border-2 border-slate-950 text-white flex items-center justify-center cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4 stroke-[3]" />
+            </button>
+          </div>
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3 game-scroll">
@@ -203,13 +242,26 @@ export function DailyQuestsModal({ token, user, onUserUpdate, onClose }: DailyQu
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="font-display text-base sm:text-lg font-bold flex items-center gap-2">
+                      <div className="font-display text-base sm:text-lg font-bold flex items-center gap-2 min-w-0">
                         {getMissionIcon(q.metric)}
-                        <span>{q.title}</span>
+                        <span className="truncate">{q.title}</span>
                       </div>
-                      <span className="font-num text-xs font-extrabold text-slate-200 px-2.5 py-0.5 rounded-lg bg-slate-950 border border-slate-700 shrink-0">
-                        {progress.toLocaleString()} / {q.target.toLocaleString()}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {ready && (
+                          <button
+                            type="button"
+                            disabled={claimingId === q.id || claimingId === '__all__'}
+                            onClick={() => handleClaim(q.id)}
+                            className="arcade-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-amber-400 via-yellow-300 to-emerald-400 text-slate-950 font-display text-[11px] font-black shadow-[0_0_12px_rgba(251,191,36,0.45)] animate-pulse cursor-pointer disabled:opacity-60"
+                          >
+                            <Zap className="w-3 h-3 fill-slate-950" />
+                            <span>{claimingId === q.id ? '...' : 'Quick Claim'}</span>
+                          </button>
+                        )}
+                        <span className="font-num text-xs font-extrabold text-slate-200 px-2.5 py-0.5 rounded-lg bg-slate-950 border border-slate-700 shrink-0">
+                          {progress.toLocaleString()} / {q.target.toLocaleString()}
+                        </span>
+                      </div>
                     </div>
 
                     <div className="w-full h-3 bg-slate-950 rounded-full overflow-hidden border border-slate-700">

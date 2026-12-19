@@ -200,6 +200,12 @@ class ArcadeAudio {
     });
   }
 
+  prankHit() {
+    this.tone(420, 140, 0.16, 'sawtooth', 0.14);
+    setTimeout(() => this.tone(680, 180, 0.18, 'triangle', 0.14), 70);
+    setTimeout(() => this.tone(240, 560, 0.14, 'square', 0.08), 160);
+  }
+
   setMusic(enabled: boolean) {
     this.musicEnabled = enabled;
     if (this.musicTimer !== null) {

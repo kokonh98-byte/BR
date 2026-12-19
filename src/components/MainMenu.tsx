@@ -6,10 +6,12 @@ import {
   Flag,
   Flame,
   Maximize2,
+  Moon,
   Music,
   Plus,
   Settings,
   Shield,
+  Sun,
   Target,
   Trophy,
   User as UserIcon,
@@ -52,6 +54,8 @@ interface MainMenuProps {
   onOpenInventory: () => void;
   onOpenModal: (m: ActiveModal) => void;
   onOpenAdminPanel?: () => void;
+  theme?: 'dark' | 'normal';
+  onToggleTheme?: () => void;
 }
 
 export function MainMenu({
@@ -64,6 +68,8 @@ export function MainMenu({
   onOpenInventory,
   onOpenModal,
   onOpenAdminPanel,
+  theme: uiTheme = 'dark',
+  onToggleTheme,
 }: MainMenuProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [musicOn, setMusicOn] = useState(sound.musicEnabled);
@@ -285,6 +291,16 @@ export function MainMenu({
                 </span>
               ))}
           </div>
+
+          {onToggleTheme && (
+            <button
+              onClick={() => { sound.click(); onToggleTheme(); }}
+              title={uiTheme === 'normal' ? 'Switch to Dark Mode' : 'Switch to Normal (Light) Mode'}
+              className="arcade-btn w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-slate-950/70 backdrop-blur-md border border-white/20 text-amber-300 flex items-center justify-center shadow-lg cursor-pointer"
+            >
+              {uiTheme === 'normal' ? <Moon className="w-4 h-4 sm:w-5 sm:h-5" /> : <Sun className="w-4 h-4 sm:w-5 sm:h-5" />}
+            </button>
+          )}
 
           <button
             onClick={() => { sound.click(); onOpenModal('settings'); }}

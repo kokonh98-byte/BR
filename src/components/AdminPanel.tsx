@@ -127,6 +127,11 @@ import {
   MiniGameBotsTab,
 } from './AdminBotsTabs';
 import { AdminPlayerEditModal } from './AdminPlayerEditModal';
+import {
+  AdminChatLogTab,
+  AutoGiveawayAdminTab,
+  AvatarFramesAdminTab,
+} from './AdminExtrasTabs';
 
 interface AdminSessionState {
   token: string;
@@ -338,6 +343,9 @@ export function AdminPanel({
     | 'bot-monitor'
     | 'market-bot'
     | 'minigame-bots'
+    | 'auto-giveaway'
+    | 'chat-logs'
+    | 'avatar-frames'
     | 'settings'
   >('dashboard');
   const [, setCatTick] = useState(0);
@@ -752,6 +760,11 @@ export function AdminPanel({
     }
     if (t.tabId === 'items' && (hasAdminPerm('tab_items') || hasAdminPerm('tab_settings'))) {
       visibleTabs.push({ tabId: 'spin-packs', label: '🎰 Spin, Packs & Blacklist' });
+      visibleTabs.push({ tabId: 'avatar-frames', label: '🖼️ Avatar Frames' });
+    }
+    if (t.tabId === 'world' && (hasAdminPerm('tab_world') || hasAdminPerm('tab_settings'))) {
+      visibleTabs.push({ tabId: 'auto-giveaway', label: '🎁 Auto-Giveaway' });
+      visibleTabs.push({ tabId: 'chat-logs', label: '💬 Chat Log' });
     }
   }
   const hasConsoleCommands =
@@ -5705,6 +5718,18 @@ export function AdminPanel({
               )}
             </div>
           </div>
+        )}
+
+        {tab === 'auto-giveaway' && (hasAdminPerm('tab_world') || hasAdminPerm('tab_settings')) && adminToken && (
+          <AutoGiveawayAdminTab token={adminToken} flash={flash} />
+        )}
+
+        {tab === 'chat-logs' && (hasAdminPerm('tab_world') || hasAdminPerm('tab_settings')) && adminToken && (
+          <AdminChatLogTab token={adminToken} flash={flash} />
+        )}
+
+        {tab === 'avatar-frames' && (hasAdminPerm('tab_items') || hasAdminPerm('tab_settings')) && adminToken && (
+          <AvatarFramesAdminTab token={adminToken} flash={flash} />
         )}
 
         {/* TAB 4: SERVER SETTINGS & DATABASE */}

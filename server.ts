@@ -15,6 +15,7 @@ import {
   ITEMS,
   MYSTERY_PACK_CATEGORIES,
   POWERUP_INFO,
+  PRANK_EFFECTS,
   SKINS,
 } from './src/data/catalog.ts';
 import {
@@ -56,6 +57,7 @@ import {
   type OpenWorldStationKey,
   type OutfitCategory,
   type PowerUpKey,
+  type PrankHitPayload,
   type RaceChatMessage,
   type RaceLobbyId,
   type RaceWagerState,
@@ -449,6 +451,20 @@ app.get('/api/shop', (_req, res) => {
     customPrices: store.getShopPrices(),
     catalog: store.getCatalogSync(),
   });
+});
+
+app.post('/api/frames/buy', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const frameId = String(req.body?.frameId || '').trim();
+  const r = store.buyAvatarFrame(user.username, frameId);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  pushUpdatedUserToSockets(user.username, r.user);
+  syncUserIntoLiveWorld(user.username);
+  res.json(r);
 });
 
 app.post('/api/equip', requireAuth, (req, res) => {
@@ -3273,17 +3289,145 @@ function clearAllServerChats() {
     syncMiniGameTable(table.tableId);
   }
   for (const rId of OPEN_WORLD_ROOMS) {
-    io.to(`world:${rId}`).emit('world:clear_chat', {
-      notice: {
-        id: crypto.randomBytes(6).toString('hex'),
-        username: 'SYSTEM',
-        text: '🧹 OpenWorld chat cleared by Staff.',
-        channel: 'system',
-        ts: Date.now(),
-      } satisfies WorldChatMessage,
-    });
+    const notice: WorldChatMessage = {
+      id: crypto.randomBytes(6).toString('hex'),
+      username: 'SYSTEM',
+      text: '🧹 OpenWorld chat cleared by Staff.',
+      channel: 'system',
+      ts: Date.now(),
+    };
+    worldChatHistory.set(rId, [notice]);
+    io.to(`world:${rId}`).emit('world:clear_chat', { notice });
   }
 }
+
+const worldChatHistory = new Map<OpenWorldRoomId, WorldChatMessage[]>();
+
+function wipeChatsHourly() {
+  const ts = Date.now();
+  const wipeText = '🧹 Hourly auto-wipe: room chat history has been cleared. (Admins can view full logs in the Admin Panel.)';
+  for (const sId of MARKET_SECTORS) {
+    const notice: MarketplaceChatMessage = { id: crypto.randomBytes(6).toString('hex'), username: 'SYSTEM', text: wipeText, isSystem: true, ts };
+    marketChatHistory.set(sId, [notice]);
+    io.to(`market:${sId}`).emit('market:chat_history', [notice]);
+  }
+  for (const [rId, lobby] of raceLobbies.entries()) {
+    const notice: RaceChatMessage = { id: crypto.randomBytes(6).toString('hex'), username: 'SYSTEM', text: wipeText, isSystem: true, ts };
+    lobby.chat = [notice];
+    io.to(`race:${rId}`).emit('race:chat_history', [notice]);
+  }
+  for (const kind of MINIGAME_KINDS) {
+    const notice: MiniGameChatMessage = { id: crypto.randomBytes(5).toString('hex'), username: 'SYSTEM', text: wipeText, isSystem: true, ts };
+    miniGameRoomChats.set(kind, [notice]);
+    io.to(`minigame:room:${kind}`).emit('minigame:room_chat_history', [notice]);
+  }
+  for (const rId of OPEN_WORLD_ROOMS) {
+    const notice: WorldChatMessage = { id: crypto.randomBytes(6).toString('hex'), username: 'SYSTEM', text: wipeText, channel: 'system', ts };
+    worldChatHistory.set(rId, [notice]);
+    io.to(`world:${rId}`).emit('world:clear_chat', { notice });
+  }
+}
+
+function getRealOnlinePlayerCount(): number {
+  const names = new Set<string>();
+  for (const [sid, uname] of onlineUsers.entries()) {
+    if (isBotSocketId(sid)) continue;
+    const u = store.userByUsername(uname);
+    if (u?.isBot) continue;
+    if (uname) names.add(uname.toLowerCase());
+  }
+  return names.size;
+}
+
+function pickAutoGiveawayRewardItem(): { kind: string; id: string; name: string } {
+  const cfg = store.getAutoGiveawayConfig();
+  if (cfg.rewardMode === 'custom' && cfg.rewardItems.length > 0) {
+    return cfg.rewardItems[Math.floor(Math.random() * cfg.rewardItems.length)];
+  }
+  const pool: Array<{ kind: string; id: string; name: string }> = [];
+  for (const p of getEffectiveMysteryPacks(false)) {
+    pool.push({ kind: 'pack', id: p.id, name: p.name });
+  }
+  for (const s of getEffectiveSkins()) {
+    if (s.price > 0) pool.push({ kind: 'skin', id: s.id, name: s.name });
+  }
+  const effItems = getEffectiveItems();
+  for (const cat of Object.keys(effItems) as OutfitCategory[]) {
+    for (const item of effItems[cat]) {
+      pool.push({ kind: cat, id: item.id, name: item.name });
+    }
+  }
+  for (const b of getEffectiveBgs()) {
+    if (b.id !== 'default') pool.push({ kind: 'bg', id: b.id, name: b.name });
+  }
+  if (pool.length === 0) return { kind: 'pack', id: 'mystery_pack_normal', name: 'Normal Mystery Pack' };
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
+function launchAutoGiveawayChallenge(opts?: { force?: boolean; triggeredBy?: string }): {
+  triggered: boolean;
+  reason?: string;
+  challenge?: GiveawayChallengePayload;
+  onlineCount: number;
+  minPlayers: number;
+} {
+  const cfg = store.getAutoGiveawayConfig();
+  const onlineCount = getRealOnlinePlayerCount();
+  if (!opts?.force && onlineCount < cfg.minPlayers) {
+    const notice = `🎁 Scheduled Auto-Challenge did NOT trigger (${onlineCount} online — requires strictly more than ${cfg.minPlayers - 1} players).`;
+    broadcastAdminAnnouncement(notice);
+    store.recordChatLog({ room: 'global', username: 'SYSTEM', text: notice, isSystem: true });
+    return { triggered: false, reason: notice, onlineCount, minPlayers: cfg.minPlayers };
+  }
+  const roomKey = 'global';
+  const prev = activeGiveawaysByRoom.get(roomKey);
+  if (prev) {
+    clearTimeout(prev.timer);
+    activeGiveawaysByRoom.delete(roomKey);
+    io.emit('giveaway:closed', { challengeId: prev.challenge.id, expired: true });
+  }
+  const item = pickAutoGiveawayRewardItem();
+  const durationMs = Math.max(20, cfg.durationSeconds) * 1000;
+  const challenge = createServerGiveawayChallenge({
+    roomKey,
+    roomLabel: 'Global Event',
+    item,
+    createdBy: opts?.triggeredBy || 'Auto-Event',
+    durationMs,
+    customQuestions: cfg.customQuestions,
+    useBuiltInQuestions: cfg.useBuiltInQuestions,
+  });
+  const timer = setTimeout(() => {
+    const cur = activeGiveawaysByRoom.get(roomKey);
+    if (!cur || cur.challenge.id !== challenge.id) return;
+    activeGiveawaysByRoom.delete(roomKey);
+    io.emit('giveaway:closed', { challengeId: challenge.id, expired: true, itemName: item.name });
+    broadcastRoomNoticeOnly(roomKey, `⌛ Auto-Challenge for "${item.name}" expired with no winner.`);
+  }, durationMs);
+  activeGiveawaysByRoom.set(roomKey, { challenge, timer });
+  const payload = toPublicGiveawayChallenge(challenge);
+  io.emit('giveaway:challenge', payload);
+  io.emit('giveaway:alert_sound', { challengeId: challenge.id });
+  const announce = `🎁 ${challenge.categoryLabel} Drop! Solve the popup challenge first to win "${item.name}"!`;
+  broadcastRoomNoticeOnly(roomKey, announce);
+  store.recordChatLog({ room: 'global', username: 'AUTO-EVENT', text: announce, isSystem: true });
+  return { triggered: true, challenge: payload, onlineCount, minPlayers: cfg.minPlayers };
+}
+
+let lastAutoGiveawayRunAt = Date.now();
+setInterval(() => {
+  const cfg = store.getAutoGiveawayConfig();
+  if (!cfg.enabled) return;
+  const intervalMs = Math.max(5, cfg.intervalMinutes) * 60_000;
+  if (Date.now() - lastAutoGiveawayRunAt >= intervalMs) {
+    lastAutoGiveawayRunAt = Date.now();
+    launchAutoGiveawayChallenge({ force: false, triggeredBy: 'Auto-Event' });
+  }
+}, 30_000);
+
+setInterval(() => {
+  wipeChatsHourly();
+}, 60 * 60 * 1000);
 
 function broadcastAdminAnnouncement(text: string) {
   io.emit('system:announcement', { text, ts: Date.now() });
@@ -5443,7 +5587,7 @@ io.on('connection', socket => {
       sectorId,
     });
 
-    socket.emit('market:chat_history', marketChatHistory.get(sectorId) || []);
+    socket.emit('market:chat_history', isStaffRank(u.rank) ? (marketChatHistory.get(sectorId) || []) : []);
     broadcastMarketSector(sectorId);
     broadcastRoomCounts();
     emitActiveRoomGiveaway(socket, `market:${sectorId}`);
@@ -5549,6 +5693,13 @@ io.on('connection', socket => {
     arr.push(msg);
     if (arr.length > 60) arr.shift();
     marketChatHistory.set(trader.sectorId, arr);
+    store.recordChatLog({
+      room: `market:${trader.sectorId}`,
+      username: msg.username,
+      rank: msg.rank,
+      text: msg.text,
+      isAdmin: msg.isAdmin,
+    });
     io.to(`market:${trader.sectorId}`).emit('market:chat', msg);
     botsEngine.onMarketSectorChat(trader.sectorId, trader.username, msg.text);
   });
@@ -5994,6 +6145,12 @@ io.on('connection', socket => {
         socket.emit('coinflip:sync', { tables: cf.tables, history: cf.history });
       }
     }
+    if (isStaffRank(u.rank)) {
+      const hist = worldChatHistory.get(roomId) || [];
+      if (hist.length > 0) {
+        socket.emit('world:chat_history', hist);
+      }
+    }
     emitActiveRoomGiveaway(socket, `world:${roomId}`);
   });
 
@@ -6059,7 +6216,7 @@ io.on('connection', socket => {
     broadcastRoomCounts();
   });
 
-  socket.on('world:move', (pos: { x: number; y: number; targetX?: number; targetY?: number }) => {
+  socket.on('world:move', (pos: { x: number; y: number; targetX?: number; targetY?: number; height?: number; flying?: boolean }) => {
     const wp = worldPlayers.get(socket.id);
     if (!wp) return;
     const dims = getRoomDimensionsForId(wp.roomId);
@@ -6069,6 +6226,14 @@ io.on('connection', socket => {
     wp.y = Math.max(0.4, Math.min(maxRows, Number(pos?.y) || wp.y));
     wp.targetX = Math.max(0.4, Math.min(maxCols, Number(pos?.targetX ?? wp.x)));
     wp.targetY = Math.max(0.4, Math.min(maxRows, Number(pos?.targetY ?? wp.y)));
+    const u = store.userByUsername(wp.username);
+    if (isStaffRank(u?.rank)) {
+      wp.flying = Boolean(pos?.flying);
+      wp.height = wp.flying ? Math.max(0, Math.min(18, Number(pos?.height) || 0)) : 0;
+    } else {
+      wp.flying = false;
+      wp.height = 0;
+    }
     wp.sittingAt = null;
     removeSocketFromCoinFlip(socket.id, wp.roomId);
     socket.to(`world:${wp.roomId}`).emit('world:player_moved', {
@@ -6078,6 +6243,8 @@ io.on('connection', socket => {
       targetX: wp.targetX,
       targetY: wp.targetY,
       sittingAt: null,
+      flying: wp.flying,
+      height: wp.height,
     });
   });
 
@@ -6182,6 +6349,17 @@ io.on('connection', socket => {
       tableId: msg?.tableId,
       ts: Date.now(),
     };
+    const wArr = worldChatHistory.get(wp.roomId) || [];
+    wArr.push(chatPayload);
+    if (wArr.length > 60) wArr.shift();
+    worldChatHistory.set(wp.roomId, wArr);
+    store.recordChatLog({
+      room: `world:${wp.roomId}`,
+      username: chatPayload.username,
+      rank: chatPayload.rank,
+      text: chatPayload.text,
+      isAdmin: isStaffRank(u.rank),
+    });
     io.to(`world:${wp.roomId}`).emit('world:chat', chatPayload);
   });
 
@@ -6805,7 +6983,7 @@ io.on('connection', socket => {
       pxOffset: 0,
       sliding: false,
     });
-    socket.emit('race:chat_history', lobby.chat);
+    socket.emit('race:chat_history', u && isStaffRank(u.rank) ? lobby.chat : []);
     broadcastRaceState(roomId);
     broadcastRoomCounts();
     emitActiveRoomGiveaway(socket, `race:${roomId}`);
@@ -6870,6 +7048,13 @@ io.on('connection', socket => {
     };
     lobby.chat.push(msg);
     if (lobby.chat.length > 40) lobby.chat.shift();
+    store.recordChatLog({
+      room: `race:${lobbyId}`,
+      username: msg.username,
+      rank: msg.rank,
+      text: msg.text,
+      isAdmin: msg.isAdmin,
+    });
     io.to(`race:${lobbyId}`).emit('race:chat', msg);
   });
 
@@ -7085,7 +7270,7 @@ io.on('connection', socket => {
       'minigame:tables',
       [...miniGameTables.values()].filter(t => t.gameKind === gameKind).map(toMiniGameSummary),
     );
-    socket.emit('minigame:room_chat_history', (miniGameRoomChats.get(gameKind) || []).slice(-50));
+    socket.emit('minigame:room_chat_history', isStaffRank(u.rank) ? (miniGameRoomChats.get(gameKind) || []).slice(-50) : []);
     broadcastMiniGamePlaza(gameKind);
     broadcastRoomCounts();
     emitActiveRoomGiveaway(socket, `minigame:room:${gameKind}`);
@@ -7384,6 +7569,13 @@ io.on('connection', socket => {
     arr.push(msg);
     if (arr.length > 50) arr.shift();
     miniGameRoomChats.set(gameKind, arr);
+    store.recordChatLog({
+      room: `minigame:${gameKind}`,
+      username: msg.username,
+      rank: msg.rank,
+      text: msg.text,
+      isAdmin: msg.isAdmin,
+    });
     io.to(`minigame:room:${gameKind}`).emit('minigame:public_chat', msg);
   });
 
@@ -7901,10 +8093,18 @@ io.on('connection', socket => {
     if (!uname) return;
     biddingUsers.set(socket.id, uname);
     socket.join('bidding');
-    const st = store.getBiddingState(biddingUsers.size);
-    io.to('bidding').emit('bidding:state', st);
-    broadcastRoomCounts();
     const u = store.userByUsername(uname);
+    const st = store.getBiddingState(biddingUsers.size);
+    if (isStaffRank(u?.rank)) {
+      socket.emit('bidding:state', st);
+    } else {
+      socket.emit('bidding:state', {
+        ...st,
+        chat: st.chat.filter(m => m.isSystem).slice(-1),
+      });
+    }
+    socket.to('bidding').emit('bidding:state', st);
+    broadcastRoomCounts();
     for (const fName of u?.friends || []) {
       for (const fSid of findSocketsByUsername(fName)) {
         io.to(fSid).emit('friends:updated');
@@ -7961,6 +8161,14 @@ io.on('connection', socket => {
     }
     const r = store.addAuctionChatMessage(uname, String(payload?.text || ''), biddingUsers.size);
     if ('error' in r) return;
+    const sender = store.userByUsername(uname);
+    store.recordChatLog({
+      room: 'bidding',
+      username: uname,
+      rank: sender?.rank,
+      text: String(payload?.text || '').trim().slice(0, 200),
+      isAdmin: isStaffRank(sender?.rank),
+    });
     io.to('bidding').emit('bidding:state', r.state);
   });
 
@@ -8015,6 +8223,10 @@ const pendingStripeSessions = new Map<
 const pendingCrewBoostSessions = new Map<
   string,
   { username: string; crewId: string; amount: number; isDemo: boolean; createdAt: number }
+>();
+const pendingPrankSessions = new Map<
+  string,
+  { username: string; targetUsername: string; isDemo: boolean; createdAt: number }
 >();
 const consumedStripeSessions = new Set<string>();
 
@@ -8639,6 +8851,286 @@ app.post('/api/admin/bidding/action', requireAdmin, requireAdminPerm('tab_biddin
     io.to('bidding').emit('bidding:state', r.state);
     res.json(r);
   }
+});
+
+// ---------- PRANKS ("ПАКОСТИ") ROUTES ----------
+function dispatchPrankHit(fromUsername: string, targetUsername: string, paidWith: 'bc' | 'stripe'): PrankHitPayload {
+  const fromUser = store.userByUsername(fromUsername);
+  const eff = PRANK_EFFECTS[Math.floor(Math.random() * PRANK_EFFECTS.length)];
+  const payload: PrankHitPayload = {
+    id: `prank_${crypto.randomBytes(5).toString('hex')}`,
+    effectId: eff.id,
+    effectName: eff.name,
+    fromUsername,
+    fromSkin: fromUser?.skin,
+    targetUsername,
+    paidWith,
+    durationMs: 13_500,
+    ts: Date.now(),
+  };
+  const targets = findSocketsByUsername(targetUsername);
+  for (const sid of targets) {
+    io.to(sid).emit('prank:hit', payload);
+  }
+  store.recordChatLog({
+    room: 'global',
+    username: 'PRANK',
+    text: `${fromUsername} pranked ${targetUsername} with ${eff.name}!`,
+    isSystem: true,
+  });
+  return payload;
+}
+
+app.post('/api/prank/send', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const targetUsername = String(req.body?.targetUsername || '').trim();
+  if (!targetUsername) {
+    res.status(400).json({ error: 'Target player is required.' });
+    return;
+  }
+  if (targetUsername.toLowerCase() === user.username.toLowerCase()) {
+    res.status(400).json({ error: 'You cannot prank yourself!' });
+    return;
+  }
+  const targetUser = store.userByUsername(targetUsername);
+  if (!targetUser) {
+    res.status(404).json({ error: 'Target player not found.' });
+    return;
+  }
+  if (findSocketsByUsername(targetUser.username).length === 0) {
+    res.status(400).json({ error: `${targetUser.username} is currently offline. Pranks work on online players!` });
+    return;
+  }
+  const charge = store.chargePrankBlueCoins(user.username, 1000);
+  if ('error' in charge) {
+    res.status(400).json(charge);
+    return;
+  }
+  await store.flushPendingSave();
+  pushUpdatedUserToSockets(user.username, charge.user);
+  const prank = dispatchPrankHit(user.username, targetUser.username, 'bc');
+  res.json({ success: true, user: charge.user, prank });
+});
+
+app.post('/api/prank/stripe-session', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const targetUsername = String(req.body?.targetUsername || '').trim();
+  if (!targetUsername || targetUsername.toLowerCase() === user.username.toLowerCase()) {
+    res.status(400).json({ error: 'Choose another online player to prank.' });
+    return;
+  }
+  const targetUser = store.userByUsername(targetUsername);
+  if (!targetUser) {
+    res.status(404).json({ error: 'Target player not found.' });
+    return;
+  }
+  if (findSocketsByUsername(targetUser.username).length === 0) {
+    res.status(400).json({ error: `${targetUser.username} is currently offline.` });
+    return;
+  }
+  const cfg = store.getPublicStripeConfig();
+  if (!cfg.enabled) {
+    res.status(400).json({ error: 'Stripe Checkout is currently disabled by Administrator.' });
+    return;
+  }
+  const amountCents = 100; // $1.00 USD
+  const amountStr = '1.00';
+  const currency = (cfg.currency || 'USD').toLowerCase();
+  const secretKey = String(process.env.STRIPE_SECRET_KEY || '').trim();
+
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  for (const [sid, s] of pendingPrankSessions.entries()) {
+    if (s.createdAt < cutoff) pendingPrankSessions.delete(sid);
+  }
+
+  if (secretKey) {
+    try {
+      const originUrl = resolveClientOriginUrl(req);
+      const params = new URLSearchParams();
+      params.set('mode', 'payment');
+      params.set('success_url', `${originUrl}/?prank_session_id={CHECKOUT_SESSION_ID}`);
+      params.set('cancel_url', `${originUrl}/?prank_cancelled=1`);
+      params.set('line_items[0][price_data][currency]', currency);
+      params.set('line_items[0][price_data][product_data][name]', `Prank ${targetUser.username} (Random Screen Mess)`);
+      params.set('line_items[0][price_data][unit_amount]', String(amountCents));
+      params.set('line_items[0][quantity]', '1');
+      params.set('client_reference_id', `prank:${user.username}:${targetUser.username}`);
+      params.set('metadata[username]', user.username);
+      params.set('metadata[targetUsername]', targetUser.username);
+      const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${secretKey}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: params.toString(),
+      });
+      const stripeData = (await stripeRes.json().catch(() => ({}))) as {
+        id?: string;
+        url?: string;
+        error?: { message?: string };
+      };
+      if (!stripeRes.ok || !stripeData.id) {
+        res.status(502).json({ error: stripeData.error?.message || 'Stripe Checkout session creation failed.' });
+        return;
+      }
+      pendingPrankSessions.set(stripeData.id, {
+        username: user.username,
+        targetUsername: targetUser.username,
+        isDemo: false,
+        createdAt: Date.now(),
+      });
+      res.json({ sessionId: stripeData.id, checkoutUrl: stripeData.url || '', mode: cfg.mode, isDemo: false, amountStr, currency: currency.toUpperCase() });
+      return;
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Stripe API error.' });
+      return;
+    }
+  }
+
+  if (cfg.mode === 'live') {
+    res.status(400).json({ error: 'Stripe Live mode requires server STRIPE_SECRET_KEY environment variable.' });
+    return;
+  }
+
+  const demoSessionId = `PRANK-TEST-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+  pendingPrankSessions.set(demoSessionId, {
+    username: user.username,
+    targetUsername: targetUser.username,
+    isDemo: true,
+    createdAt: Date.now(),
+  });
+  res.json({ sessionId: demoSessionId, checkoutUrl: '', mode: 'test', isDemo: true, amountStr, currency: currency.toUpperCase() });
+});
+
+app.post('/api/prank/verify-stripe', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const sessionId = String(req.body?.sessionId || '').trim();
+  if (!sessionId) {
+    res.status(400).json({ error: 'Missing Stripe sessionId.' });
+    return;
+  }
+  if (consumedStripeSessions.has(sessionId)) {
+    res.status(400).json({ error: 'This prank session has already been used.' });
+    return;
+  }
+  const pending = pendingPrankSessions.get(sessionId);
+  let targetUsername = '';
+
+  if (pending?.isDemo) {
+    if (pending.username.toLowerCase() !== user.username.toLowerCase()) {
+      res.status(403).json({ error: 'Unauthorized test session.' });
+      return;
+    }
+    const cfg = store.getPublicStripeConfig();
+    if (cfg.mode !== 'test') {
+      res.status(400).json({ error: 'Test sessions disabled in Live mode.' });
+      return;
+    }
+    targetUsername = pending.targetUsername;
+  } else {
+    const secretKey = String(process.env.STRIPE_SECRET_KEY || '').trim();
+    if (!secretKey) {
+      res.status(400).json({ error: 'Server STRIPE_SECRET_KEY is missing or session is invalid.' });
+      return;
+    }
+    try {
+      const stripeRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${secretKey}` },
+      });
+      const stripeData = (await stripeRes.json().catch(() => ({}))) as {
+        id?: string;
+        payment_status?: string;
+        metadata?: { username?: string; targetUsername?: string };
+        error?: { message?: string };
+      };
+      if (!stripeRes.ok || !stripeData.id) {
+        res.status(400).json({ error: stripeData.error?.message || 'Unable to verify Stripe session.' });
+        return;
+      }
+      if (stripeData.payment_status !== 'paid') {
+        res.status(400).json({ error: `Stripe payment not completed (${stripeData.payment_status || 'unpaid'}).` });
+        return;
+      }
+      const ownerMeta = String(stripeData.metadata?.username || pending?.username || '').trim();
+      if (!ownerMeta || ownerMeta.toLowerCase() !== user.username.toLowerCase()) {
+        res.status(403).json({ error: 'This Stripe session does not belong to your account.' });
+        return;
+      }
+      targetUsername = String(stripeData.metadata?.targetUsername || pending?.targetUsername || '').trim();
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Stripe verification failed.' });
+      return;
+    }
+  }
+  if (!targetUsername) {
+    res.status(400).json({ error: 'Target player missing from session.' });
+    return;
+  }
+  consumedStripeSessions.add(sessionId);
+  pendingPrankSessions.delete(sessionId);
+  const prank = dispatchPrankHit(user.username, targetUsername, 'stripe');
+  res.json({ success: true, prank });
+});
+
+// ---------- ADMIN AUTO-GIVEAWAY, CHAT LOGS & AVATAR FRAMES ----------
+app.get('/api/admin/auto-giveaway', requireAdmin, (_req, res) => {
+  res.json({
+    config: store.getAutoGiveawayConfig(),
+    onlineCount: getRealOnlinePlayerCount(),
+  });
+});
+
+app.post('/api/admin/auto-giveaway', requireAdmin, async (req, res) => {
+  const r = store.saveAutoGiveawayConfig(req.body || {});
+  await store.flushPendingSave();
+  res.json(r);
+});
+
+app.post('/api/admin/auto-giveaway/trigger', requireAdmin, (req, res) => {
+  const force = Boolean(req.body?.force);
+  const result = launchAutoGiveawayChallenge({ force, triggeredBy: getAdminActor(req) || 'Admin Event' });
+  res.json(result);
+});
+
+app.get('/api/admin/chat-logs', requireAdmin, (req, res) => {
+  const room = String(req.query?.room || '');
+  const search = String(req.query?.search || '');
+  const limit = Number(req.query?.limit || 250);
+  res.json({ logs: store.getAdminChatLogs({ room, search, limit }) });
+});
+
+app.delete('/api/admin/chat-logs', requireAdmin, async (_req, res) => {
+  const r = store.clearAdminChatLogs();
+  await store.flushPendingSave();
+  res.json(r);
+});
+
+app.get('/api/admin/avatar-frames', requireAdmin, (_req, res) => {
+  res.json({ avatarFrames: store.adminGetAvatarFrames() });
+});
+
+app.post('/api/admin/avatar-frames', requireAdmin, async (req, res) => {
+  const r = store.adminSaveAvatarFrame(req.body || {});
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  io.emit('catalog:sync', r.catalog);
+  res.json(r);
+});
+
+app.delete('/api/admin/avatar-frames/:id', requireAdmin, async (req, res) => {
+  const r = store.adminDeleteAvatarFrame(String(req.params?.id || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
+  io.emit('catalog:sync', r.catalog);
+  res.json(r);
 });
 
 // ---------- STATIC / VITE MIDDLEWARE ----------

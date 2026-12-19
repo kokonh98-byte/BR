@@ -271,3 +271,88 @@
     animation-duration: 0.01ms !important;
   }
 }
+
+/* ---------- PRANK ("ПАКОСТИ") SCREEN OVERLAY ANIMATIONS ---------- */
+@keyframes prank-splat-in {
+  0% { transform: scale(0.2) rotate(-14deg); opacity: 0; }
+  55% { transform: scale(1.12) rotate(4deg); opacity: 1; }
+  100% { transform: scale(1) rotate(0deg); opacity: 1; }
+}
+@keyframes prank-drip {
+  0% { transform: translateY(0); }
+  100% { transform: translateY(16px); }
+}
+@keyframes prank-shake {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  15% { transform: translate3d(-10px, 6px, 0) rotate(-0.8deg); }
+  30% { transform: translate3d(9px, -7px, 0) rotate(0.9deg); }
+  45% { transform: translate3d(-8px, -4px, 0) rotate(-0.5deg); }
+  60% { transform: translate3d(10px, 5px, 0) rotate(0.6deg); }
+  75% { transform: translate3d(-5px, 8px, 0) rotate(-0.4deg); }
+}
+@keyframes prank-glitch-flash {
+  0%, 100% { filter: invert(0) hue-rotate(0deg); }
+  18% { filter: invert(0.92) hue-rotate(120deg) contrast(1.4); }
+  24% { filter: invert(0) hue-rotate(0deg); }
+  52% { filter: invert(0.85) hue-rotate(-110deg) saturate(2); }
+  58% { filter: invert(0) hue-rotate(0deg); }
+  84% { filter: invert(0.9) hue-rotate(60deg); }
+}
+.animate-prank-splat {
+  animation: prank-splat-in 320ms cubic-bezier(0.22, 1.35, 0.36, 1) forwards;
+}
+.animate-prank-drip {
+  animation: prank-drip 3.2s ease-in-out infinite alternate;
+}
+.animate-prank-shake {
+  animation: prank-shake 420ms ease-in-out infinite;
+}
+.animate-prank-glitch {
+  animation: prank-glitch-flash 1.6s steps(2, end) infinite;
+}
+
+/* ---------- NORMAL (BRIGHT / LIGHT) PLAYER THEME ---------- */
+html.theme-normal,
+html.theme-normal body {
+  background-color: #dbeafe;
+}
+html.theme-normal .theme-surface {
+  background-color: rgba(255, 255, 255, 0.92) !important;
+  color: #0f172a !important;
+}
+html.theme-normal .bg-slate-950\/95,
+html.theme-normal .bg-slate-950\/90,
+html.theme-normal .bg-slate-950\/85,
+html.theme-normal .bg-slate-950\/80,
+html.theme-normal .bg-slate-950\/75,
+html.theme-normal .bg-slate-950\/70,
+html.theme-normal .bg-slate-900\/95,
+html.theme-normal .bg-slate-900\/90,
+html.theme-normal .bg-slate-900\/85,
+html.theme-normal .bg-slate-900\/80,
+html.theme-normal .bg-slate-900 {
+  background-color: rgba(241, 245, 249, 0.94);
+  color: #0f172a;
+}
+html.theme-normal .bg-slate-900 .text-white,
+html.theme-normal .bg-slate-950\/75 .text-white,
+html.theme-normal .bg-slate-950\/80 .text-white,
+html.theme-normal .bg-slate-900\/90 .text-white,
+html.theme-normal .bg-slate-900\/95 .text-white {
+  color: #0f172a;
+}
+html.theme-normal .text-slate-200,
+html.theme-normal .text-slate-300 {
+  color: #334155;
+}
+html.theme-normal .text-slate-400 {
+  color: #475569;
+}
+html.theme-normal .border-slate-800,
+html.theme-normal .border-slate-700 {
+  border-color: rgba(148, 163, 184, 0.55);
+}
+html.theme-normal .game-scroll::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.3);
+}
+

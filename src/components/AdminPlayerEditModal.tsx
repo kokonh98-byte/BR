@@ -32,7 +32,7 @@ import {
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
-import { AVATAR_FRAMES, getAvatarFrameDef } from './ProfileModal';
+import { getAllAvatarFrameDefs, getAvatarFrameDef } from './ProfileModal';
 import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
 import { useSpringClose } from '../hooks/useSpringClose';
 
@@ -577,7 +577,7 @@ export const AdminPlayerEditModal: React.FC<Props> = ({
                     onChange={e => setAvatarFrame(e.target.value as AvatarFrameId)}
                     className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white font-bold"
                   >
-                    {AVATAR_FRAMES.map(f => (
+                    {getAllAvatarFrameDefs().map(f => (
                       <option key={f.id} value={f.id}>
                         {f.name}
                       </option>

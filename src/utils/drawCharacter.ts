@@ -155,7 +155,7 @@ export function drawRunnerCharacter(
 
   // Optional dog companion trailing behind
   if (opts.dogId && opts.dogId !== 'none') {
-    drawDogCompanion(ctx, cx - 54 * s, groundY, opts.dogId, s * 0.85, t, opts.running);
+    drawDogCompanion(ctx, cx - 56 * s, groundY, opts.dogId, s * 0.88, t, opts.running, opts.jumping, opts.flying);
   }
 
   ctx.save();
@@ -1080,25 +1080,56 @@ export function drawDogCompanion(
   s: number,
   t: number,
   running?: boolean,
+  jumping?: boolean,
+  flying?: boolean,
 ) {
   const def = DOGS.find(d => d.id === dogId);
   if (!def || dogId === 'none') return;
-  const hop = running ? Math.abs(Math.sin(t * 0.3)) * -5 : Math.sin(t * 0.1) * 1.5;
+  const active = Boolean(running || jumping || flying);
+  const hop = flying
+    ? Math.sin(t * 0.25) * 6 - 10
+    : jumping
+      ? -10 + Math.sin(t * 0.4) * 3
+      : running
+        ? Math.abs(Math.sin(t * 0.34)) * -8.5
+        : Math.max(0, Math.sin(t * 0.14) - 0.8) * -10 + Math.sin(t * 0.1) * 1.5;
+
+  // Ground shadow under dog
+  ctx.save();
+  const shadowScale = Math.max(0.55, 1 + hop * 0.02);
+  ctx.fillStyle = 'rgba(0,0,0,0.22)';
+  ctx.beginPath();
+  ctx.ellipse(x, groundY + 3 * s, 16 * s * shadowScale, 3.8 * s * shadowScale, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
 
   ctx.save();
-  ctx.translate(x, groundY + hop);
+  ctx.translate(x, groundY + hop * s);
   ctx.scale(s, s);
-  if (running) ctx.rotate(Math.sin(t * 0.3) * 0.06);
+  if (running) ctx.rotate(Math.sin(t * 0.34) * 0.09);
+  else if (flying) ctx.rotate(-0.1 + Math.sin(t * 0.22) * 0.08);
+  else ctx.rotate(Math.sin(t * 0.1) * 0.03);
 
-  // Animated tail wag
-  ctx.save();
-  ctx.translate(-15, -20);
-  ctx.rotate(-0.4 + Math.sin(t * (running ? 0.55 : 0.25)) * 0.35);
+  // Back legs (darker)
+  const stride = active ? Math.sin(t * 0.42) * 5.5 : 0;
   ctx.fillStyle = def.accent;
   ctx.strokeStyle = '#0f172a';
   ctx.lineWidth = 1.8;
   ctx.beginPath();
-  ctx.roundRect(-8, -3, 10, 5, 3);
+  ctx.roundRect(-13 - stride, -11, 5.2, 11, 2.5);
+  ctx.roundRect(3 + stride, -11, 5.2, 11, 2.5);
+  ctx.fill();
+  ctx.stroke();
+
+  // Animated tail wag
+  ctx.save();
+  ctx.translate(-15, -20);
+  ctx.rotate(-0.55 + Math.sin(t * (active ? 0.82 : 0.36)) * (active ? 0.62 : 0.42));
+  ctx.fillStyle = def.accent;
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.roundRect(-10, -3.2, 12, 5.6, 3);
   ctx.fill();
   ctx.stroke();
   ctx.restore();
@@ -1108,33 +1139,70 @@ export function drawDogCompanion(
   ctx.strokeStyle = '#0f172a';
   ctx.lineWidth = 2.2;
   ctx.beginPath();
-  ctx.roundRect(-16, -24, 28, 16, 7);
+  ctx.roundRect(-16, -24, 28, 16, 7.5);
   ctx.fill();
   ctx.stroke();
 
-  // Legs
-  const legOff = running ? Math.sin(t * 0.35) * 4 : 0;
-  ctx.fillRect(-12 + legOff, -10, 5, 10);
-  ctx.fillRect(4 - legOff, -10, 5, 10);
+  // Front legs
+  ctx.fillStyle = def.color;
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.roundRect(-11 + stride, -10.5, 5.4, 10.8, 2.5);
+  ctx.roundRect(5 - stride, -10.5, 5.4, 10.8, 2.5);
+  ctx.fill();
+  ctx.stroke();
+
+  // Collar + golden tag
+  ctx.fillStyle = '#b91c1c';
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.roundRect(6, -23.5, 8.5, 13, 3);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#facc15';
+  ctx.beginPath();
+  ctx.arc(13.5, -14.5, 2.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
 
   // Head
+  ctx.fillStyle = def.color;
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 2.1;
   ctx.beginPath();
-  ctx.arc(14, -24, 10, 0, Math.PI * 2);
+  ctx.arc(14, -25, 10.2, 0, Math.PI * 2);
   ctx.fill();
   ctx.stroke();
 
-  // Ear
+  // Back ear + front floppy ear
   ctx.fillStyle = def.accent;
   ctx.beginPath();
-  ctx.ellipse(9, -31, 4, 7, -0.3 + Math.sin(t * 0.25) * 0.12, 0, Math.PI * 2);
+  ctx.ellipse(19, -32, 3.4, 6.2, 0.35 + Math.sin(t * 0.32) * 0.16, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.ellipse(8.5, -31.5, 4.2, 7.6, -0.35 - Math.sin(t * (active ? 0.55 : 0.28)) * 0.2, 0, Math.PI * 2);
   ctx.fill();
   ctx.stroke();
 
-  // Eye + nose
+  // Happy panting tongue when active
+  if (active || Math.sin(t * 0.08) > 0.2) {
+    ctx.fillStyle = '#fb7185';
+    ctx.beginPath();
+    ctx.ellipse(21.5, -18.2, 2.8, 3.6 + Math.sin(t * 0.5) * 0.8, 0.35, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Eye with glint + nose
   ctx.fillStyle = '#0f172a';
   ctx.beginPath();
-  ctx.arc(17, -25, 1.8, 0, Math.PI * 2);
-  ctx.arc(23, -22, 2.2, 0, Math.PI * 2);
+  ctx.arc(17, -26.5, 2, 0, Math.PI * 2);
+  ctx.arc(23.5, -23, 2.3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.arc(17.6, -27.2, 0.7, 0, Math.PI * 2);
   ctx.fill();
 
   ctx.restore();

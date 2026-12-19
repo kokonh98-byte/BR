@@ -6,6 +6,7 @@ import {
   ArrowLeftRight,
   Beer,
   Compass,
+  Feather,
   LogOut,
   Map as MapIcon,
   Minus,
@@ -192,6 +193,11 @@ export function OpenWorld({
   const dims = useMemo(() => getRoomDimensions(roomId), [roomId]);
   const activeSeats = roomMeta.theme === 'casino' ? CASINO_SEATS : MARKET_SEATS;
   const canViewPlayerIds = isStaffRank(user.rank) || hasAnyCommandPermission(user);
+  const isStaff = isStaffRank(user.rank);
+  const [flyMode, setFlyMode] = useState(false);
+  const flyModeRef = useRef(false);
+  const flyHeightRef = useRef(0);
+  const [flyHeightHud, setFlyHeightHud] = useState(0);
 
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [players, setPlayers] = useState<Record<string, WorldPlayerState>>({});
@@ -715,16 +721,26 @@ export function OpenWorld({
       targetX: number;
       targetY: number;
       sittingAt: string | null;
+      flying?: boolean;
+      height?: number;
     }) => {
       const p = playersRef.current[d.id];
       if (!p) return;
       p.targetX = d.targetX;
       p.targetY = d.targetY;
       p.sittingAt = d.sittingAt;
+      if (typeof d.flying === 'boolean') p.flying = d.flying;
+      if (typeof d.height === 'number') p.height = d.height;
     };
 
     const onWorldError = (d: { message: string }) => {
       if (d?.message) flash(d.message);
+    };
+
+    const onChatHistory = (hist: WorldChatMessage[]) => {
+      if (Array.isArray(hist)) {
+        setChatLog(hist.slice(-50));
+      }
     };
 
     const onChat = (msg: WorldChatMessage) => {
@@ -913,6 +929,7 @@ export function OpenWorld({
     socket.on('world:player_moved', onMoved);
     socket.on('world:error', onWorldError);
     socket.on('world:chat', onChat);
+    socket.on('world:chat_history', onChatHistory);
     socket.on('world:clear_chat', onClearChat);
     socket.on('world:player_emote', onEmote);
     socket.on('atm:status', onAtmStatus);
@@ -936,6 +953,7 @@ export function OpenWorld({
       socket.off('world:player_moved', onMoved);
       socket.off('world:error', onWorldError);
       socket.off('world:chat', onChat);
+      socket.off('world:chat_history', onChatHistory);
       socket.off('world:clear_chat', onClearChat);
       socket.off('world:player_emote', onEmote);
       socket.off('atm:status', onAtmStatus);
@@ -964,10 +982,39 @@ export function OpenWorld({
         setShowBigMap(v => !v);
         return;
       }
+      if (lower === 'f' && !e.repeat && isStaff) {
+        sound.click();
+        const next = !flyModeRef.current;
+        flyModeRef.current = next;
+        setFlyMode(next);
+        if (next) {
+          flyHeightRef.current = Math.max(1.8, flyHeightRef.current);
+          if (seatedAtRef.current) {
+            standUpFromSeat();
+          }
+          flash('Flight Mode ON · Space = Up · Shift/C = Down · F = Off');
+        } else {
+          flyHeightRef.current = 0;
+          setFlyHeightHud(0);
+          socketRef.current?.emit('world:move', {
+            x: Number(myPosRef.current.x.toFixed(2)),
+            y: Number(myPosRef.current.y.toFixed(2)),
+            targetX: Number(myPosRef.current.x.toFixed(2)),
+            targetY: Number(myPosRef.current.y.toFixed(2)),
+            flying: false,
+            height: 0,
+          });
+          flash('Flight Mode OFF');
+        }
+        return;
+      }
       if (lower === ' ' && !e.repeat && seatedAtRef.current) {
         e.preventDefault();
         standUpFromSeat();
         return;
+      }
+      if (lower === ' ' && flyModeRef.current && isStaff) {
+        e.preventDefault();
       }
       if (lower === 'e' && !e.repeat && nearInteractRef.current) {
         triggerInteractRef.current(nearInteractRef.current);
@@ -988,7 +1035,7 @@ export function OpenWorld({
       window.removeEventListener('keydown', down);
       window.removeEventListener('keyup', up);
     };
-  }, []);
+  }, [isStaff]);
 
   // Main Three.js 3D Room Scene Lifecycle (scoped ONLY to roomId/theme/dims)
   useEffect(() => {
@@ -1272,6 +1319,8 @@ export function OpenWorld({
           y: myPosRef.current.y,
           targetX: gx,
           targetY: gy,
+          flying: flyModeRef.current && isStaff,
+          height: flyModeRef.current && isStaff ? Number(flyHeightRef.current.toFixed(2)) : 0,
         });
       }
     };
@@ -1366,27 +1415,50 @@ export function OpenWorld({
         }
       }
 
+      const isFlyingSelf = flyModeRef.current && isStaff && !seatedAtRef.current;
+      let verticalMoved = false;
+      if (isFlyingSelf && !isMoveLocked) {
+        const k = keysRef.current;
+        const prevH = flyHeightRef.current;
+        if (k[' ']) flyHeightRef.current = Math.min(12, flyHeightRef.current + 4.4 * dt);
+        if (k.shift || k.c) flyHeightRef.current = Math.max(0, flyHeightRef.current - 4.4 * dt);
+        if (Math.abs(flyHeightRef.current - prevH) > 0.005) {
+          verticalMoved = true;
+          setFlyHeightHud(Number(flyHeightRef.current.toFixed(1)));
+        }
+      } else if (!isFlyingSelf && flyHeightRef.current > 0) {
+        flyHeightRef.current = 0;
+        setFlyHeightHud(0);
+      }
+
       const inputMag = Math.hypot(inputRight, inputFwd);
       if (isMoveLocked) {
         myPosRef.current.targetX = myPosRef.current.x;
         myPosRef.current.targetY = myPosRef.current.y;
         flagRef.current = null;
-      } else if (inputMag > 0.05) {
-        const nr = inputRight / Math.max(1, inputMag);
-        const nf = inputFwd / Math.max(1, inputMag);
-        const yaw = camYawRef.current;
-        const worldDx = nr * Math.cos(yaw) - nf * Math.sin(yaw);
-        const worldDz = -nr * Math.sin(yaw) - nf * Math.cos(yaw);
-        const speed = 5.6 * dt;
+      } else if (inputMag > 0.05 || verticalMoved) {
+        if (inputMag > 0.05) {
+          const nr = inputRight / Math.max(1, inputMag);
+          const nf = inputFwd / Math.max(1, inputMag);
+          const yaw = camYawRef.current;
+          const worldDx = nr * Math.cos(yaw) - nf * Math.sin(yaw);
+          const worldDz = -nr * Math.sin(yaw) - nf * Math.cos(yaw);
+          const speed = (isFlyingSelf ? 8.2 : 5.6) * dt;
 
-        const rawX = Math.max(0.5, Math.min(dims.cols - 0.5, myPosRef.current.x + worldDx * speed));
-        const rawY = Math.max(0.5, Math.min(dims.rows - 0.5, myPosRef.current.y + worldDz * speed));
-        const resolved = resolveWorldCollision(rawX, rawY, rig.colliders, 0.34);
-        myPosRef.current.x = Math.max(0.5, Math.min(dims.cols - 0.5, resolved.x));
-        myPosRef.current.y = Math.max(0.5, Math.min(dims.rows - 0.5, resolved.z));
-        myPosRef.current.targetX = myPosRef.current.x;
-        myPosRef.current.targetY = myPosRef.current.y;
-        flagRef.current = null;
+          const rawX = Math.max(0.5, Math.min(dims.cols - 0.5, myPosRef.current.x + worldDx * speed));
+          const rawY = Math.max(0.5, Math.min(dims.rows - 0.5, myPosRef.current.y + worldDz * speed));
+          if (isFlyingSelf && flyHeightRef.current > 1.2) {
+            myPosRef.current.x = rawX;
+            myPosRef.current.y = rawY;
+          } else {
+            const resolved = resolveWorldCollision(rawX, rawY, rig.colliders, 0.34);
+            myPosRef.current.x = Math.max(0.5, Math.min(dims.cols - 0.5, resolved.x));
+            myPosRef.current.y = Math.max(0.5, Math.min(dims.rows - 0.5, resolved.z));
+          }
+          myPosRef.current.targetX = myPosRef.current.x;
+          myPosRef.current.targetY = myPosRef.current.y;
+          flagRef.current = null;
+        }
 
         if (nowMs - lastMoveEmit > 75 && socketRef.current) {
           lastMoveEmit = nowMs;
@@ -1395,6 +1467,8 @@ export function OpenWorld({
             y: Number(myPosRef.current.y.toFixed(2)),
             targetX: Number(myPosRef.current.x.toFixed(2)),
             targetY: Number(myPosRef.current.y.toFixed(2)),
+            flying: isFlyingSelf,
+            height: isFlyingSelf ? Number(flyHeightRef.current.toFixed(2)) : 0,
           });
         }
       } else {
@@ -1402,12 +1476,17 @@ export function OpenWorld({
         const dy = myPosRef.current.targetY - myPosRef.current.y;
         const dist = Math.hypot(dx, dy);
         if (dist > 0.05) {
-          const step = Math.min(dist, 5.4 * dt);
+          const step = Math.min(dist, (isFlyingSelf ? 7.6 : 5.4) * dt);
           const rawX = myPosRef.current.x + (dx / dist) * step;
           const rawY = myPosRef.current.y + (dy / dist) * step;
-          const resolved = resolveWorldCollision(rawX, rawY, rig.colliders, 0.34);
-          myPosRef.current.x = Math.max(0.5, Math.min(dims.cols - 0.5, resolved.x));
-          myPosRef.current.y = Math.max(0.5, Math.min(dims.rows - 0.5, resolved.z));
+          if (isFlyingSelf && flyHeightRef.current > 1.2) {
+            myPosRef.current.x = Math.max(0.5, Math.min(dims.cols - 0.5, rawX));
+            myPosRef.current.y = Math.max(0.5, Math.min(dims.rows - 0.5, rawY));
+          } else {
+            const resolved = resolveWorldCollision(rawX, rawY, rig.colliders, 0.34);
+            myPosRef.current.x = Math.max(0.5, Math.min(dims.cols - 0.5, resolved.x));
+            myPosRef.current.y = Math.max(0.5, Math.min(dims.rows - 0.5, resolved.z));
+          }
         }
       }
 
@@ -1471,7 +1550,8 @@ export function OpenWorld({
 
       const finalHoriz = Math.max(1.2, Math.hypot(camX - px, camZ - pz));
       const zoomRatio = horiz > 0.01 ? Math.min(1, finalHoriz / horiz) : 1;
-      const clampedVert = Math.max(1.65, Math.min(3.65, 1.15 + (vert - 1.15) * (0.45 + 0.55 * zoomRatio)));
+      const selfElev = flyModeRef.current && isStaff && !seatedAtRef.current ? flyHeightRef.current : 0;
+      const clampedVert = Math.max(1.65, Math.min(16, 1.15 + selfElev + (vert - 1.15) * (0.45 + 0.55 * zoomRatio)));
 
       _camGoal.set(camX, clampedVert, camZ);
       camera.position.x = THREE.MathUtils.damp(camera.position.x, _camGoal.x, 9, dt);
@@ -1479,7 +1559,7 @@ export function OpenWorld({
       camera.position.z = THREE.MathUtils.damp(camera.position.z, _camGoal.z, 9, dt);
 
       _lookGoal.x = THREE.MathUtils.damp(_lookGoal.x, px, 11, dt);
-      _lookGoal.y = 1.02;
+      _lookGoal.y = 1.02 + selfElev;
       _lookGoal.z = THREE.MathUtils.damp(_lookGoal.z, pz, 11, dt);
       camera.lookAt(_lookGoal);
 
@@ -1498,6 +1578,8 @@ export function OpenWorld({
         currentPlayers[mySid].targetX = myPosRef.current.targetX;
         currentPlayers[mySid].targetY = myPosRef.current.targetY;
         currentPlayers[mySid].drunkLevel = drunkRef.current;
+        currentPlayers[mySid].flying = isFlyingSelf;
+        currentPlayers[mySid].height = selfElev;
       }
 
       for (const [pid, av] of avatarMap.entries()) {
@@ -1536,7 +1618,10 @@ export function OpenWorld({
           }
         }
 
-        av.root.position.set(p.x, 0, p.y);
+        const targetElev = p.flying ? Math.max(0, p.height || 0) : 0;
+        const curElev = av.root.position.y;
+        const smoothElev = isSelf ? targetElev : THREE.MathUtils.damp(curElev, targetElev, 10, dt);
+        av.root.position.set(p.x, smoothElev, p.y);
         const moving = Math.hypot(p.targetX - p.x, p.targetY - p.y) > 0.07 || (isSelf && inputMag > 0.05);
         const seated = Boolean(p.sittingAt) || (isSelf && Boolean(seatedAtRef.current));
         const dr = playerDrinksRef.current[p.id];
@@ -2074,6 +2159,42 @@ export function OpenWorld({
         >
           <RotateCcw className="w-4 h-4" />
         </button>
+
+        {isStaff && (
+          <button
+            onClick={() => {
+              sound.click();
+              const next = !flyModeRef.current;
+              flyModeRef.current = next;
+              setFlyMode(next);
+              if (next) {
+                flyHeightRef.current = Math.max(1.8, flyHeightRef.current);
+                if (seatedAtRef.current) standUpFromSeat();
+                flash('Flight Mode ON · Space = Up · Shift/C = Down · F = Off');
+              } else {
+                flyHeightRef.current = 0;
+                setFlyHeightHud(0);
+                socketRef.current?.emit('world:move', {
+                  x: Number(myPosRef.current.x.toFixed(2)),
+                  y: Number(myPosRef.current.y.toFixed(2)),
+                  targetX: Number(myPosRef.current.x.toFixed(2)),
+                  targetY: Number(myPosRef.current.y.toFixed(2)),
+                  flying: false,
+                  height: 0,
+                });
+              }
+            }}
+            className={`arcade-btn h-9 px-2.5 rounded-xl border-2 text-xs font-bold flex items-center gap-1.5 shadow cursor-pointer ${
+              flyMode
+                ? 'bg-sky-500 border-sky-200 text-slate-950'
+                : 'bg-slate-900/92 border-slate-700 text-sky-300'
+            }`}
+            title="Admin Flight Mode (Key: F · Space=Up · Shift/C=Down)"
+          >
+            <Feather className="w-3.5 h-3.5" />
+            <span>{flyMode ? `Fly ${flyHeightHud.toFixed(1)}m` : 'Fly (F)'}</span>
+          </button>
+        )}
 
         <div className="bg-slate-950/90 border-2 border-slate-800 rounded-xl px-3 py-1.5 text-xs font-bold text-white flex items-center gap-2.5">
           <span className="text-sky-300 uppercase">{roomMeta.title}</span>

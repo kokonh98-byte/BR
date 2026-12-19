@@ -86,7 +86,24 @@ export interface WeeklyPlayerStats {
   playtimeMinutes?: number;
 }
 
-export type AvatarFrameId = 'classic' | 'gold' | 'emerald' | 'crimson' | 'cyber' | 'royal';
+export type AvatarFrameId = 'classic' | 'gold' | 'emerald' | 'crimson' | 'cyber' | 'royal' | (string & {});
+
+export interface CustomAvatarFrameDef {
+  id: string;
+  name: string;
+  desc?: string;
+  price: number;
+  currency: 'gold' | 'blue';
+  rarity?: Rarity;
+  borderColor?: string;
+  glowColor?: string;
+  badgeColor?: string;
+  badgeText?: string;
+  imageUrl?: string;
+  ringClass?: string;
+  badgeClass?: string;
+  notForSale?: boolean;
+}
 
 export interface LoginHistoryEntry {
   ts: number;
@@ -318,6 +335,7 @@ export interface UserProfile {
   lastLogin?: number;
   bio?: string;
   avatarFrame?: AvatarFrameId;
+  ownedFrames?: string[];
   favoritePet?: string;
   muted?: boolean;
   mutedUntil?: number;
@@ -581,6 +599,7 @@ export interface CatalogSyncPayload {
   wheelSegments?: WheelSegmentDef[];
   mysteryPackPool?: MysteryPackPoolConfig;
   mysteryPacks?: MysteryPackDef[];
+  avatarFrames?: CustomAvatarFrameDef[];
 }
 
 export type AchievementBadgeTier = 'bronze' | 'silver' | 'gold' | 'diamond';
@@ -1183,6 +1202,8 @@ export interface WorldPlayerState {
   drunkUpdatedAt?: number;
   drinkKind?: string | null;
   drinkingUntil?: number | null;
+  height?: number;
+  flying?: boolean;
 }
 
 export interface AtmLockStatus {
@@ -1558,3 +1579,49 @@ export interface CrewLeaderboardEntry {
   topMembers: Array<{ username: string; skin: string; weeklyPoints: number }>;
 }
 
+// ---------- PRANKS ("ПАКОСТИ") ----------
+export type PrankEffectId = 'slime' | 'eggs' | 'paint' | 'mud' | 'confetti' | 'glitch' | 'pie';
+
+export interface PrankHitPayload {
+  id: string;
+  effectId: PrankEffectId;
+  effectName: string;
+  fromUsername: string;
+  fromSkin?: string;
+  targetUsername: string;
+  paidWith: 'bc' | 'stripe';
+  durationMs: number;
+  ts: number;
+}
+
+// ---------- AUTO-GIVEAWAY CHALLENGE ----------
+export interface AutoGiveawayQuestion {
+  id: string;
+  categoryLabel: string;
+  prompt: string;
+  hint?: string;
+  answers: string[];
+}
+
+export interface AutoGiveawayConfig {
+  enabled: boolean;
+  intervalMinutes: number;
+  minPlayers: number;
+  durationSeconds: number;
+  rewardMode: 'all' | 'custom';
+  rewardItems: Array<{ kind: string; id: string; name: string }>;
+  useBuiltInQuestions: boolean;
+  customQuestions: AutoGiveawayQuestion[];
+}
+
+// ---------- ADMIN CHAT LOG ----------
+export interface AdminChatLogEntry {
+  id: string;
+  room: string;
+  username: string;
+  rank?: UserRank;
+  text: string;
+  isSystem?: boolean;
+  isAdmin?: boolean;
+  ts: number;
+}

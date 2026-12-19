@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Sparkles, X } from 'lucide-react';
 import type { UserProfile } from '../types/game';
 import {
@@ -32,17 +32,36 @@ interface SpinRewardSummary {
   prizeLabel: string;
 }
 
+interface ConfettiParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  color: string;
+  rotation: number;
+  rotSpeed: number;
+  shape: 'rect' | 'circle' | 'ribbon';
+  life: number;
+  maxLife: number;
+}
+
 const COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const CONFETTI_COLORS = ['#facc15', '#34d399', '#38bdf8', '#f472b6', '#fb923c', '#a78bfa', '#fef08a'];
 
 export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onUpdateUser }) => {
   const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [spinning, setSpinning] = useState(false);
   const [rotation, setRotation] = useState(0);
+  const [pointerBounce, setPointerBounce] = useState(false);
   const [resultMessage, setResultMessage] = useState<string | null>(null);
   const [rewardDetail, setRewardDetail] = useState<SpinRewardSummary | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [, setCatTick] = useState(0);
+  const confettiCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const confettiRafRef = useRef<number | null>(null);
+  const particlesRef = useRef<ConfettiParticle[]>([]);
 
   useEffect(() => subscribeCatalog(() => setCatTick(v => v + 1)), []);
 
@@ -50,6 +69,95 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
     const t = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(t);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (confettiRafRef.current) cancelAnimationFrame(confettiRafRef.current);
+    };
+  }, []);
+
+  const triggerConfetti = () => {
+    const canvas = confettiCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    canvas.width = w;
+    canvas.height = h;
+
+    const spawned: ConfettiParticle[] = [];
+    const origins = [
+      { x: w * 0.5, y: h * 0.42, count: 75 },
+      { x: w * 0.25, y: h * 0.52, count: 35 },
+      { x: w * 0.75, y: h * 0.52, count: 35 },
+    ];
+    for (const o of origins) {
+      for (let i = 0; i < o.count; i++) {
+        const angle = -Math.PI / 2 + (Math.random() - 0.5) * 1.9;
+        const speed = 5 + Math.random() * 11;
+        spawned.push({
+          x: o.x,
+          y: o.y,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed - Math.random() * 3,
+          size: 5 + Math.random() * 7,
+          color: CONFETTI_COLORS[Math.floor(Math.random() * CONFETTI_COLORS.length)],
+          rotation: Math.random() * Math.PI * 2,
+          rotSpeed: (Math.random() - 0.5) * 0.28,
+          shape: (['rect', 'circle', 'ribbon'] as const)[Math.floor(Math.random() * 3)],
+          life: 0,
+          maxLife: 130 + Math.floor(Math.random() * 80),
+        });
+      }
+    }
+    particlesRef.current = [...particlesRef.current, ...spawned];
+
+    const step = () => {
+      const list = particlesRef.current;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const next: ConfettiParticle[] = [];
+      for (const p of list) {
+        p.life += 1;
+        if (p.life >= p.maxLife || p.y > canvas.height + 40) continue;
+        p.vy += 0.24; // gravity
+        p.vx *= 0.985; // air drag
+        p.vx += Math.sin(p.life * 0.14 + p.size) * 0.14; // flutter sway
+        p.x += p.vx;
+        p.y += p.vy;
+        p.rotation += p.rotSpeed;
+
+        const alpha = Math.max(0, 1 - Math.max(0, p.life - p.maxLife * 0.65) / (p.maxLife * 0.35));
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rotation);
+        ctx.fillStyle = p.color;
+        if (p.shape === 'circle') {
+          ctx.beginPath();
+          ctx.arc(0, 0, p.size * 0.48, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (p.shape === 'ribbon') {
+          ctx.fillRect(-p.size * 0.85, -p.size * 0.22, p.size * 1.7, p.size * 0.44);
+        } else {
+          ctx.fillRect(-p.size * 0.5, -p.size * 0.4, p.size, p.size * 0.8);
+        }
+        ctx.restore();
+        next.push(p);
+      }
+      particlesRef.current = next;
+      if (next.length > 0) {
+        confettiRafRef.current = requestAnimationFrame(step);
+      } else {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        confettiRafRef.current = null;
+      }
+    };
+
+    if (confettiRafRef.current) cancelAnimationFrame(confettiRafRef.current);
+    confettiRafRef.current = requestAnimationFrame(step);
+  };
 
   const wheelSegments = getEffectiveWheelSegments();
   const lastTs = user.lastLuckySpinTs || 0;
@@ -69,6 +177,7 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
   const handleSpin = async () => {
     if (spinning || !canSpin) return;
     setSpinning(true);
+    setPointerBounce(false);
     setErrorMsg(null);
     setResultMessage(null);
     setRewardDetail(null);
@@ -91,23 +200,25 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
         0,
         wheelSegments.findIndex(s => s.id === res.segmentId),
       );
-      // Slice `idx` spans [idx*sliceDeg, (idx+1)*sliceDeg] clockwise from 12 o'clock.
-      // Rotating wheel clockwise by `targetAngle` brings slice center under top pointer when (targetAngle % 360) == 360 - centerAngle.
       const centerAngle = (idx + 0.5) * sliceDeg;
       const desiredMod = (360 - (centerAngle % 360) + 360) % 360;
       const currentMod = ((rotation % 360) + 360) % 360;
       const deltaMod = (desiredMod - currentMod + 360) % 360;
-      const jitter = (Math.random() - 0.5) * (sliceDeg * 0.45);
-      const nextRotation = rotation + 6 * 360 + deltaMod + jitter;
+      const jitter = (Math.random() - 0.5) * (sliceDeg * 0.42);
+      const nextRotation = rotation + 7 * 360 + deltaMod + jitter;
       setRotation(nextRotation);
 
+      // Subtle bounce pulse at wheel settle
+      window.setTimeout(() => setPointerBounce(true), 3300);
       window.setTimeout(() => {
         setSpinning(false);
+        setPointerBounce(false);
         if (res.user) onUpdateUser(res.user);
         setResultMessage(res.prizeLabel || 'Reward Claimed!');
         if (res.reward) setRewardDetail(res.reward);
         sound.victory();
-      }, 3600);
+        triggerConfetti();
+      }, 3950);
     } catch (err) {
       setSpinning(false);
       setErrorMsg(err instanceof Error ? err.message : 'Failed to spin wheel');
@@ -119,8 +230,14 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
       className={`fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 ${backdropClass}`}
       onClick={() => { if (!spinning) handleClose(); }}
     >
+      {/* Full-viewport physics confetti overlay */}
+      <canvas
+        ref={confettiCanvasRef}
+        className="fixed inset-0 w-screen h-screen pointer-events-none z-[65]"
+      />
+
       <div
-        className={`w-full max-w-md max-h-[94dvh] overflow-y-auto game-scroll rounded-3xl bg-slate-950 border-[3px] border-amber-400 p-5 sm:p-6 shadow-2xl text-white relative ${panelClass}`}
+        className={`w-full max-w-md max-h-[94dvh] overflow-y-auto game-scroll rounded-3xl bg-slate-950 border-[3px] border-amber-400 p-5 sm:p-6 shadow-2xl text-white relative z-10 ${panelClass}`}
         onClick={e => e.stopPropagation()}
       >
         <button
@@ -151,7 +268,7 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
         )}
 
         {resultMessage && (
-          <div className="mb-4 p-3 rounded-2xl bg-gradient-to-r from-amber-500/20 via-yellow-500/20 to-emerald-500/20 border border-amber-400 text-center space-y-2">
+          <div className="mb-4 p-3 rounded-2xl bg-gradient-to-r from-amber-500/20 via-yellow-500/20 to-emerald-500/20 border border-amber-400 text-center space-y-2 animate-modal-spring-in">
             <div className="text-sm font-extrabold text-amber-200">🎉 {resultMessage}</div>
             {rewardDetail && rewardDetail.pack > 0 && (() => {
               const pDef = getMysteryPackDef(rewardDetail.packId);
@@ -189,17 +306,30 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
 
         {/* WHEEL */}
         <div className="relative w-64 h-64 sm:w-72 sm:h-72 mx-auto my-3 flex items-center justify-center">
-          {/* Top Pointer */}
-          <div className="absolute -top-3.5 z-20 flex flex-col items-center">
+          {/* Top Pointer with tick wobble */}
+          <div
+            className="absolute -top-3.5 z-20 flex flex-col items-center origin-top transition-transform duration-150"
+            style={{
+              transform: spinning
+                ? pointerBounce
+                  ? 'rotate(-14deg) scale(1.12)'
+                  : 'rotate(-6deg)'
+                : 'rotate(0deg)',
+            }}
+          >
             <div className="w-0 h-0 border-l-[13px] border-l-transparent border-r-[13px] border-r-transparent border-t-[24px] border-t-amber-300 drop-shadow-[0_2px_6px_rgba(0,0,0,0.9)]" />
           </div>
 
           <div
-            className="w-full h-full rounded-full border-[5px] border-amber-400 shadow-[0_0_28px_rgba(251,191,36,0.35)] overflow-hidden relative"
+            className={`w-full h-full rounded-full border-[5px] border-amber-400 shadow-[0_0_28px_rgba(251,191,36,0.35)] overflow-hidden relative ${
+              pointerBounce ? 'scale-[1.03]' : 'scale-100'
+            }`}
             style={{
               background: conicGradient,
               transform: `rotate(${rotation}deg)`,
-              transition: spinning ? 'transform 3.5s cubic-bezier(0.14, 0.85, 0.22, 1)' : undefined,
+              transition: spinning
+                ? 'transform 3.9s cubic-bezier(0.11, 0.88, 0.14, 1.045)'
+                : 'transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1)',
             }}
           >
             {/* Divider lines + readable labels */}
@@ -228,7 +358,11 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
             })}
           </div>
 
-          <div className="absolute z-10 w-16 h-16 rounded-full bg-slate-950 border-[4px] border-amber-400 flex items-center justify-center shadow-2xl font-display font-extrabold text-amber-300 text-xs">
+          <div
+            className={`absolute z-10 w-16 h-16 rounded-full bg-slate-950 border-[4px] border-amber-400 flex items-center justify-center shadow-2xl font-display font-extrabold text-amber-300 text-xs transition-transform duration-200 ${
+              spinning ? 'scale-110 shadow-amber-400/50' : 'scale-100'
+            }`}
+          >
             {spinning ? 'GO!' : 'LUCKY'}
           </div>
         </div>
@@ -254,7 +388,7 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
           <button
             onClick={() => {
               sound.click();
-              onClose();
+              handleClose();
             }}
             className="w-full py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 font-display text-xs font-bold text-slate-300 cursor-pointer"
           >

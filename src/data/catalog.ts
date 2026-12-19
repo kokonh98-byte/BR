@@ -2,6 +2,7 @@ import type {
   AchievementDef,
   BgDef,
   CatalogSyncPayload,
+  CustomAvatarFrameDef,
   CustomCatalogEntry,
   ItemDef,
   ItemOffsetConfig,
@@ -11,6 +12,7 @@ import type {
   MysteryPackPoolConfig,
   OutfitCategory,
   PowerUpKey,
+  PrankEffectId,
   SkinDef,
   TradeItemRef,
   UserProfile,
@@ -614,6 +616,7 @@ let runtimeCustomPrices: Record<string, { price: number; currency: 'gold' | 'blu
 let runtimeWheelSegments: WheelSegmentDef[] | null = null;
 let runtimeMysteryPackPool: MysteryPackPoolConfig | null = null;
 let runtimeMysteryPacks: MysteryPackDef[] | null = null;
+let runtimeAvatarFrames: CustomAvatarFrameDef[] | null = null;
 let catalogVersion = 0;
 const catalogListeners = new Set<() => void>();
 
@@ -749,6 +752,10 @@ export function applyCatalogState(payload?: Partial<CatalogSyncPayload> | null) 
   runtimeMysteryPacks =
     Array.isArray(payload.mysteryPacks) && payload.mysteryPacks.length > 0
       ? payload.mysteryPacks
+      : null;
+  runtimeAvatarFrames =
+    Array.isArray(payload.avatarFrames) && payload.avatarFrames.length > 0
+      ? payload.avatarFrames
       : null;
   catalogVersion += 1;
   for (const fn of catalogListeners) {
@@ -1343,4 +1350,135 @@ export const DAILY_LEADERBOARD_REWARDS: Array<{
   { rank: 10, gold: 120, blue: 2, xp: 40 },
 ];
 
+export const DEFAULT_AVATAR_FRAMES: CustomAvatarFrameDef[] = [
+  {
+    id: 'classic',
+    name: 'Classic Steel',
+    desc: 'Clean dark slate border (Always owned)',
+    price: 0,
+    currency: 'gold',
+    rarity: 'normal',
+    borderColor: '#cbd5e1',
+    glowColor: 'rgba(15,23,42,0.6)',
+    badgeColor: '#475569',
+    ringClass: 'border-[3px] border-slate-300/70 ring-2 ring-slate-900/60',
+    badgeClass: 'bg-slate-600 text-white',
+  },
+  {
+    id: 'gold',
+    name: 'Royal Gold',
+    desc: 'Polished tournament gold trim',
+    price: 250,
+    currency: 'blue',
+    rarity: 'rare',
+    borderColor: '#fcd34d',
+    glowColor: 'rgba(251,191,36,0.55)',
+    badgeColor: '#fbbf24',
+    ringClass: 'border-[3px] border-amber-300 ring-2 ring-amber-500/60 shadow-[0_0_14px_rgba(251,191,36,0.55)]',
+    badgeClass: 'bg-amber-400 text-slate-950',
+  },
+  {
+    id: 'emerald',
+    name: 'Emerald Neon',
+    desc: 'Vivid emerald glow frame',
+    price: 200,
+    currency: 'blue',
+    rarity: 'rare',
+    borderColor: '#6ee7b7',
+    glowColor: 'rgba(16,185,129,0.55)',
+    badgeColor: '#34d399',
+    ringClass: 'border-[3px] border-emerald-300 ring-2 ring-emerald-500/60 shadow-[0_0_14px_rgba(16,185,129,0.55)]',
+    badgeClass: 'bg-emerald-400 text-slate-950',
+  },
+  {
+    id: 'crimson',
+    name: 'Crimson Champion',
+    desc: 'Fiery red competitive border',
+    price: 350,
+    currency: 'blue',
+    rarity: 'event',
+    borderColor: '#fb7185',
+    glowColor: 'rgba(244,63,94,0.55)',
+    badgeColor: '#f43f5e',
+    ringClass: 'border-[3px] border-rose-400 ring-2 ring-red-600/60 shadow-[0_0_14px_rgba(244,63,94,0.55)]',
+    badgeClass: 'bg-rose-500 text-white',
+  },
+  {
+    id: 'cyber',
+    name: 'Cyber Cyan',
+    desc: 'Electric neon sky halo',
+    price: 450,
+    currency: 'blue',
+    rarity: 'ultra',
+    borderColor: '#67e8f9',
+    glowColor: 'rgba(34,211,238,0.6)',
+    badgeColor: '#22d3ee',
+    ringClass: 'border-[3px] border-cyan-300 ring-2 ring-sky-500/65 shadow-[0_0_16px_rgba(34,211,238,0.6)]',
+    badgeClass: 'bg-cyan-400 text-slate-950',
+  },
+  {
+    id: 'royal',
+    name: 'Imperial Violet',
+    desc: 'Amethyst & gold prestige frame',
+    price: 600,
+    currency: 'blue',
+    rarity: 'ultra',
+    borderColor: '#f0abfc',
+    glowColor: 'rgba(192,132,252,0.6)',
+    badgeColor: '#a855f7',
+    ringClass: 'border-[3px] border-fuchsia-300 ring-2 ring-purple-500/70 shadow-[0_0_16px_rgba(192,132,252,0.6)]',
+    badgeClass: 'bg-purple-500 text-white',
+  },
+];
+
+export function getEffectiveAvatarFrames(): CustomAvatarFrameDef[] {
+  const map = new Map<string, CustomAvatarFrameDef>();
+  for (const f of DEFAULT_AVATAR_FRAMES) {
+    map.set(f.id, { ...f });
+  }
+  if (Array.isArray(runtimeAvatarFrames)) {
+    for (const f of runtimeAvatarFrames) {
+      if (!f || !f.id) continue;
+      const cleanId = String(f.id).trim().toLowerCase();
+      if (!cleanId) continue;
+      const base = map.get(cleanId);
+      map.set(cleanId, {
+        ...(base || {}),
+        ...f,
+        id: cleanId,
+      });
+    }
+  }
+  return [...map.values()];
+}
+
+export function getCatalogAvatarFrame(frameId?: string | null): CustomAvatarFrameDef {
+  const clean = String(frameId || 'classic').trim().toLowerCase();
+  const all = getEffectiveAvatarFrames();
+  return all.find(f => f.id === clean) || DEFAULT_AVATAR_FRAMES[0];
+}
+
+export function isUserFrameOwned(u: { ownedFrames?: string[]; avatarFrame?: string } | null | undefined, frameId: string): boolean {
+  const id = String(frameId || 'classic').toLowerCase();
+  if (id === 'classic') return true;
+  if (!u) return false;
+  if (u.avatarFrame && u.avatarFrame.toLowerCase() === id) return true;
+  return Array.isArray(u.ownedFrames) && u.ownedFrames.some(f => String(f).toLowerCase() === id);
+}
+
+export const PRANK_EFFECTS: Array<{
+  id: PrankEffectId;
+  name: string;
+  emoji: string;
+  color: string;
+  desc: string;
+}> = [
+  { id: 'slime', name: 'Toxic Slime Splatter', emoji: '🟢', color: '#4ade80', desc: 'Dripping neon green slime blobs across their screen!' },
+  { id: 'eggs', name: 'Egg Splat', emoji: '🥚', color: '#facc15', desc: 'Cracked raw eggs & dripping yolks thrown right on glass!' },
+  { id: 'paint', name: 'Neon Paint Splash', emoji: '🎨', color: '#ec4899', desc: 'Wild magenta, cyan & yellow paint splatter explosion!' },
+  { id: 'mud', name: 'Mud Smears', emoji: '🟤', color: '#92400e', desc: 'Thick muddy tire-track splatters & brown smears!' },
+  { id: 'confetti', name: 'Glitter Confetti Bomb', emoji: '🎉', color: '#a855f7', desc: 'Explosive glitter burst & fluttering chaos confetti!' },
+  { id: 'glitch', name: 'Inverted Glitch Shake', emoji: '📺', color: '#38bdf8', desc: 'Screen shake, inverted RGB flash & TV static interference!' },
+  { id: 'pie', name: 'Cream Pie to the Face', emoji: '🥧', color: '#fef3c7', desc: 'Splat! Whipped cream pie oozing down their viewport!' },
+];
 

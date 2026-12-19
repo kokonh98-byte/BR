@@ -43,7 +43,7 @@ import {
   type TradeItemRef,
   type UserProfile,
 } from '../types/game';
-import { drawRunnerCharacter } from '../utils/drawCharacter';
+import { drawDogCompanion, drawRunnerCharacter } from '../utils/drawCharacter';
 import { sound } from '../utils/sound';
 import { CharacterPreview, SkinThumb } from './CharacterPreview';
 import { ItemVisualTile } from './ItemVisualTile';
@@ -108,6 +108,40 @@ function groupStakeItems(items: TradeItemRef[]): Array<{ item: TradeItemRef; qty
     else map.set(key, { item: it, qty: 1 });
   }
   return [...map.values()];
+}
+
+function MiniGameCompanionPet({ dogId, excited }: { dogId: string; excited?: boolean }) {
+  const ref = useRef<HTMLCanvasElement | null>(null);
+  useEffect(() => {
+    const cv = ref.current;
+    if (!cv || !dogId || dogId === 'none') return;
+    const ctx = cv.getContext('2d');
+    if (!ctx) return;
+    let raf = 0;
+    let t = 0;
+    const loop = () => {
+      t += 1;
+      ctx.clearRect(0, 0, cv.width, cv.height);
+      drawDogCompanion(ctx, cv.width / 2 - 2, cv.height - 6, dogId, 0.92, t, excited, false, false);
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [dogId, excited]);
+
+  if (!dogId || dogId === 'none') return null;
+  const def = DOGS.find(d => d.id === dogId);
+  return (
+    <div
+      title={def ? `${def.name} is cheering you on!` : 'Companion Pet'}
+      className="flex items-center gap-1 pr-2 pl-1 py-0.5 rounded-full bg-slate-900/85 border border-emerald-400/40 shrink-0"
+    >
+      <canvas ref={ref} width={54} height={42} className="w-[46px] h-[34px] pointer-events-none" />
+      <span className="hidden md:inline text-[10px] font-bold text-emerald-300 leading-none">
+        {def?.name || 'Pet'}
+      </span>
+    </div>
+  );
 }
 
 export function MiniGamesRoom({
@@ -978,6 +1012,12 @@ export function MiniGamesRoom({
         </div>
 
         <div className="flex items-center gap-2 sm:gap-3">
+          {user.dog?.equipped && user.dog.equipped !== 'none' && (
+            <MiniGameCompanionPet
+              dogId={user.dog.equipped}
+              excited={Boolean(activeTable?.postMatchSummary?.winnerUsername === user.username)}
+            />
+          )}
           <div className="flex items-center gap-2 bg-slate-900/90 border border-amber-500/40 rounded-full px-3 py-1 font-num text-xs sm:text-sm font-extrabold">
             <span className="text-amber-300">🪙 {user.gold}</span>
             <span className="opacity-35">|</span>

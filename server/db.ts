@@ -34,11 +34,14 @@ import {
   CREW_EMBLEMS,
   DAILY_LEADERBOARD_REWARDS,
   DAILY_QUEST_POOL,
+  DEFAULT_AVATAR_FRAMES,
   DEFAULT_MYSTERY_PACK_POOL,
   DEFAULT_MYSTERY_PACKS,
   DOGS,
   getBgDef,
+  getCatalogAvatarFrame,
   getCrewBoostMeta,
+  getEffectiveAvatarFrames,
   getEffectiveBgs,
   getEffectiveItems,
   getEffectiveMysteryPackPool,
@@ -49,6 +52,7 @@ import {
   getMysteryPackDef,
   getSkinDef,
   isItemBlacklistedTrade,
+  isUserFrameOwned,
   ITEMS,
   MISSIONS,
   MYSTERY_PACK_CATEGORIES,
@@ -70,7 +74,9 @@ import {
   isStaffRank,
   isSuperStaffRank,
   type AdminAuditEntry,
+  type AdminChatLogEntry,
   type AdminCommandPermission,
+  type AutoGiveawayConfig,
   type AvatarFrameId,
   type BiddingAdminConfig,
   type BiddingBidEntry,
@@ -90,6 +96,7 @@ import {
   type CrewLeaderboardEntry,
   type CrewMemberEntry,
   type CrewRole,
+  type CustomAvatarFrameDef,
   type CustomCatalogEntry,
   type CustomLevelData,
   type CustomLevelItemKind,
@@ -176,6 +183,24 @@ export const MAX_DRUNK_LEVEL = 6;
 export const DAILY_BANK_INTEREST_RATE = 0.05;
 const BANK_DAY_MS = 24 * 60 * 60 * 1000;
 const VALID_AVATAR_FRAMES: AvatarFrameId[] = ['classic', 'gold', 'emerald', 'crimson', 'cyber', 'royal'];
+
+function isValidAvatarFrameId(frameId?: string | null): boolean {
+  const clean = String(frameId || '').trim().toLowerCase();
+  if (!clean) return false;
+  if (VALID_AVATAR_FRAMES.includes(clean)) return true;
+  return getEffectiveAvatarFrames().some(f => f.id === clean);
+}
+
+const DEFAULT_AUTO_GIVEAWAY_CONFIG: AutoGiveawayConfig = {
+  enabled: true,
+  intervalMinutes: 30,
+  minPlayers: 6, // strictly > 5 online players
+  durationSeconds: 90,
+  rewardMode: 'all',
+  rewardItems: [],
+  useBuiltInQuestions: true,
+  customQuestions: [],
+};
 
 interface PlayerReport {
   id: string;
@@ -427,6 +452,9 @@ interface DatabaseSchema {
   weeklyCycle: { cycleId: number; startedAt: number; endsAt: number };
   biddingState: BiddingRoomState;
   biddingConfig: BiddingAdminConfig;
+  autoGiveawayConfig: AutoGiveawayConfig;
+  chatLogs: AdminChatLogEntry[];
+  customAvatarFrames: CustomAvatarFrameDef[];
 }
 
 const WEEKLY_CYCLE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -577,6 +605,9 @@ let db: DatabaseSchema = {
   weeklyCycle: createDefaultWeeklyCycle(),
   biddingState: createInitialBiddingState(),
   biddingConfig: createDefaultBiddingConfig(),
+  autoGiveawayConfig: { ...DEFAULT_AUTO_GIVEAWAY_CONFIG, rewardItems: [], customQuestions: [] },
+  chatLogs: [],
+  customAvatarFrames: DEFAULT_AVATAR_FRAMES.map(f => ({ ...f })),
 };
 
 function syncCatalogRegistry() {
@@ -596,6 +627,10 @@ function syncCatalogRegistry() {
       Array.isArray(db.mysteryPacks) && db.mysteryPacks.length > 0
         ? db.mysteryPacks
         : DEFAULT_MYSTERY_PACKS,
+    avatarFrames:
+      Array.isArray(db.customAvatarFrames) && db.customAvatarFrames.length > 0
+        ? db.customAvatarFrames
+        : DEFAULT_AVATAR_FRAMES,
   });
 }
 
@@ -712,6 +747,9 @@ const KV_KEYS = [
   'weeklyCycle',
   'biddingState',
   'biddingConfig',
+  'autoGiveawayConfig',
+  'chatLogs',
+  'customAvatarFrames',
 ] as const;
 
 const streakMetaMap = new Map<string, StreakMetaRecord>();
@@ -1059,6 +1097,26 @@ function hydrateMemoryFromCloudRows(payload: {
     blacklistedTradeIds: Array.isArray(kvMap.get('blacklistedTradeIds'))
       ? Array.from(new Set((kvMap.get('blacklistedTradeIds') as string[]).map(x => String(x || '').trim()).filter(Boolean)))
       : [],
+    autoGiveawayConfig:
+      kvMap.get('autoGiveawayConfig') && typeof kvMap.get('autoGiveawayConfig') === 'object'
+        ? {
+            ...DEFAULT_AUTO_GIVEAWAY_CONFIG,
+            ...(kvMap.get('autoGiveawayConfig') as Partial<AutoGiveawayConfig>),
+            rewardItems: Array.isArray((kvMap.get('autoGiveawayConfig') as Partial<AutoGiveawayConfig>).rewardItems)
+              ? (kvMap.get('autoGiveawayConfig') as Partial<AutoGiveawayConfig>).rewardItems!
+              : [],
+            customQuestions: Array.isArray((kvMap.get('autoGiveawayConfig') as Partial<AutoGiveawayConfig>).customQuestions)
+              ? (kvMap.get('autoGiveawayConfig') as Partial<AutoGiveawayConfig>).customQuestions!
+              : [],
+          }
+        : { ...DEFAULT_AUTO_GIVEAWAY_CONFIG, rewardItems: [], customQuestions: [] },
+    chatLogs: Array.isArray(kvMap.get('chatLogs'))
+      ? (kvMap.get('chatLogs') as AdminChatLogEntry[]).slice(-500)
+      : [],
+    customAvatarFrames:
+      Array.isArray(kvMap.get('customAvatarFrames')) && (kvMap.get('customAvatarFrames') as CustomAvatarFrameDef[]).length > 0
+        ? (kvMap.get('customAvatarFrames') as CustomAvatarFrameDef[])
+        : DEFAULT_AVATAR_FRAMES.map(f => ({ ...f })),
     crews:
       kvMap.get('crews') && typeof kvMap.get('crews') === 'object'
         ? (kvMap.get('crews') as Record<string, RunCrew>)
@@ -1448,6 +1506,7 @@ function createUserRecord(
     hideInventory: false,
     bio: '',
     avatarFrame: 'classic',
+    ownedFrames: ['classic'],
     favoritePet: 'none',
     loginHistory: [],
     banned: false,
@@ -1734,7 +1793,10 @@ function ensureUserShape(u: StoredUser): StoredUser {
   computeEffectiveDrunkLevel(u);
   if (typeof u.hideInventory !== 'boolean') u.hideInventory = false;
   if (typeof u.bio !== 'string') u.bio = '';
-  if (!u.avatarFrame || !VALID_AVATAR_FRAMES.includes(u.avatarFrame)) u.avatarFrame = 'classic';
+  if (!u.avatarFrame || !isValidAvatarFrameId(u.avatarFrame)) u.avatarFrame = 'classic';
+  if (!Array.isArray(u.ownedFrames)) u.ownedFrames = ['classic'];
+  if (!u.ownedFrames.includes('classic')) u.ownedFrames.unshift('classic');
+  if (u.avatarFrame && !u.ownedFrames.includes(u.avatarFrame)) u.ownedFrames.push(u.avatarFrame);
   if (typeof u.favoritePet !== 'string') u.favoritePet = u.dog?.equipped && u.dog.equipped !== 'none' ? u.dog.equipped : 'none';
   if (!Array.isArray(u.loginHistory)) u.loginHistory = [];
   if (u.loginHistory.length > 10) u.loginHistory = u.loginHistory.slice(0, 10);
@@ -1781,6 +1843,7 @@ export function toPublicUser(u: StoredUser): UserProfile {
     lastLogin: u.lastLogin,
     bio: u.bio || '',
     avatarFrame: u.avatarFrame || 'classic',
+    ownedFrames: Array.isArray(u.ownedFrames) ? [...u.ownedFrames] : ['classic'],
     favoritePet: u.favoritePet || 'none',
     muted: u.muted,
     mutedUntil: u.mutedUntil || 0,
@@ -3994,8 +4057,13 @@ export const store = {
     if (!u) return { error: 'User not found' };
     ensureUserShape(u);
 
-    if (payload.avatarFrame !== undefined && !VALID_AVATAR_FRAMES.includes(payload.avatarFrame)) {
-      return { error: 'Invalid avatar frame selection' };
+    if (payload.avatarFrame !== undefined) {
+      if (!isValidAvatarFrameId(payload.avatarFrame)) {
+        return { error: 'Invalid avatar frame selection' };
+      }
+      if (!isUserFrameOwned(u, payload.avatarFrame)) {
+        return { error: 'You do not own this avatar frame yet. Purchase it in the Prem Shop!' };
+      }
     }
     const nextPetId = payload.favoritePet !== undefined ? String(payload.favoritePet || 'none') : undefined;
     if (nextPetId !== undefined && nextPetId !== 'none' && nextPetId !== '' && !u.dog.owned.includes(nextPetId)) {
@@ -6810,6 +6878,10 @@ export const store = {
         Array.isArray(db.mysteryPacks) && db.mysteryPacks.length > 0
           ? db.mysteryPacks
           : DEFAULT_MYSTERY_PACKS,
+      avatarFrames:
+        Array.isArray(db.customAvatarFrames) && db.customAvatarFrames.length > 0
+          ? db.customAvatarFrames
+          : DEFAULT_AVATAR_FRAMES,
     };
   },
 
@@ -7267,6 +7339,18 @@ export const store = {
         Array.isArray((data as Partial<DatabaseSchema>).mysteryPacks) && (data as Partial<DatabaseSchema>).mysteryPacks!.length > 0
           ? (data as Partial<DatabaseSchema>).mysteryPacks!
           : DEFAULT_MYSTERY_PACKS.map(p => ({ ...p, entries: [...p.entries] })),
+      autoGiveawayConfig: (data as Partial<DatabaseSchema>).autoGiveawayConfig || {
+        ...DEFAULT_AUTO_GIVEAWAY_CONFIG,
+        rewardItems: [],
+        customQuestions: [],
+      },
+      chatLogs: Array.isArray((data as Partial<DatabaseSchema>).chatLogs)
+        ? (data as Partial<DatabaseSchema>).chatLogs!.slice(-500)
+        : [],
+      customAvatarFrames:
+        Array.isArray((data as Partial<DatabaseSchema>).customAvatarFrames) && (data as Partial<DatabaseSchema>).customAvatarFrames!.length > 0
+          ? (data as Partial<DatabaseSchema>).customAvatarFrames!
+          : DEFAULT_AVATAR_FRAMES.map(f => ({ ...f })),
     };
     syncCatalogRegistry();
     save(true);
@@ -7925,7 +8009,11 @@ export const store = {
       );
     }
     if (patch.bio !== undefined) u.bio = String(patch.bio).slice(0, 180);
-    if (patch.avatarFrame && VALID_AVATAR_FRAMES.includes(patch.avatarFrame)) u.avatarFrame = patch.avatarFrame;
+    if (patch.avatarFrame && isValidAvatarFrameId(patch.avatarFrame)) {
+      u.avatarFrame = patch.avatarFrame;
+      if (!Array.isArray(u.ownedFrames)) u.ownedFrames = ['classic'];
+      if (!u.ownedFrames.includes(patch.avatarFrame)) u.ownedFrames.push(patch.avatarFrame);
+    }
     if (patch.favoritePet !== undefined) u.favoritePet = String(patch.favoritePet || 'none');
     if (typeof patch.hideInventory === 'boolean') u.hideInventory = patch.hideInventory;
     if (typeof patch.muted === 'boolean') u.muted = patch.muted;
@@ -8351,9 +8439,228 @@ export const store = {
       weeklyCycle: createDefaultWeeklyCycle(),
       biddingState: createInitialBiddingState(),
       biddingConfig: createDefaultBiddingConfig(),
+      autoGiveawayConfig: { ...DEFAULT_AUTO_GIVEAWAY_CONFIG, rewardItems: [], customQuestions: [] },
+      chatLogs: [],
+      customAvatarFrames: DEFAULT_AVATAR_FRAMES.map(f => ({ ...f })),
     };
     syncCatalogRegistry();
     save(true);
     return { success: true };
+  },
+
+  // ========== AVATAR FRAMES SHOP & ADMIN CRUD ==========
+  buyAvatarFrame(username: string, frameIdRaw: string) {
+    const ukey = (username || '').toLowerCase();
+    const u = db.users[ukey];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const frameId = String(frameIdRaw || '').trim().toLowerCase();
+    const frame = getEffectiveAvatarFrames().find(f => f.id === frameId);
+    if (!frame) return { error: 'Avatar frame not found' };
+    if (frame.notForSale && frame.id !== 'classic') return { error: 'This frame is not currently for sale' };
+    if (isUserFrameOwned(u, frame.id)) {
+      u.avatarFrame = frame.id;
+      save(true);
+      void syncSingleUserImmediate(ukey, u);
+      return { success: true, alreadyOwned: true, user: toPublicUser(u), frame };
+    }
+    const price = Math.max(0, Math.floor(Number(frame.price) || 0));
+    if (frame.currency === 'blue') {
+      if (u.blue < price) return { error: `Need ${price} Blue Coins (TC) to unlock ${frame.name}.` };
+      u.blue -= price;
+    } else {
+      if (u.gold < price) return { error: `Need ${price} Gold Coins to unlock ${frame.name}.` };
+      u.gold -= price;
+    }
+    if (!Array.isArray(u.ownedFrames)) u.ownedFrames = ['classic'];
+    if (!u.ownedFrames.includes(frame.id)) u.ownedFrames.push(frame.id);
+    u.avatarFrame = frame.id;
+    save(true);
+    void syncSingleUserImmediate(ukey, u);
+    return { success: true, user: toPublicUser(u), frame };
+  },
+
+  adminGetAvatarFrames(): CustomAvatarFrameDef[] {
+    return getEffectiveAvatarFrames();
+  },
+
+  adminSaveAvatarFrame(payload: Partial<CustomAvatarFrameDef>) {
+    const rawId = String(payload.id || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '_');
+    const name = String(payload.name || '').trim().slice(0, 40);
+    if (!rawId || rawId.length < 2) return { error: 'Frame ID must be at least 2 characters.' };
+    if (!name) return { error: 'Frame name is required.' };
+    const price = Math.max(0, Math.floor(Number(payload.price) || 0));
+    const currency: 'gold' | 'blue' = payload.currency === 'gold' ? 'gold' : 'blue';
+    const nextList = Array.isArray(db.customAvatarFrames) && db.customAvatarFrames.length > 0
+      ? db.customAvatarFrames.map(f => ({ ...f }))
+      : DEFAULT_AVATAR_FRAMES.map(f => ({ ...f }));
+    const cleanImg = String(payload.imageUrl || '').trim();
+    const safeImg = cleanImg && (cleanImg.startsWith('http://') || cleanImg.startsWith('https://') || cleanImg.startsWith('/'))
+      ? cleanImg
+      : undefined;
+    const def: CustomAvatarFrameDef = {
+      id: rawId,
+      name,
+      desc: String(payload.desc || '').trim().slice(0, 120) || 'Custom avatar frame',
+      price: rawId === 'classic' ? 0 : price,
+      currency,
+      rarity: (payload.rarity as Rarity) || 'rare',
+      borderColor: String(payload.borderColor || '#38bdf8').trim().slice(0, 32),
+      glowColor: String(payload.glowColor || 'rgba(56,189,248,0.55)').trim().slice(0, 64),
+      badgeColor: String(payload.badgeColor || '#0ea5e9').trim().slice(0, 32),
+      badgeText: String(payload.badgeText || '').trim().slice(0, 20) || undefined,
+      imageUrl: safeImg,
+      ringClass: payload.ringClass || getCatalogAvatarFrame(rawId)?.ringClass,
+      badgeClass: payload.badgeClass || getCatalogAvatarFrame(rawId)?.badgeClass,
+      notForSale: Boolean(payload.notForSale),
+    };
+    const idx = nextList.findIndex(f => f.id === rawId);
+    if (idx >= 0) nextList[idx] = def;
+    else nextList.push(def);
+    db.customAvatarFrames = nextList;
+    syncCatalogRegistry();
+    save(true);
+    return { success: true, frame: def, avatarFrames: getEffectiveAvatarFrames(), catalog: this.getCatalogSync() };
+  },
+
+  adminDeleteAvatarFrame(frameIdRaw: string) {
+    const id = String(frameIdRaw || '').trim().toLowerCase();
+    if (!id || id === 'classic') return { error: 'Classic frame cannot be deleted.' };
+    const nextList = (Array.isArray(db.customAvatarFrames) ? db.customAvatarFrames : DEFAULT_AVATAR_FRAMES).filter(
+      f => f.id !== id,
+    );
+    db.customAvatarFrames = nextList.length > 0 ? nextList : DEFAULT_AVATAR_FRAMES.map(f => ({ ...f }));
+    syncCatalogRegistry();
+    save(true);
+    return { success: true, avatarFrames: getEffectiveAvatarFrames(), catalog: this.getCatalogSync() };
+  },
+
+  // ========== AUTO-GIVEAWAY CONFIG ==========
+  getAutoGiveawayConfig(): AutoGiveawayConfig {
+    const cur = db.autoGiveawayConfig || DEFAULT_AUTO_GIVEAWAY_CONFIG;
+    return {
+      enabled: typeof cur.enabled === 'boolean' ? cur.enabled : true,
+      intervalMinutes: Math.max(5, Math.min(240, Math.floor(Number(cur.intervalMinutes) || 30))),
+      minPlayers: Math.max(1, Math.min(200, Math.floor(Number(cur.minPlayers) || 6))),
+      durationSeconds: Math.max(20, Math.min(300, Math.floor(Number(cur.durationSeconds) || 90))),
+      rewardMode: cur.rewardMode === 'custom' ? 'custom' : 'all',
+      rewardItems: Array.isArray(cur.rewardItems) ? cur.rewardItems : [],
+      useBuiltInQuestions: cur.useBuiltInQuestions !== false,
+      customQuestions: Array.isArray(cur.customQuestions) ? cur.customQuestions : [],
+    };
+  },
+
+  saveAutoGiveawayConfig(patch: Partial<AutoGiveawayConfig>) {
+    const current = this.getAutoGiveawayConfig();
+    const next: AutoGiveawayConfig = {
+      enabled: typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled,
+      intervalMinutes:
+        patch.intervalMinutes !== undefined
+          ? Math.max(5, Math.min(240, Math.floor(Number(patch.intervalMinutes) || 30)))
+          : current.intervalMinutes,
+      minPlayers:
+        patch.minPlayers !== undefined
+          ? Math.max(1, Math.min(200, Math.floor(Number(patch.minPlayers) || 6)))
+          : current.minPlayers,
+      durationSeconds:
+        patch.durationSeconds !== undefined
+          ? Math.max(20, Math.min(300, Math.floor(Number(patch.durationSeconds) || 90)))
+          : current.durationSeconds,
+      rewardMode: patch.rewardMode === 'custom' ? 'custom' : patch.rewardMode === 'all' ? 'all' : current.rewardMode,
+      rewardItems: Array.isArray(patch.rewardItems)
+        ? patch.rewardItems
+            .filter(i => i && i.kind && i.id && i.name)
+            .slice(0, 100)
+            .map(i => ({ kind: String(i.kind), id: String(i.id), name: String(i.name).slice(0, 60) }))
+        : current.rewardItems,
+      useBuiltInQuestions:
+        typeof patch.useBuiltInQuestions === 'boolean' ? patch.useBuiltInQuestions : current.useBuiltInQuestions,
+      customQuestions: Array.isArray(patch.customQuestions)
+        ? patch.customQuestions
+            .filter(q => q && String(q.prompt || '').trim() && Array.isArray(q.answers) && q.answers.length > 0)
+            .slice(0, 200)
+            .map(q => ({
+              id: String(q.id || `gq_${crypto.randomBytes(4).toString('hex')}`),
+              categoryLabel: String(q.categoryLabel || 'Trivia').trim().slice(0, 32),
+              prompt: String(q.prompt || '').trim().slice(0, 220),
+              hint: q.hint ? String(q.hint).trim().slice(0, 120) : undefined,
+              answers: q.answers.map(a => String(a || '').trim().slice(0, 60)).filter(Boolean).slice(0, 10),
+            }))
+            .filter(q => q.answers.length > 0)
+        : current.customQuestions,
+    };
+    db.autoGiveawayConfig = next;
+    save(true);
+    return { success: true, config: next };
+  },
+
+  // ========== PERSISTENT ADMIN CHAT LOGS ==========
+  recordChatLog(entry: {
+    room: string;
+    username: string;
+    rank?: UserRank;
+    text: string;
+    isSystem?: boolean;
+    isAdmin?: boolean;
+  }) {
+    if (!entry.text || !entry.text.trim()) return;
+    if (!Array.isArray(db.chatLogs)) db.chatLogs = [];
+    db.chatLogs.push({
+      id: `cl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      room: String(entry.room || 'global').slice(0, 48),
+      username: String(entry.username || 'System').slice(0, 32),
+      rank: entry.rank,
+      text: String(entry.text).slice(0, 320),
+      isSystem: Boolean(entry.isSystem),
+      isAdmin: Boolean(entry.isAdmin),
+      ts: Date.now(),
+    });
+    if (db.chatLogs.length > 500) {
+      db.chatLogs = db.chatLogs.slice(-500);
+    }
+    save();
+  },
+
+  getAdminChatLogs(opts?: { room?: string; search?: string; limit?: number }): AdminChatLogEntry[] {
+    const list = Array.isArray(db.chatLogs) ? db.chatLogs : [];
+    const room = String(opts?.room || '').trim().toLowerCase();
+    const search = String(opts?.search || '').trim().toLowerCase();
+    const limit = Math.max(10, Math.min(500, Math.floor(Number(opts?.limit) || 250)));
+    return list
+      .filter(e => {
+        if (room && room !== 'all' && !e.room.toLowerCase().includes(room)) return false;
+        if (search) {
+          const hay = `${e.username} ${e.text} ${e.room}`.toLowerCase();
+          if (!hay.includes(search)) return false;
+        }
+        return true;
+      })
+      .slice(-limit)
+      .reverse();
+  },
+
+  clearAdminChatLogs() {
+    db.chatLogs = [];
+    save(true);
+    return { success: true };
+  },
+
+  // ========== PRANK BLUE COIN CHARGE ==========
+  chargePrankBlueCoins(username: string, cost = 1000) {
+    const ukey = (username || '').toLowerCase();
+    const u = db.users[ukey];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    const amt = Math.max(1, Math.floor(cost));
+    if (u.blue < amt) {
+      return { error: `You need ${amt} Blue Coins (TC) to send a prank.` };
+    }
+    u.blue -= amt;
+    save(true);
+    void syncSingleUserImmediate(ukey, u);
+    return { success: true, user: toPublicUser(u) };
   },
 };

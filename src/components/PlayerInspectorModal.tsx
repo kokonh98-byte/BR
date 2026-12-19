@@ -9,6 +9,7 @@ import {
   MessageSquareOff,
   Shield,
   ShieldCheck,
+  Sparkles,
   Swords,
   Trophy,
   UserX,
@@ -142,6 +143,8 @@ export function PlayerInspectorModal({
   const [copiedId, setCopiedId] = useState(false);
   const [staffStatus, setStaffStatus] = useState('');
   const [staffBusy, setStaffBusy] = useState(false);
+  const [prankBusy, setPrankBusy] = useState<'bc' | 'stripe' | null>(null);
+  const [prankStatus, setPrankStatus] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -437,7 +440,113 @@ export function PlayerInspectorModal({
               {!isSelf && !profile.online && (
                 <div className="flex items-center justify-center gap-1.5 text-[11px] font-bold text-slate-400">
                   <Trophy className="w-3.5 h-3.5" />
-                  <span>Player is offline — battle invites are available when online.</span>
+                  <span>Player is offline — battle invites &amp; pranks are available when online.</span>
+                </div>
+              )}
+
+              {/* PRANK PLAYER ("ПАКОСТИ") */}
+              {!isSelf && profile.online && token && (
+                <div className="rounded-xl bg-gradient-to-r from-fuchsia-950/60 via-purple-950/60 to-slate-950/80 border border-fuchsia-400/50 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[11px] font-display font-extrabold text-fuchsia-300 uppercase tracking-wider">
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Prank {profile.username}</span>
+                    </div>
+                    <span className="text-[10px] font-bold text-slate-300">Random screen mess!</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={prankBusy !== null}
+                      onClick={async () => {
+                        sound.click();
+                        setPrankBusy('bc');
+                        setPrankStatus(null);
+                        try {
+                          const res = await apiFetch<{ prank?: { effectName?: string } }>('/api/prank/send', {
+                            method: 'POST',
+                            token,
+                            body: { targetUsername: profile.username },
+                          });
+                          sound.buy();
+                          setPrankStatus({
+                            kind: 'ok',
+                            text: `Sent ${res.prank?.effectName || 'a prank'} to ${profile.username}!`,
+                          });
+                        } catch (err) {
+                          sound.errorBuzz();
+                          setPrankStatus({
+                            kind: 'err',
+                            text: err instanceof Error ? err.message : 'Failed to send prank.',
+                          });
+                        } finally {
+                          setPrankBusy(null);
+                        }
+                      }}
+                      className="arcade-btn py-2 px-2.5 rounded-xl bg-gradient-to-b from-sky-400 to-blue-600 border border-slate-950 text-white font-display text-[11px] font-extrabold cursor-pointer disabled:opacity-50"
+                    >
+                      {prankBusy === 'bc' ? 'Sending...' : '💎 1,000 BC Prank'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={prankBusy !== null}
+                      onClick={async () => {
+                        sound.click();
+                        setPrankBusy('stripe');
+                        setPrankStatus(null);
+                        try {
+                          const sess = await apiFetch<{
+                            sessionId: string;
+                            checkoutUrl?: string;
+                            isDemo?: boolean;
+                          }>('/api/prank/stripe-session', {
+                            method: 'POST',
+                            token,
+                            body: { targetUsername: profile.username },
+                          });
+                          if (sess.isDemo || !sess.checkoutUrl) {
+                            const v = await apiFetch<{ prank?: { effectName?: string } }>(
+                              '/api/prank/verify-stripe',
+                              {
+                                method: 'POST',
+                                token,
+                                body: { sessionId: sess.sessionId },
+                              },
+                            );
+                            sound.victory();
+                            setPrankStatus({
+                              kind: 'ok',
+                              text: `Test Stripe prank sent: ${v.prank?.effectName || 'Surprise'}!`,
+                            });
+                          } else {
+                            window.location.href = sess.checkoutUrl;
+                          }
+                        } catch (err) {
+                          sound.errorBuzz();
+                          setPrankStatus({
+                            kind: 'err',
+                            text: err instanceof Error ? err.message : 'Stripe prank failed.',
+                          });
+                        } finally {
+                          setPrankBusy(null);
+                        }
+                      }}
+                      className="arcade-btn py-2 px-2.5 rounded-xl bg-gradient-to-b from-fuchsia-500 to-purple-700 border border-slate-950 text-white font-display text-[11px] font-extrabold cursor-pointer disabled:opacity-50"
+                    >
+                      {prankBusy === 'stripe' ? 'Starting...' : '💳 $1.00 USD Prank'}
+                    </button>
+                  </div>
+                  {prankStatus && (
+                    <div
+                      className={`text-[10px] font-bold px-2 py-1 rounded-lg ${
+                        prankStatus.kind === 'ok'
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
+                          : 'bg-rose-500/20 text-rose-300 border border-rose-400/40'
+                      }`}
+                    >
+                      {prankStatus.text}
+                    </div>
+                  )}
                 </div>
               )}
 

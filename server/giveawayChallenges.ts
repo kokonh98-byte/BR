@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { GiveawayChallengePayload } from '../src/types/game.ts';
+import type { AutoGiveawayQuestion, GiveawayChallengePayload } from '../src/types/game.ts';
 
 export interface ServerGiveawayChallenge extends GiveawayChallengePayload {
   acceptedAnswers: string[];
@@ -299,11 +299,35 @@ export function createServerGiveawayChallenge(params: {
   item: { kind: string; id: string; name: string };
   createdBy: string;
   durationMs?: number;
+  customQuestions?: AutoGiveawayQuestion[];
+  useBuiltInQuestions?: boolean;
 }): ServerGiveawayChallenge {
-  const useMath = Math.random() < 0.5;
   const now = Date.now();
   const duration = Math.max(20_000, params.durationMs || 90_000);
+  const customPool = (params.customQuestions || []).filter(
+    q => q && q.prompt?.trim() && Array.isArray(q.answers) && q.answers.some(a => String(a || '').trim()),
+  );
+  const allowBuiltIn = params.useBuiltInQuestions !== false || customPool.length === 0;
 
+  if (customPool.length > 0 && (!allowBuiltIn || Math.random() < 0.6)) {
+    const pick = customPool[Math.floor(Math.random() * customPool.length)];
+    return {
+      id: `gc_${crypto.randomBytes(5).toString('hex')}`,
+      roomKey: params.roomKey,
+      roomLabel: params.roomLabel,
+      category: 'english',
+      categoryLabel: pick.categoryLabel?.trim() || 'Trivia Challenge',
+      prompt: pick.prompt.trim(),
+      hint: pick.hint?.trim() || undefined,
+      item: params.item,
+      createdBy: params.createdBy,
+      createdAt: now,
+      expiresAt: now + duration,
+      acceptedAnswers: pick.answers.map(normalizeChallengeAnswer).filter(Boolean),
+    };
+  }
+
+  const useMath = Math.random() < 0.5;
   if (useMath) {
     const math = buildMathChallenge();
     return {

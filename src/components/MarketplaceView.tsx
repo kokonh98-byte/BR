@@ -8,6 +8,7 @@ import {
   MessageSquareOff,
   Minus,
   Plus,
+  Search,
   Send,
   Shield,
   Unlock,
@@ -173,7 +174,12 @@ export function MarketplaceView({
   const [catRev, setCatRev] = useState(0);
 
   const [traders, setTraders] = useState<MarketplaceTrader[]>([]);
+  const [traderSearch, setTraderSearch] = useState('');
   const [offers, setOffers] = useState<MarketplaceOffer[]>([]);
+  const [hoveredOffer, setHoveredOffer] = useState<{
+    offer: MarketplaceOffer;
+    rect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+  } | null>(null);
   const [chatLog, setChatLog] = useState<MarketplaceChatMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [toast, setToast] = useState('');
@@ -350,6 +356,26 @@ export function MarketplaceView({
     () => offers.filter(o => enabledCats[o.category] !== false),
     [offers, enabledCats],
   );
+  const filteredTraders = useMemo(() => {
+    const q = traderSearch.trim().toLowerCase();
+    if (!q) return traders;
+    return traders.filter(tr => tr.username.toLowerCase().includes(q));
+  }, [traders, traderSearch]);
+
+  const activeDealCount = useMemo(
+    () => offers.filter(o => Boolean(o.buyerUsername)).length,
+    [offers],
+  );
+
+  // Clear tooltip if offer list updates and hovered offer disappeared
+  useEffect(() => {
+    if (!hoveredOffer) return;
+    const latest = offers.find(o => o.offerId === hoveredOffer.offer.offerId);
+    if (!latest) setHoveredOffer(null);
+    else if (latest !== hoveredOffer.offer) {
+      setHoveredOffer(prev => (prev ? { ...prev, offer: latest } : null));
+    }
+  }, [offers, hoveredOffer]);
 
   const isMaker = activeOffer?.makerUsername === user.username;
   const isBuyer = activeOffer?.buyerUsername === user.username;
@@ -369,47 +395,49 @@ export function MarketplaceView({
   }
 
   return (
-    <div className="relative w-screen h-dvh overflow-y-auto md:overflow-hidden overflow-x-hidden flex flex-col select-none game-scroll">
-      <canvas ref={bgRef} className="fixed inset-0 w-full h-full pointer-events-none" />
-      <div className="fixed inset-0 bg-slate-950/35 backdrop-blur-[2px] pointer-events-none" />
+    <div className="relative w-screen h-dvh overflow-y-auto md:overflow-hidden overflow-x-hidden flex flex-col select-none game-scroll bg-gradient-to-b from-[#ffae00] via-[#f79500] to-[#d97706]">
+      <canvas ref={bgRef} className="fixed inset-0 w-full h-full pointer-events-none opacity-[0.06]" />
 
-      <div className="relative z-10 w-full max-w-6xl mx-auto flex-1 md:h-full flex flex-col p-2 sm:p-4 [@media(max-height:500px)]:p-2 gap-2">
-        {/* TOP HEADER (Matching image_88c3acb8.png) */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-baseline gap-2 sm:gap-3">
-            <h1 className="font-display text-xl sm:text-3xl lg:text-4xl font-black tracking-tight text-white text-outline-lg">
+      <div className="relative z-10 w-full max-w-[1220px] mx-auto flex-1 md:h-full flex flex-col p-2 sm:p-3 [@media(max-height:500px)]:p-1.5 gap-1.5">
+        {/* TOP WARM AMBER HEADER */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1 pt-0.5 pb-1">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-5">
+            <h1 className="font-display text-2xl sm:text-4xl lg:text-[42px] font-black tracking-tight text-[#1c1306] leading-none drop-shadow-[0_2px_0_rgba(255,220,120,0.45)]">
               MARKETPLACE
             </h1>
-            <div className="flex items-center gap-1.5 flex-wrap">
-              {isStaffRank(user.rank) ? (
-                SECTORS.map(sec => (
-                  <button
-                    key={sec.id}
-                    onClick={() => {
-                      sound.click();
-                      if (sec.id !== sectorId) onSwitchSector(sec.id);
-                    }}
-                    className={`px-2 sm:px-2.5 py-0.5 rounded-lg text-xs sm:text-sm font-display font-bold cursor-pointer transition-colors ${
-                      sec.id === sectorId
-                        ? 'bg-slate-950/80 text-amber-400 border border-amber-400/70'
-                        : 'bg-slate-950/45 text-white/80 hover:text-white border border-white/20'
-                    }`}
-                  >
-                    {sec.label}
-                  </button>
-                ))
-              ) : (
-                <span className="px-2.5 py-0.5 rounded-lg text-xs sm:text-sm font-display font-bold bg-slate-950/80 text-amber-400 border border-amber-400/70">
-                  {SECTORS.find(s => s.id === sectorId)?.label || sectorId}
-                </span>
-              )}
-              <span className="hidden lg:inline text-xs sm:text-sm font-bold text-slate-950 bg-white/75 px-2 py-0.5 rounded-md">
-                (unlimited deals)
+
+            <div className="flex flex-col items-start sm:items-center leading-tight">
+              <span className="font-display text-sm sm:text-xl font-extrabold text-[#1c1306] tracking-tight">
+                ({activeDealCount} {activeDealCount === 1 ? 'deal' : 'deals'} · {offers.length} open)
               </span>
+              <div className="flex items-center gap-1 flex-wrap mt-0.5">
+                {isStaffRank(user.rank) ? (
+                  SECTORS.map(sec => (
+                    <button
+                      key={sec.id}
+                      onClick={() => {
+                        sound.click();
+                        if (sec.id !== sectorId) onSwitchSector(sec.id);
+                      }}
+                      className={`px-2 py-0.5 rounded text-[11px] font-display font-bold cursor-pointer transition-colors border ${
+                        sec.id === sectorId
+                          ? 'bg-[#3f2c07] text-amber-300 border-[#241904]'
+                          : 'bg-[#7d4e06]/45 text-[#1c1306] hover:bg-[#5e3904]/60 border-[#5b3b09]/40'
+                      }`}
+                    >
+                      {sec.label}
+                    </button>
+                  ))
+                ) : (
+                  <span className="text-xs sm:text-sm font-bold text-[#3f2c07]">
+                    {SECTORS.find(s => s.id === sectorId)?.label || sectorId}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2">
             <button
               type="button"
               disabled={privacyBusy || !token}
@@ -432,17 +460,17 @@ export function MarketplaceView({
                 }
               }}
               title="Toggle hiding your inventory & coins from player inspection"
-              className={`arcade-btn h-8 sm:h-10 px-2.5 sm:px-3 rounded-xl border font-display text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-lg backdrop-blur-md ${
+              className={`arcade-btn h-8 sm:h-10 px-2.5 sm:px-3 rounded-lg border-2 font-display text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-md ${
                 user.hideInventory
-                  ? 'bg-amber-400 border-amber-200/60 text-slate-950'
-                  : 'bg-slate-900/80 border-white/20 text-slate-200 hover:bg-slate-800/90'
+                  ? 'bg-[#3d2a08] border-[#facc15] text-amber-300'
+                  : 'bg-[#4f380b]/90 border-[#2f2106] text-amber-100 hover:bg-[#3e2b08]'
               }`}
             >
               {user.hideInventory ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5 text-emerald-400" />}
               <span className="hidden sm:inline">{user.hideInventory ? 'Inv Locked' : 'Hide Inv'}</span>
             </button>
 
-            <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-950/80 backdrop-blur-md border border-white/15 text-xs font-num font-bold text-white shadow-lg">
+            <div className="flex items-center gap-2 px-2.5 sm:px-3 h-8 sm:h-10 rounded-lg bg-[#2e2006]/90 border-2 border-[#6e4f0e] text-xs font-num font-bold text-white shadow-md">
               <span className="text-amber-300">🪙 {user.gold}</span>
               <span className="text-sky-300">💎 {user.blue}</span>
             </div>
@@ -452,414 +480,601 @@ export function MarketplaceView({
                 sound.click();
                 onLeave();
               }}
-              className="arcade-btn h-8 sm:h-10 px-3 sm:px-4 rounded-xl bg-gradient-to-b from-emerald-400 to-emerald-600 border border-white/25 text-white font-display text-xs sm:text-base font-bold shadow-lg cursor-pointer whitespace-nowrap"
+              className="arcade-btn h-8 sm:h-10 px-3 sm:px-5 rounded-lg bg-gradient-to-b from-[#22ee00] via-[#11d400] to-[#00a800] border-2 border-[#0c7a00] text-white font-display text-xs sm:text-base font-extrabold shadow-[0_3px_0_#095900,0_6px_12px_rgba(0,0,0,0.3)] cursor-pointer whitespace-nowrap drop-shadow-[0_1px_1px_rgba(0,0,0,0.5)]"
             >
               &lt; Back To Menu
             </button>
           </div>
         </div>
 
-        {/* MIDDLE AREA: LEFT OFFERS + RIGHT ONLINE TRADERS */}
-        <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12 gap-2.5">
-          {/* LEFT: OFFERS + FILTER BAR */}
-          <div className="md:col-span-8 lg:col-span-9 flex flex-col min-h-[200px] md:min-h-0 rounded-2xl overflow-hidden border border-white/15 bg-slate-950/75 backdrop-blur-md shadow-2xl">
-            <div className="bg-slate-950/85 border-b border-white/10 px-3.5 py-2 flex items-center justify-between gap-2">
-              <span className="font-display text-xs sm:text-base font-extrabold tracking-wide text-white uppercase">
-                OFFERS ({offers.length})
-              </span>
-              <span className="text-[10px] sm:text-[11px] font-bold text-amber-300/90 truncate">
-                {myActiveOffer ? 'Your offer is live — click any player to inspect outfit' : 'Click any offer to negotiate or click a player to inspect outfit'}
-              </span>
-            </div>
-
-            {/* Dark Glass Offers Grid */}
-            <div className="relative flex-1 min-h-[150px] md:min-h-0 overflow-y-auto game-scroll bg-gradient-to-b from-slate-900/55 via-slate-950/60 to-slate-950/80 p-2.5 sm:p-3 space-y-2.5">
-
-              {visibleOffers.length === 0 ? (
-                <div className="h-full min-h-[140px] flex flex-col items-center justify-center text-center py-6 text-slate-300">
-                  <p className="font-display text-lg font-bold text-white">No active offers match your filters.</p>
-                  <p className="text-xs text-slate-400 mt-1">
-                    Click &ldquo;Make Offer&rdquo; below to list an item from your inventory!
-                  </p>
+        {/* MAIN OLIVE-BROWN OUTER FRAME */}
+        <div className="flex-1 min-h-0 flex flex-col gap-2.5 rounded-2xl bg-[#48360b] border-[3px] border-[#614a10] p-2.5 sm:p-3 shadow-[0_10px_28px_rgba(0,0,0,0.45),inset_0_2px_0_rgba(255,214,102,0.18)]">
+          {/* MIDDLE AREA: LEFT OFFERS + RIGHT TRADERS ONLINE */}
+          <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12 gap-2.5 sm:gap-3">
+            {/* LEFT: MAHOGANY OFFERS BOARD + FILTER BAR */}
+            <div className="md:col-span-8 lg:col-span-9 flex flex-col min-h-[210px] md:min-h-0 gap-2">
+              <div className="flex-1 min-h-[160px] md:min-h-0 flex flex-col rounded-xl overflow-hidden bg-gradient-to-b from-[#5d260c] via-[#53210a] to-[#431907] border-2 border-[#361406] shadow-[inset_0_3px_10px_rgba(0,0,0,0.5)]">
+                <div className="px-3.5 pt-2 pb-1.5 flex items-center justify-between gap-2 border-b border-black/30 bg-black/15">
+                  <span className="font-display text-sm sm:text-lg font-black tracking-wide text-white uppercase drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
+                    OFFERS
+                  </span>
+                  <span className="text-[10px] sm:text-xs font-bold text-amber-200/90 truncate">
+                    {myActiveOffer
+                      ? 'Your offer is live — hover any tile for details or click to manage'
+                      : 'Hover any tile for details & coins · Click to negotiate'}
+                  </span>
                 </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                  {visibleOffers.map(offer => {
-                    const catStyle = CATEGORIES.find(c => c.id === offer.category) || CATEGORIES[0];
-                    const mine = offer.makerUsername === user.username;
-                    const busyWithOther = Boolean(offer.buyerUsername && offer.buyerUsername !== user.username);
-                    const makerQty = offer.makerItems?.length || 1;
-                    return (
-                      <div
-                        key={offer.offerId}
-                        className={`rounded-2xl border-2 p-3 flex flex-col justify-between gap-2 text-white shadow-lg backdrop-blur-sm transition-all hover:-translate-y-0.5 ${
-                          getRarityTileBorder(getItemRarity(offer.makerItem))
-                        } ${mine ? 'ring-2 ring-amber-300/70' : ''}`}
-                      >
-                        <div className="relative z-10 flex items-start gap-2 min-w-0">
+
+                {/* Compact Glossy Offer Tiles Grid */}
+                <div
+                  className="relative flex-1 min-h-0 overflow-y-auto game-scroll p-2.5 sm:p-3"
+                  onScroll={() => {
+                    if (hoveredOffer) setHoveredOffer(null);
+                  }}
+                >
+                  {visibleOffers.length === 0 ? (
+                    <div className="h-full min-h-[140px] flex flex-col items-center justify-center text-center py-6 text-amber-100/90">
+                      <p className="font-display text-lg font-bold text-white drop-shadow">
+                        No active offers match your filters.
+                      </p>
+                      <p className="text-xs text-amber-200/75 mt-1">
+                        Click &ldquo;Make Offer&rdquo; below to list an item from your inventory!
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+                      {visibleOffers.map(offer => {
+                        const rarity = getItemRarity(offer.makerItem);
+                        const rarityMeta = getRarityMeta(rarity);
+                        const mine = offer.makerUsername === user.username;
+                        const busyWithOther = Boolean(offer.buyerUsername && offer.buyerUsername !== user.username);
+                        const makerQty = offer.makerItems?.length || 1;
+                        return (
                           <div
-                            className={`relative w-11 h-11 rounded-2xl border-2 flex items-center justify-center shrink-0 ${getRarityTileBorder(
-                              getItemRarity(offer.makerItem),
-                            )}`}
+                            key={offer.offerId}
+                            role="button"
+                            tabIndex={0}
+                            onMouseEnter={e => {
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setHoveredOffer({
+                                offer,
+                                rect: {
+                                  left: rect.left,
+                                  top: rect.top,
+                                  right: rect.right,
+                                  bottom: rect.bottom,
+                                  width: rect.width,
+                                  height: rect.height,
+                                },
+                              });
+                            }}
+                            onMouseLeave={() => {
+                              setHoveredOffer(cur => (cur?.offer.offerId === offer.offerId ? null : cur));
+                            }}
+                            onFocus={e => {
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setHoveredOffer({
+                                offer,
+                                rect: {
+                                  left: rect.left,
+                                  top: rect.top,
+                                  right: rect.right,
+                                  bottom: rect.bottom,
+                                  width: rect.width,
+                                  height: rect.height,
+                                },
+                              });
+                            }}
+                            onBlur={() => {
+                              setHoveredOffer(cur => (cur?.offer.offerId === offer.offerId ? null : cur));
+                            }}
+                            onClick={() => {
+                              sound.click();
+                              if (busyWithOther && !isStaffRank(user.rank)) {
+                                notify(`Offer is busy — ${offer.makerUsername} is negotiating with ${offer.buyerUsername}.`);
+                                return;
+                              }
+                              if (busyWithOther && isStaffRank(user.rank)) {
+                                socket?.emit('admin:spectate_offer', { offerId: offer.offerId });
+                                return;
+                              }
+                              setHoveredOffer(null);
+                              socket?.emit('market:enter_offer', { offerId: offer.offerId });
+                            }}
+                            onKeyDown={e => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.currentTarget.click();
+                              }
+                            }}
+                            className={`group relative h-[60px] rounded-xl overflow-hidden flex items-center gap-2 px-2 bg-gradient-to-b from-[#2f2f2f] via-[#111111] to-[#050505] border text-white shadow-[0_3px_8px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.22)] transition-all select-none outline-none focus-visible:ring-2 focus-visible:ring-amber-300 ${
+                              mine
+                                ? 'border-amber-300 ring-2 ring-amber-400/75 cursor-pointer hover:brightness-110 hover:-translate-y-0.5'
+                                : busyWithOther
+                                  ? 'border-red-900/80 cursor-pointer'
+                                  : 'border-white/15 cursor-pointer hover:border-amber-300/60 hover:brightness-110 hover:-translate-y-0.5'
+                            }`}
                           >
-                            <ItemBadgeIcon item={offer.makerItem} size={32} />
-                            {makerQty > 1 && (
-                              <span className="absolute -bottom-1 -right-1 px-1 rounded bg-emerald-500 text-slate-950 font-num text-[9px] font-black border border-slate-950">
-                                ×{makerQty}
-                              </span>
-                            )}
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center justify-between gap-1">
-                              <span
-                                className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase tracking-wide ${catStyle.tagBg}`}
-                              >
-                                {offer.category}
-                              </span>
-                              {offer.buyerUsername ? (
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold border truncate max-w-[105px] ${
-                                    offer.buyerLocked
-                                      ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                                      : 'bg-sky-500/20 border-sky-400 text-sky-300'
-                                  }`}
-                                >
-                                  {offer.buyerLocked ? `🔒 ${offer.buyerUsername}` : `With ${offer.buyerUsername}`}
-                                </span>
-                              ) : (
-                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[9px] font-bold">
-                                  {mine ? 'Your Offer' : 'Open'}
+                            {/* Glossy top sheen */}
+                            <div className="absolute inset-x-0 top-0 h-[44%] bg-gradient-to-b from-white/14 to-transparent pointer-events-none" />
+
+                            {/* Item Icon in Crisp Rarity Square */}
+                            <div
+                              className={`relative z-10 w-[44px] h-[44px] rounded-lg border-2 bg-[#0b0b0c] flex items-center justify-center shrink-0 ${
+                                rarityMeta.borderClass
+                              } ${busyWithOther ? 'opacity-50 grayscale-[35%]' : ''}`}
+                            >
+                              <ItemBadgeIcon item={offer.makerItem} size={36} />
+                              {makerQty > 1 && (
+                                <span className="absolute -bottom-1 -right-1 px-1 rounded bg-emerald-500 text-slate-950 font-num text-[9px] font-black border border-black leading-tight">
+                                  ×{makerQty}
                                 </span>
                               )}
                             </div>
-                            <div className="font-display font-bold text-xs sm:text-sm text-amber-200 truncate mt-0.5">
-                              {offer.makerItem.name}{makerQty > 1 ? ` ×${makerQty}` : ''}
+
+                            {/* Maker Username & Subtle Indicator */}
+                            <div className={`relative z-10 min-w-0 flex-1 pr-1 ${busyWithOther ? 'opacity-45' : ''}`}>
+                              <div className="font-display font-bold text-xs sm:text-[13px] text-white truncate leading-tight">
+                                {offer.makerUsername}
+                              </div>
+                              <div className="flex items-center gap-1 mt-0.5 min-w-0">
+                                <span className="text-[10px] text-slate-300/85 truncate leading-none">
+                                  {offer.makerGold > 0 || offer.makerBlue > 0 ? (
+                                    <span className="font-num font-bold text-amber-300">
+                                      {offer.makerGold > 0 ? `+${offer.makerGold}🪙 ` : ''}
+                                      {offer.makerBlue > 0 ? `+${offer.makerBlue}💎` : ''}
+                                    </span>
+                                  ) : (
+                                    <span className={`font-semibold ${rarityMeta.textClass}`}>{offer.category}</span>
+                                  )}
+                                </span>
+                                {mine && (
+                                  <span className="px-1 rounded bg-amber-400 text-slate-950 text-[8px] font-black leading-tight shrink-0">
+                                    {offer.buyerUsername ? 'LIVE' : 'YOU'}
+                                  </span>
+                                )}
+                              </div>
                             </div>
-                            <div className="flex items-center gap-1 text-[10px] text-slate-300 mt-0.5 flex-wrap">
+
+                            {/* Staff Spectate Eye Button */}
+                            {isStaffRank(user.rank) && !mine && (
                               <button
                                 type="button"
-                                onClick={() => {
+                                onClick={e => {
+                                  e.stopPropagation();
                                   sound.click();
-                                  setInspectTarget(offer.makerUsername);
+                                  setHoveredOffer(null);
+                                  socket?.emit('admin:spectate_offer', { offerId: offer.offerId });
                                 }}
-                                title={`Inspect ${offer.makerUsername}`}
-                                className="inline-flex items-center gap-1 hover:underline cursor-pointer"
+                                title="Admin Spectate & Chat"
+                                className="absolute top-1 right-1 z-30 w-5 h-5 rounded bg-purple-700/90 hover:bg-purple-500 border border-purple-300/50 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
                               >
-                                <SkinThumb skinId={offer.makerSkin} size={14} />
-                                <StaffRankBadge rank={offer.makerRank} compact />
-                                <span className="font-bold text-sky-300 truncate max-w-[90px]">{offer.makerUsername}</span>
+                                <Eye className="w-3 h-3" />
                               </button>
-                              {offer.makerGold > 0 && (
-                                <span className="font-num font-bold text-amber-300">+{offer.makerGold}🪙</span>
-                              )}
-                              {offer.makerBlue > 0 && (
-                                <span className="font-num font-bold text-sky-300">+{offer.makerBlue}💎</span>
-                              )}
-                            </div>
-                            {offer.note && (
-                              <div className="text-[10px] text-slate-400 italic truncate mt-0.5">
-                                &ldquo;{offer.note}&rdquo;
-                              </div>
+                            )}
+
+                            {/* Bold Red X Overlay When Busy / Negotiating */}
+                            {busyWithOther && (
+                              <svg
+                                viewBox="0 0 100 60"
+                                preserveAspectRatio="none"
+                                className="absolute inset-0 w-full h-full pointer-events-none z-20 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]"
+                              >
+                                <line
+                                  x1="12"
+                                  y1="8"
+                                  x2="88"
+                                  y2="52"
+                                  stroke="#ef4444"
+                                  strokeWidth="7"
+                                  strokeLinecap="round"
+                                />
+                                <line
+                                  x1="88"
+                                  y1="8"
+                                  x2="12"
+                                  y2="52"
+                                  stroke="#ef4444"
+                                  strokeWidth="7"
+                                  strokeLinecap="round"
+                                />
+                              </svg>
                             )}
                           </div>
-                        </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
 
-                        <div className="flex items-center gap-1.5 pt-1.5 border-t border-white/10">
-                          {mine ? (
-                            <>
-                              <button
-                                onClick={() => {
-                                  sound.click();
-                                  socket?.emit('market:enter_offer', { offerId: offer.offerId });
-                                }}
-                                className="flex-1 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-display text-[11px] font-extrabold cursor-pointer"
-                              >
-                                Manage
-                              </button>
-                              <button
-                                onClick={() => {
-                                  sound.click();
-                                  socket?.emit('market:cancel_offer', { offerId: offer.offerId });
-                                }}
-                                className="px-2.5 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-600 text-white text-[11px] font-bold cursor-pointer"
-                              >
-                                Close
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                disabled={busyWithOther}
-                                onClick={() => {
-                                  sound.click();
-                                  socket?.emit('market:enter_offer', { offerId: offer.offerId });
-                                }}
-                                className={`flex-1 py-1.5 rounded-xl font-display text-[11px] font-extrabold ${
-                                  busyWithOther
-                                    ? 'bg-slate-700 text-slate-400 cursor-not-allowed'
-                                    : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 cursor-pointer'
-                                }`}
-                              >
-                                {busyWithOther ? 'Busy' : 'Enter Offer'}
-                              </button>
+              {/* BOTTOM OFFERS BAR: Make Offer / Close Offer + 6 Colored Category Checkboxes */}
+              <div className="px-1.5 py-1 flex flex-wrap items-center justify-between gap-2.5">
+                {myActiveOffer ? (
+                  <button
+                    onClick={() => {
+                      sound.click();
+                      socket?.emit('market:cancel_offer', { offerId: myActiveOffer.offerId });
+                    }}
+                    className="arcade-btn h-10 sm:h-11 px-5 sm:px-7 rounded-xl bg-gradient-to-b from-[#ff3b30] via-[#e11d1d] to-[#a90f0f] border-2 border-[#6e0808] text-white font-display text-sm sm:text-lg font-extrabold flex items-center gap-1.5 shadow-[0_3px_0_#590606,0_5px_12px_rgba(0,0,0,0.35)] cursor-pointer"
+                  >
+                    <X className="w-4 h-4 stroke-[3]" />
+                    <span>Close Offer</span>
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => {
+                      sound.click();
+                      setNewItem(tradeableItems[0] || null);
+                      setNewQty(1);
+                      setNewGold(0);
+                      setNewBlue(0);
+                      setNewNote('');
+                      setShowMakeOffer(true);
+                    }}
+                    className="arcade-btn h-10 sm:h-11 px-5 sm:px-7 rounded-xl bg-gradient-to-b from-[#22ee00] via-[#12d400] to-[#009c00] border-2 border-[#0b6f00] text-white font-display text-sm sm:text-lg font-extrabold flex items-center gap-1.5 shadow-[0_3px_0_#074d00,0_5px_12px_rgba(0,0,0,0.35)] cursor-pointer drop-shadow-[0_1px_1px_rgba(0,0,0,0.45)]"
+                  >
+                    <span>Make Offer</span>
+                  </button>
+                )}
 
-                              {isStaffRank(user.rank) && (
-                                <button
-                                  onClick={() => {
-                                    socket?.emit('admin:spectate_offer', { offerId: offer.offerId });
-                                  }}
-                                  title="Admin Spectate & Chat"
-                                  className="px-2 py-1.5 rounded-xl bg-purple-700 hover:bg-purple-600 text-white text-xs font-bold flex items-center cursor-pointer"
-                                >
-                                  <Eye className="w-3.5 h-3.5" />
-                                </button>
-                              )}
-                            </>
-                          )}
-                        </div>
-                      </div>
+                <div className="flex flex-wrap items-center gap-2 sm:gap-3.5">
+                  <span className="font-display text-xs sm:text-base font-bold text-[#f4ead1] mr-0.5 drop-shadow">
+                    Item types:
+                  </span>
+                  {CATEGORIES.map(cat => {
+                    const checked = enabledCats[cat.id];
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => {
+                          sound.click();
+                          setEnabledCats(prev => ({ ...prev, [cat.id]: !prev[cat.id] }));
+                        }}
+                        className="flex flex-col items-center gap-0.5 cursor-pointer group"
+                      >
+                        <span className="text-[10px] sm:text-xs font-bold text-[#e5dcc5] leading-none group-hover:text-white">
+                          {cat.label}
+                        </span>
+                        <span
+                          className={`w-6 h-6 sm:w-7 sm:h-7 rounded-[4px] border-[2.5px] ${cat.boxBorder} flex items-center justify-center transition-all shadow-inner ${
+                            checked ? cat.checkBg : 'bg-[#1a1306]/85'
+                          }`}
+                        >
+                          {checked && <Check className="w-4 h-4 text-[#120d04] stroke-[4]" />}
+                        </span>
+                      </button>
                     );
                   })}
                 </div>
-              )}
-            </div>
-
-            {/* Bottom Offers Bar: Green "Make Offer" OR Red "Close Offer" + 6 Colored Category Checkboxes */}
-            <div className="bg-slate-950/90 border-t border-white/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
-              {myActiveOffer ? (
-                <button
-                  onClick={() => {
-                    sound.click();
-                    socket?.emit('market:cancel_offer', { offerId: myActiveOffer.offerId });
-                  }}
-                  className="arcade-btn h-10 px-5 rounded-xl bg-gradient-to-b from-rose-500 to-red-700 border border-white/20 text-white font-display text-sm sm:text-base font-bold flex items-center gap-1.5 shadow-lg cursor-pointer"
-                >
-                  <X className="w-4 h-4 stroke-[3]" />
-                  <span>Close Offer</span>
-                </button>
-              ) : (
-                <button
-                  onClick={() => {
-                    sound.click();
-                    setNewItem(tradeableItems[0] || null);
-                    setNewQty(1);
-                    setNewGold(0);
-                    setNewBlue(0);
-                    setNewNote('');
-                    setShowMakeOffer(true);
-                  }}
-                  className="arcade-btn h-10 px-5 rounded-xl bg-gradient-to-b from-emerald-400 to-emerald-600 border border-white/25 text-white font-display text-sm sm:text-base font-bold flex items-center gap-1.5 shadow-lg cursor-pointer"
-                >
-                  <Plus className="w-4 h-4 stroke-[3]" />
-                  <span>Make Offer</span>
-                </button>
-              )}
-
-              <div className="flex flex-wrap items-center gap-3 sm:gap-4 bg-slate-900/80 px-3 py-1.5 rounded-xl border border-white/10">
-                {CATEGORIES.map(cat => {
-                  const checked = enabledCats[cat.id];
-                  return (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      onClick={() => {
-                        sound.click();
-                        setEnabledCats(prev => ({ ...prev, [cat.id]: !prev[cat.id] }));
-                      }}
-                      className="flex flex-col items-center gap-1 cursor-pointer group"
-                    >
-                      <span className="text-[11px] font-bold text-slate-200 leading-none">{cat.label}</span>
-                      <span
-                        className={`w-6 h-6 rounded-lg border-2 ${cat.boxBorder} flex items-center justify-center transition-colors ${
-                          checked ? cat.checkBg : 'bg-slate-950/80'
-                        }`}
-                      >
-                        {checked && <Check className="w-4 h-4 text-slate-950 stroke-[3.5]" />}
-                      </span>
-                    </button>
-                  );
-                })}
               </div>
             </div>
-          </div>
 
-          {/* RIGHT: ONLINE TRADERS (Themed by each player's equipped Skin Banner + Admin Mute/Kick) */}
-          <div className="md:col-span-4 lg:col-span-3 flex flex-col min-h-[120px] max-h-48 md:max-h-none md:min-h-0 rounded-2xl overflow-hidden border border-white/15 bg-slate-950/75 backdrop-blur-md shadow-2xl">
-            <div className="bg-slate-950/85 border-b border-white/10 px-3.5 py-2 flex items-center justify-between">
-              <span className="font-display text-xs sm:text-base font-extrabold tracking-wide text-white uppercase">
-                ONLINE TRADERS
-              </span>
-              <span className="font-num text-xs font-bold text-emerald-400">{traders.length}</span>
-            </div>
+            {/* RIGHT: OLIVE-CHARCOAL TRADERS ONLINE PANEL WITH SEARCH + FULL SKIN BANNERS */}
+            <div className="md:col-span-4 lg:col-span-3 flex flex-col min-h-[150px] max-h-60 md:max-h-none md:min-h-0 rounded-xl overflow-hidden bg-[#3c3b19] border-2 border-[#2a2910] shadow-[inset_0_2px_6px_rgba(0,0,0,0.45)]">
+              <div className="px-3 pt-2 pb-1.5 flex items-center justify-between gap-2 bg-[#323115]">
+                <span className="font-display text-xs sm:text-base font-black tracking-wide text-white uppercase drop-shadow">
+                  TRADERS ONLINE
+                </span>
+                <span className="px-1.5 py-0.5 rounded bg-black/40 font-num text-[11px] font-bold text-amber-300 border border-white/10">
+                  {filteredTraders.length === traders.length ? traders.length : `${filteredTraders.length}/${traders.length}`}
+                </span>
+              </div>
 
-            <div className="flex-1 min-h-0 overflow-y-auto game-scroll divide-y divide-white/10">
-              {traders.map(tr => {
-                const isMe = tr.username === user.username;
-                const skinDef = getSkinDef(tr.skin);
-                const skinTheme = getSkinCardTheme(tr.skin);
-                const marketBanner = skinDef?.marketImageUrl;
-                return (
-                  <div
-                    key={tr.socketId}
-                    className={`relative px-2.5 py-2 flex items-center justify-between gap-2 overflow-hidden ${
-                      marketBanner
-                        ? 'text-white'
-                        : `${skinTheme.cardClass} ${skinTheme.textPrimary}`
-                    } ${isMe ? 'ring-2 ring-inset ring-white/80' : ''}`}
-                  >
-                    {marketBanner && (
-                      <>
-                        <img
-                          src={marketBanner}
-                          alt={skinDef.name}
-                          referrerPolicy="no-referrer"
-                          className="absolute inset-0 w-full h-full object-cover pointer-events-none"
-                        />
-                        <div className="absolute inset-0 bg-slate-950/50 pointer-events-none" />
-                      </>
-                    )}
-
+              {/* Trader Search Input */}
+              <div className="px-2 pb-2 pt-1 bg-[#323115] border-b border-black/35">
+                <div className="relative flex items-center">
+                  <Search className="w-3.5 h-3.5 text-amber-200/70 absolute left-2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={traderSearch}
+                    onChange={e => setTraderSearch(e.target.value)}
+                    placeholder="Search traders..."
+                    className="w-full h-7 pl-7 pr-6 rounded-md bg-[#181709] border border-[#5a5827] text-xs text-white placeholder:text-amber-100/45 focus:outline-none focus:border-amber-400"
+                  />
+                  {traderSearch && (
                     <button
                       type="button"
-                      onClick={() => {
-                        sound.click();
-                        setInspectTarget(tr.username);
-                      }}
-                      title={`Click to inspect ${tr.username}'s outfit & items`}
-                      className="relative z-10 flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer hover:opacity-90"
+                      onClick={() => setTraderSearch('')}
+                      aria-label="Clear trader search"
+                      className="absolute right-1.5 text-amber-200/70 hover:text-white cursor-pointer"
                     >
-                      <SkinThumb skinId={tr.skin} size={28} />
-                      <div className="min-w-0">
-                        <div className="font-display font-bold text-sm truncate leading-tight flex items-center gap-1">
-                          <span className="truncate">{tr.username}</span>
-                          {canViewPlayerIds && typeof tr.playerId === 'number' && (
-                            <span className="font-mono text-[10px] text-amber-300 shrink-0">
-                              {formatPlayerId(tr.playerId)}
-                            </span>
-                          )}
-                          {tr.hideInventory && <Lock className="w-3 h-3 text-amber-300 shrink-0" />}
-                          {isMe && (
-                            <span className="text-[9px] px-1 rounded bg-black/45 text-amber-300 font-extrabold shrink-0">
-                              YOU
-                            </span>
-                          )}
-                        </div>
-                        <div
-                          className={`text-[10px] font-bold truncate ${
-                            marketBanner ? 'text-slate-200' : skinTheme.textMuted
-                          }`}
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto game-scroll bg-[#121107] divide-y divide-black/70">
+                {filteredTraders.length === 0 ? (
+                  <div className="px-3 py-6 text-center text-xs text-amber-100/60">
+                    No traders match &ldquo;{traderSearch}&rdquo;
+                  </div>
+                ) : (
+                  filteredTraders.map(tr => {
+                    const isMe = tr.username === user.username;
+                    const skinDef = getSkinDef(tr.skin);
+                    const skinTheme = getSkinCardTheme(tr.skin);
+                    const marketBanner = skinDef?.marketImageUrl;
+                    return (
+                      <div
+                        key={tr.socketId}
+                        className={`relative px-2 py-1.5 flex items-center justify-between gap-1.5 overflow-hidden ${
+                          marketBanner
+                            ? 'text-white'
+                            : `${skinTheme.cardClass} ${skinTheme.textPrimary}`
+                        } ${isMe ? 'ring-2 ring-inset ring-amber-300' : ''}`}
+                      >
+                        {marketBanner && (
+                          <>
+                            <img
+                              src={marketBanner}
+                              alt={skinDef.name}
+                              referrerPolicy="no-referrer"
+                              className="absolute inset-0 w-full h-full object-cover pointer-events-none"
+                            />
+                            <div className="absolute inset-0 bg-gradient-to-r from-black/55 via-black/35 to-black/55 pointer-events-none" />
+                          </>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            sound.click();
+                            setInspectTarget(tr.username);
+                          }}
+                          title={`Click to inspect ${tr.username}'s outfit & items`}
+                          className="relative z-10 flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer hover:opacity-95"
                         >
-                          {skinDef?.name || tr.skin} · Lv.{tr.level}
+                          <div className="rounded-md overflow-hidden border border-white/25 bg-black/35 shrink-0">
+                            <SkinThumb skinId={tr.skin} size={28} />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="font-display font-bold text-[13px] truncate leading-tight flex items-center gap-1 drop-shadow-[0_1px_1px_rgba(0,0,0,0.8)]">
+                              <span className="truncate">{tr.username}</span>
+                              {canViewPlayerIds && typeof tr.playerId === 'number' && (
+                                <span className="font-mono text-[9px] text-amber-300 shrink-0">
+                                  {formatPlayerId(tr.playerId)}
+                                </span>
+                              )}
+                              {tr.hideInventory && <Lock className="w-3 h-3 text-amber-300 shrink-0" />}
+                              {isMe && (
+                                <span className="text-[8px] px-1 rounded bg-black/60 text-amber-300 font-extrabold shrink-0">
+                                  YOU
+                                </span>
+                              )}
+                            </div>
+                            <div
+                              className={`text-[10px] font-bold truncate drop-shadow-[0_1px_1px_rgba(0,0,0,0.75)] ${
+                                marketBanner ? 'text-slate-100' : skinTheme.textMuted
+                              }`}
+                            >
+                              {skinDef?.name || tr.skin} · Lv.{tr.level}
+                            </div>
+                          </div>
+                        </button>
+
+                        <div className="relative z-10 flex items-center gap-1 shrink-0">
+                          {isStaffRank(user.rank) && !isMe && (
+                            <>
+                              <button
+                                type="button"
+                                title={`Mute/Unmute ${tr.username}`}
+                                onClick={() => {
+                                  sound.click();
+                                  socket?.emit('market:admin_moderate', { targetUsername: tr.username, action: 'mute' });
+                                }}
+                                className="w-5 h-5 rounded bg-orange-600 hover:bg-orange-500 border border-black/80 text-white flex items-center justify-center cursor-pointer"
+                              >
+                                <MessageSquareOff className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                title={`Kick ${tr.username}`}
+                                onClick={() => {
+                                  sound.click();
+                                  socket?.emit('market:admin_moderate', { targetUsername: tr.username, action: 'kick' });
+                                }}
+                                className="w-5 h-5 rounded bg-rose-700 hover:bg-rose-600 border border-black/80 text-white flex items-center justify-center cursor-pointer"
+                              >
+                                <UserX className="w-3 h-3" />
+                              </button>
+                            </>
+                          )}
+                          <StaffRankBadge rank={tr.rank} compact />
                         </div>
                       </div>
-                    </button>
-
-                    <div className="relative z-10 flex items-center gap-1 shrink-0">
-                      {isStaffRank(user.rank) && !isMe && (
-                        <>
-                          <button
-                            type="button"
-                            title={`Mute/Unmute ${tr.username}`}
-                            onClick={() => {
-                              sound.click();
-                              socket?.emit('market:admin_moderate', { targetUsername: tr.username, action: 'mute' });
-                            }}
-                            className="w-6 h-6 rounded bg-orange-600 hover:bg-orange-500 border border-slate-950 text-white flex items-center justify-center cursor-pointer"
-                          >
-                            <MessageSquareOff className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            title={`Kick ${tr.username}`}
-                            onClick={() => {
-                              sound.click();
-                              socket?.emit('market:admin_moderate', { targetUsername: tr.username, action: 'kick' });
-                            }}
-                            className="w-6 h-6 rounded bg-rose-700 hover:bg-rose-600 border border-slate-950 text-white flex items-center justify-center cursor-pointer"
-                          >
-                            <UserX className="w-3 h-3" />
-                          </button>
-                        </>
-                      )}
-
-                      <StaffRankBadge rank={tr.rank} compact />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-
-        {/* BOTTOM CHAT TERMINAL */}
-        <div className="h-32 sm:h-40 [@media(max-height:500px)]:h-28 flex flex-col rounded-2xl overflow-hidden border border-white/15 bg-slate-950/80 backdrop-blur-md text-white shadow-2xl shrink-0">
-          <div ref={chatBoxRef} className="flex-1 overflow-y-auto game-scroll px-3.5 py-2 space-y-1 font-mono text-xs sm:text-sm">
-            {chatLog.map(m => (
-              <div key={m.id} className="leading-snug break-words">
-                {m.isSystem ? (
-                  <span className={m.isAdmin ? 'text-rose-400 font-bold' : 'text-sky-400 font-semibold'}>
-                    {m.isAdmin ? '[ADMIN ALERT] ' : ''}
-                    {m.text}
-                  </span>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (canViewPlayerIds) {
-                          copyPlayerIdToClipboard(m.playerId, m.username, msg => {
-                            setToast(msg);
-                            window.setTimeout(() => setToast(''), 2500);
-                          });
-                        }
-                        setInspectTarget(m.username);
-                      }}
-                      title={canViewPlayerIds ? 'Click to copy Player ID & Inspect' : `Inspect ${m.username}`}
-                      className="inline-flex items-center gap-1 text-emerald-300 font-bold mr-1.5 hover:underline cursor-pointer"
-                    >
-                      <StaffRankBadge rank={m.rank} compact />
-                      <span>{m.username}</span>
-                      <span>:</span>
-                    </button>
-                    <span className="text-slate-100">{m.text}</span>
-                  </>
+                    );
+                  })
                 )}
               </div>
-            ))}
+            </div>
           </div>
 
-          <form
-            onSubmit={e => {
-              e.preventDefault();
-              const clean = chatInput.trim();
-              if (!clean || !socket) return;
-              socket.emit('market:chat', { text: clean });
-              setChatInput('');
-            }}
-            className="border-t border-white/10 bg-slate-900/75 flex items-center"
-          >
-            <input
-              type="text"
-              value={chatInput}
-              onChange={e => setChatInput(e.target.value)}
-              maxLength={160}
-              placeholder={
-                isStaffRank(user.rank)
-                  ? 'Say something... (Staff cmds: /clear, /alert <msg>, /kick, /give...)'
-                  : 'Say something...'
-              }
-              className="flex-1 bg-transparent px-3.5 py-2 text-xs sm:text-sm text-white placeholder:text-slate-400 focus:outline-none"
-            />
-            <button
-              type="submit"
-              className="px-4 py-2 text-xs font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer"
+          {/* BOTTOM CHAT TERMINAL WITH SUBTLE SPEECH BUBBLE WATERMARKS */}
+          <div className="flex flex-col gap-1.5 shrink-0">
+            <div className="relative h-28 sm:h-36 [@media(max-height:500px)]:h-24 rounded-xl overflow-hidden bg-[#0a0704] border-2 border-[#261c08] shadow-[inset_0_3px_12px_rgba(0,0,0,0.85)]">
+              {/* Speech Bubble Watermarks matching screenshot */}
+              <svg
+                viewBox="0 0 120 100"
+                className="absolute left-3 bottom-1 w-24 h-20 text-white/[0.045] pointer-events-none select-none"
+                fill="currentColor"
+              >
+                <path d="M60 10C29 10 8 27 8 48c0 12 7 23 19 30l-5 16 20-10c6 1 12 2 18 2 31 0 52-17 52-38S91 10 60 10z" />
+              </svg>
+              <svg
+                viewBox="0 0 160 100"
+                className="absolute right-4 bottom-2 w-40 h-24 text-white/[0.045] pointer-events-none select-none"
+                fill="currentColor"
+              >
+                <path d="M80 10c42 0 72 17 72 38 0 14-12 26-31 32l8 16-26-11c-7 1-15 1-23 1-42 0-72-17-72-38S38 10 80 10z" />
+              </svg>
+
+              <div
+                ref={chatBoxRef}
+                className="relative z-10 h-full overflow-y-auto game-scroll px-3.5 py-2 space-y-1 font-mono text-xs sm:text-sm"
+              >
+                {chatLog.map(m => (
+                  <div key={m.id} className="leading-snug break-words">
+                    {m.isSystem ? (
+                      <span className={m.isAdmin ? 'text-rose-400 font-bold' : 'text-[#38bdf8] font-semibold'}>
+                        {m.isAdmin ? '[ADMIN ALERT] ' : ''}
+                        {m.text}
+                      </span>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (canViewPlayerIds) {
+                              copyPlayerIdToClipboard(m.playerId, m.username, msg => {
+                                setToast(msg);
+                                window.setTimeout(() => setToast(''), 2500);
+                              });
+                            }
+                            setInspectTarget(m.username);
+                          }}
+                          title={canViewPlayerIds ? 'Click to copy Player ID & Inspect' : `Inspect ${m.username}`}
+                          className="inline-flex items-center gap-1 text-amber-300 font-bold mr-1.5 hover:underline cursor-pointer"
+                        >
+                          <StaffRankBadge rank={m.rank} compact />
+                          <span>{m.username}</span>
+                          <span>:</span>
+                        </button>
+                        <span className="text-slate-100">{m.text}</span>
+                      </>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <form
+              onSubmit={e => {
+                e.preventDefault();
+                const clean = chatInput.trim();
+                if (!clean || !socket) return;
+                socket.emit('market:chat', { text: clean });
+                setChatInput('');
+              }}
+              className="rounded-xl bg-[#1a1408] border-2 border-[#35290d] flex items-center overflow-hidden shadow-inner focus-within:border-amber-400/80"
             >
-              <Send className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Send</span>
-            </button>
-          </form>
+              <input
+                type="text"
+                value={chatInput}
+                onChange={e => setChatInput(e.target.value)}
+                maxLength={160}
+                placeholder={
+                  isStaffRank(user.rank)
+                    ? 'Say something... (Staff cmds: /clear, /alert <msg>, /kick, /give...)'
+                    : 'Say something...'
+                }
+                className="flex-1 bg-transparent px-3.5 py-2 text-xs sm:text-sm text-white placeholder:text-amber-100/40 focus:outline-none"
+              />
+              <button
+                type="submit"
+                className="px-4 py-2 text-xs font-bold text-emerald-400 hover:text-emerald-300 flex items-center gap-1 cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Send</span>
+              </button>
+            </form>
+          </div>
         </div>
       </div>
+
+      {/* FLOATING HOVER TOOLTIP WITH FULL OFFER DETAILS */}
+      {hoveredOffer && (() => {
+        const o = hoveredOffer.offer;
+        const r = hoveredOffer.rect;
+        const rarity = getItemRarity(o.makerItem);
+        const rarityMeta = getRarityMeta(rarity);
+        const catStyle = CATEGORIES.find(c => c.id === o.category) || CATEGORIES[0];
+        const mine = o.makerUsername === user.username;
+        const busyWithOther = Boolean(o.buyerUsername && o.buyerUsername !== user.username);
+        const makerQty = o.makerItems?.length || 1;
+        const tooltipW = 264;
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1200;
+        const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+        const left = Math.max(10, Math.min(vw - tooltipW - 10, r.left + r.width / 2 - tooltipW / 2));
+        const showAbove = r.top > 190 && r.bottom + 185 > vh;
+        const top = showAbove ? Math.max(10, r.top - 10) : Math.min(vh - 180, r.bottom + 8);
+        return (
+          <div
+            style={{
+              left,
+              top,
+              width: tooltipW,
+              transform: showAbove ? 'translateY(-100%)' : undefined,
+            }}
+            className={`fixed z-[75] pointer-events-none rounded-2xl bg-[#160e07]/95 backdrop-blur-md border-2 p-3 text-white shadow-[0_14px_34px_rgba(0,0,0,0.75)] space-y-2 ${rarityMeta.borderClass}`}
+          >
+            <div className="flex items-start gap-2.5">
+              <div className={`w-12 h-12 rounded-xl border-2 bg-black flex items-center justify-center shrink-0 ${rarityMeta.borderClass}`}>
+                <ItemBadgeIcon item={o.makerItem} size={40} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1 flex-wrap">
+                  <span className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold uppercase ${catStyle.tagBg}`}>
+                    {o.category}
+                  </span>
+                  <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase border ${rarityMeta.badgeClass}`}>
+                    {rarityMeta.label}
+                  </span>
+                </div>
+                <div className="font-display font-bold text-sm text-amber-200 leading-tight mt-0.5 break-words">
+                  {o.makerItem.name}
+                  {makerQty > 1 ? ` ×${makerQty}` : ''}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-xs bg-black/35 rounded-lg px-2 py-1.5 border border-white/10">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <SkinThumb skinId={o.makerSkin} size={20} />
+                <StaffRankBadge rank={o.makerRank} compact />
+                <span className="font-bold text-sky-300 truncate">{o.makerUsername}</span>
+              </div>
+              <span className="text-[10px] text-slate-400 shrink-0">Maker</span>
+            </div>
+
+            {(o.makerGold > 0 || o.makerBlue > 0) && (
+              <div className="flex items-center gap-2 text-xs font-num font-bold bg-amber-950/45 border border-amber-400/35 rounded-lg px-2 py-1">
+                <span className="text-[10px] font-sans uppercase text-amber-200/80">Includes:</span>
+                {o.makerGold > 0 && <span className="text-amber-300">+{o.makerGold} 🪙</span>}
+                {o.makerBlue > 0 && <span className="text-sky-300">+{o.makerBlue} 💎 TC</span>}
+              </div>
+            )}
+
+            {o.note && (
+              <div className="text-[11px] text-amber-100/85 italic bg-black/30 rounded-lg px-2 py-1 border-l-2 border-amber-400/70 break-words">
+                &ldquo;{o.note}&rdquo;
+              </div>
+            )}
+
+            <div
+              className={`text-[11px] font-bold px-2 py-1 rounded-lg text-center border ${
+                busyWithOther
+                  ? 'bg-red-950/75 border-red-500/60 text-red-200'
+                  : mine
+                    ? 'bg-amber-950/75 border-amber-400/60 text-amber-200'
+                    : 'bg-emerald-950/75 border-emerald-400/60 text-emerald-200'
+              }`}
+            >
+              {busyWithOther
+                ? o.buyerLocked
+                  ? `Locked with ${o.buyerUsername}`
+                  : `Negotiating with ${o.buyerUsername}`
+                : mine
+                  ? o.buyerUsername
+                    ? `With ${o.buyerUsername} — Click to Manage`
+                    : 'Your Offer — Click to Manage'
+                  : 'Open Offer — Click to Enter'}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* MAKE OFFER MODAL */}
       {showMakeOffer && (

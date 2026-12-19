@@ -610,17 +610,20 @@ export function AdminPanel({
     return subscribeCatalog(() => setCatTick(v => v + 1));
   }, []);
 
-  function flash(msg: string) {
+  const onAdminActivityRef = useRef(onAdminActivity);
+  onAdminActivityRef.current = onAdminActivity;
+
+  const flash = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast(prev => (prev === msg ? '' : prev)), 2800);
-  }
+  }, []);
 
   const loadAll = useCallback(
     async (
       tok: string,
       override?: { perms?: AdminCommandPermission[]; isUnrestricted?: boolean },
     ) => {
-      onAdminActivity?.();
+      onAdminActivityRef.current?.();
       const effectiveUnrestricted =
         override?.isUnrestricted ?? (isMasterSession || isSuperStaffRank(staffRank));
       const effectivePerms = override?.perms ?? staffPerms;
@@ -744,7 +747,7 @@ export function AdminPanel({
         setBiddingDash({ config: biddingCfg.config, state: biddingCfg.state });
       }
     },
-    [onAdminActivity, isMasterSession, staffRank, staffPerms],
+    [isMasterSession, staffRank, staffPerms],
   );
 
   function hasAdminPerm(perm?: AdminCommandPermission): boolean {
@@ -804,7 +807,7 @@ export function AdminPanel({
         if (me.rank) setStaffRank(resolvedRank);
         setStaffPerms(resolvedPerms);
         setIsMasterSession(resolvedMaster);
-        onAdminActivity?.();
+        onAdminActivityRef.current?.();
         return loadAll(adminSession.token, {
           perms: resolvedPerms,
           isUnrestricted: resolvedMaster || isSuperStaffRank(resolvedRank),
@@ -2232,8 +2235,8 @@ export function AdminPanel({
 
   return (
     <div
-      onPointerDown={() => onAdminActivity?.()}
-      onKeyDown={() => onAdminActivity?.()}
+      onPointerDown={() => onAdminActivityRef.current?.()}
+      onKeyDown={() => onAdminActivityRef.current?.()}
       className="h-dvh w-screen overflow-y-auto bg-gradient-to-br from-[#5b56d6] via-[#7448c8] to-[#a255c8] text-white p-3 sm:p-6 game-scroll"
     >
       <div className="max-w-6xl mx-auto space-y-5">
@@ -2277,8 +2280,12 @@ export function AdminPanel({
               <button
                 key={t.tabId}
                 onClick={() => {
-                  setTab(t.tabId as typeof tab);
-                  if (adminToken) loadAll(adminToken).catch(() => {});
+                  const nextTab = t.tabId as typeof tab;
+                  if (nextTab === tab) return;
+                  setTab(nextTab);
+                  if (adminToken && nextTab !== 'auto-giveaway' && nextTab !== 'chat-logs' && nextTab !== 'avatar-frames') {
+                    loadAll(adminToken).catch(() => {});
+                  }
                 }}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 sm:py-2 rounded-xl font-display text-xs sm:text-sm font-bold cursor-pointer transition-all whitespace-nowrap ${
                   tab === t.tabId

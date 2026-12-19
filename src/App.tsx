@@ -774,7 +774,11 @@ export default function App() {
         adminSession={activeAdminSession}
         onAdminSessionChange={next => setAdminSession(next)}
         onAdminActivity={() =>
-          setAdminSession(prev => (prev ? { ...prev, lastActivity: Date.now() } : null))
+          setAdminSession(prev =>
+            prev && Date.now() - prev.lastActivity > 15_000
+              ? { ...prev, lastActivity: Date.now() }
+              : prev,
+          )
         }
         onBack={() => {
           setScreen(user ? 'menu' : 'auth');

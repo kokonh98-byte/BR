@@ -561,13 +561,23 @@ export function MainMenu({
           <div className="grid grid-cols-2 gap-2">
             <button
               onClick={() => { sound.click(); onOpenModal('missions'); }}
-              className="arcade-btn relative h-10 [@media(max-height:500px)]:h-9 px-2 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/15 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
+              className={`arcade-btn relative h-10 [@media(max-height:500px)]:h-9 px-2 rounded-xl bg-slate-950/75 backdrop-blur-md text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg cursor-pointer transition-all ${
+                claimableQuests > 0
+                  ? 'border border-emerald-400 shadow-[0_0_16px_rgba(52,211,153,0.55)] ring-1 ring-emerald-300/60'
+                  : 'border border-white/15'
+              }`}
             >
-              <Target className="w-3.5 h-3.5 text-emerald-400" />
+              <Target className={`w-3.5 h-3.5 ${claimableQuests > 0 ? 'text-emerald-300 animate-pulse' : 'text-emerald-400'}`} />
               <span>Daily Missions</span>
               {claimableQuests > 0 && (
-                <span className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-emerald-500 border border-white text-[10px] font-num font-extrabold flex items-center justify-center">
-                  {claimableQuests}
+                <span
+                  aria-label={`${claimableQuests} mission${claimableQuests === 1 ? '' : 's'} ready to claim`}
+                  className="absolute -top-2 -right-2 flex items-center justify-center w-5 h-5"
+                >
+                  <span className="absolute inset-0 rounded-full bg-emerald-400 opacity-80 animate-ping" />
+                  <span className="relative w-5 h-5 rounded-full bg-gradient-to-b from-emerald-300 to-emerald-500 border-2 border-white text-slate-950 text-[10px] font-num font-extrabold flex items-center justify-center shadow-[0_0_12px_rgba(52,211,153,0.95)]">
+                    {claimableQuests}
+                  </span>
                 </span>
               )}
             </button>

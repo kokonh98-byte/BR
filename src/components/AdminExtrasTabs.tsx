@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Edit3,
@@ -68,9 +68,12 @@ function buildSelectableRewards(): Array<{ ref: TradeItemRef; label: string; gro
 // ======================= 1. AUTO GIVEAWAY MANAGER =======================
 export function AutoGiveawayAdminTab({ token, flash }: TabProps) {
   const [cfg, setCfg] = useState<AutoGiveawayConfig | null>(null);
+  const [onlineCount, setOnlineCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [triggering, setTriggering] = useState(false);
+  const flashRef = useRef(flash);
+  flashRef.current = flash;
 
   const [newCategory, setNewCategory] = useState('Trivia');
   const [newPrompt, setNewPrompt] = useState('');
@@ -81,14 +84,15 @@ export function AutoGiveawayAdminTab({ token, flash }: TabProps) {
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiFetch<{ config: AutoGiveawayConfig }>('/api/admin/auto-giveaway', { token });
+      const res = await apiFetch<{ config: AutoGiveawayConfig; onlineCount?: number }>('/api/admin/auto-giveaway', { token });
       if (res?.config) setCfg(res.config);
+      if (typeof res?.onlineCount === 'number') setOnlineCount(res.onlineCount);
     } catch (e: unknown) {
-      flash(e instanceof Error ? e.message : 'Failed to load auto-giveaway config');
+      flashRef.current(e instanceof Error ? e.message : 'Failed to load auto-giveaway config');
     } finally {
       setLoading(false);
     }
-  }, [token, flash]);
+  }, [token]);
 
   useEffect(() => {
     load();
@@ -104,9 +108,9 @@ export function AutoGiveawayAdminTab({ token, flash }: TabProps) {
         body: cfg,
       });
       if (res?.config) setCfg(res.config);
-      flash('Auto-giveaway settings saved!');
+      flashRef.current('Auto-giveaway settings saved!');
     } catch (e: unknown) {
-      flash(e instanceof Error ? e.message : 'Failed to save auto-giveaway config');
+      flashRef.current(e instanceof Error ? e.message : 'Failed to save auto-giveaway config');
     } finally {
       setSaving(false);
     }
@@ -115,17 +119,24 @@ export function AutoGiveawayAdminTab({ token, flash }: TabProps) {
   const handleTrigger = async (force: boolean) => {
     setTriggering(true);
     try {
-      const res = await apiFetch<{ ok: boolean; reason?: string; message?: string; item?: TradeItemRef }>(
-        '/api/admin/auto-giveaway/trigger',
-        { method: 'POST', token, body: { force } },
-      );
-      if (res.ok) {
-        flash(res.item ? `Challenge triggered for ${res.item.name}!` : 'Challenge triggered!');
+      const res = await apiFetch<{
+        triggered: boolean;
+        reason?: string;
+        onlineCount?: number;
+        challenge?: { itemName?: string };
+      }>('/api/admin/auto-giveaway/trigger', { method: 'POST', token, body: { force } });
+      if (typeof res?.onlineCount === 'number') setOnlineCount(res.onlineCount);
+      if (res.triggered) {
+        flashRef.current(
+          res.challenge?.itemName
+            ? `Challenge triggered for "${res.challenge.itemName}"!`
+            : 'Challenge triggered!',
+        );
       } else {
-        flash(res.message || res.reason || 'Could not trigger challenge');
+        flashRef.current(res.reason || 'Did not trigger (below minimum online players).');
       }
     } catch (e: unknown) {
-      flash(e instanceof Error ? e.message : 'Trigger failed');
+      flashRef.current(e instanceof Error ? e.message : 'Trigger failed');
     } finally {
       setTriggering(false);
     }
@@ -171,10 +182,23 @@ export function AutoGiveawayAdminTab({ token, flash }: TabProps) {
     });
   };
 
-  if (loading || !cfg) {
+  if (loading && !cfg) {
     return (
       <div className="bg-slate-900/80 border border-white/15 rounded-2xl p-8 text-center text-white/70">
         Loading Auto-Giveaway settings...
+      </div>
+    );
+  }
+  if (!cfg) {
+    return (
+      <div className="bg-slate-900/80 border border-white/15 rounded-2xl p-8 text-center space-y-3">
+        <div className="text-sm text-rose-300 font-bold">Could not load Auto-Giveaway settings.</div>
+        <button
+          onClick={load}
+          className="arcade-btn px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-bold text-white cursor-pointer"
+        >
+          Retry
+        </button>
       </div>
     );
   }
@@ -195,7 +219,8 @@ export function AutoGiveawayAdminTab({ token, flash }: TabProps) {
               <Gift className="w-5 h-5" /> Auto Giveaway Challenge (/gc-item)
             </h3>
             <p className="text-xs text-white/70">
-              Automatically launches a timed /gc-item challenge with alert sound whenever online player count meets the minimum.
+              Automatically launches a timed /gc-item challenge with alert sound whenever online player count meets the minimum.{' '}
+              <span className="font-bold text-emerald-300">Currently online: {onlineCount}</span>
             </p>
           </div>
           <div className="flex flex-wrap gap-2">
@@ -428,6 +453,8 @@ export function AdminChatLogTab({ token, flash }: TabProps) {
   const [roomFilter, setRoomFilter] = useState('all');
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(false);
+  const flashRef = useRef(flash);
+  flashRef.current = flash;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -438,11 +465,11 @@ export function AdminChatLogTab({ token, flash }: TabProps) {
       const res = await apiFetch<{ logs: AdminChatLogEntry[] }>(`/api/admin/chat-logs?${qs.toString()}`, { token });
       setLogs(res?.logs || []);
     } catch (e: unknown) {
-      flash(e instanceof Error ? e.message : 'Failed to load chat logs');
+      flashRef.current(e instanceof Error ? e.message : 'Failed to load chat logs');
     } finally {
       setLoading(false);
     }
-  }, [token, roomFilter, search, flash]);
+  }, [token, roomFilter, search]);
 
   useEffect(() => {
     load();
@@ -557,15 +584,17 @@ export function AvatarFramesAdminTab({ token, flash }: TabProps) {
   const [frames, setFrames] = useState<CustomAvatarFrameDef[]>(() => getEffectiveAvatarFrames());
   const [draft, setDraft] = useState<CustomAvatarFrameDef>({ ...EMPTY_FRAME });
   const [saving, setSaving] = useState(false);
+  const flashRef = useRef(flash);
+  flashRef.current = flash;
 
   const load = useCallback(async () => {
     try {
-      const res = await apiFetch<{ frames: CustomAvatarFrameDef[] }>('/api/admin/avatar-frames', { token });
-      if (Array.isArray(res?.frames)) setFrames(res.frames);
+      const res = await apiFetch<{ avatarFrames: CustomAvatarFrameDef[] }>('/api/admin/avatar-frames', { token });
+      if (Array.isArray(res?.avatarFrames)) setFrames(res.avatarFrames);
     } catch (e: unknown) {
-      flash(e instanceof Error ? e.message : 'Failed to load avatar frames');
+      flashRef.current(e instanceof Error ? e.message : 'Failed to load avatar frames');
     }
-  }, [token, flash]);
+  }, [token]);
 
   useEffect(() => {
     load();
@@ -573,21 +602,31 @@ export function AvatarFramesAdminTab({ token, flash }: TabProps) {
 
   const handleSave = async () => {
     if (!draft.name.trim()) {
-      flash('Frame name is required.');
+      flashRef.current('Frame name is required.');
+      return;
+    }
+    const resolvedId = (draft.id || draft.name)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '_')
+      .replace(/^_+|_+$/g, '');
+    if (resolvedId.length < 2) {
+      flashRef.current('Frame ID must be at least 2 characters.');
       return;
     }
     setSaving(true);
     try {
-      const res = await apiFetch<{ frame: CustomAvatarFrameDef; frames: CustomAvatarFrameDef[]; catalog?: CatalogSyncPayload }>(
-        '/api/admin/avatar-frames',
-        { method: 'POST', token, body: draft },
-      );
+      const res = await apiFetch<{
+        frame: CustomAvatarFrameDef;
+        avatarFrames: CustomAvatarFrameDef[];
+        catalog?: CatalogSyncPayload;
+      }>('/api/admin/avatar-frames', { method: 'POST', token, body: { ...draft, id: resolvedId } });
       if (res?.catalog) applyCatalogState(res.catalog);
-      if (Array.isArray(res?.frames)) setFrames(res.frames);
-      flash(`Saved avatar frame "${draft.name}"!`);
+      if (Array.isArray(res?.avatarFrames)) setFrames(res.avatarFrames);
+      flashRef.current(`Saved avatar frame "${draft.name}"!`);
       setDraft({ ...EMPTY_FRAME });
     } catch (e: unknown) {
-      flash(e instanceof Error ? e.message : 'Failed to save frame');
+      flashRef.current(e instanceof Error ? e.message : 'Failed to save frame');
     } finally {
       setSaving(false);
     }
@@ -595,19 +634,19 @@ export function AvatarFramesAdminTab({ token, flash }: TabProps) {
 
   const handleDelete = async (id: string) => {
     if (id === 'classic') {
-      flash('Cannot delete the classic default frame.');
+      flashRef.current('Cannot delete the classic default frame.');
       return;
     }
     try {
-      const res = await apiFetch<{ frames: CustomAvatarFrameDef[]; catalog?: CatalogSyncPayload }>(
+      const res = await apiFetch<{ avatarFrames: CustomAvatarFrameDef[]; catalog?: CatalogSyncPayload }>(
         `/api/admin/avatar-frames/${encodeURIComponent(id)}`,
         { method: 'DELETE', token },
       );
       if (res?.catalog) applyCatalogState(res.catalog);
-      if (Array.isArray(res?.frames)) setFrames(res.frames);
-      flash('Avatar frame deleted.');
+      if (Array.isArray(res?.avatarFrames)) setFrames(res.avatarFrames);
+      flashRef.current('Avatar frame deleted.');
     } catch (e: unknown) {
-      flash(e instanceof Error ? e.message : 'Failed to delete frame');
+      flashRef.current(e instanceof Error ? e.message : 'Failed to delete frame');
     }
   };
 

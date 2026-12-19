@@ -278,28 +278,28 @@ export function BiddingRoomView({ user, socket, onUserUpdate, onLeave }: Bidding
       <canvas ref={bgCanvasRef} className="fixed inset-0 w-full h-full pointer-events-none" />
 
       {/* Top Bar */}
-      <header className="relative z-10 px-3 sm:px-5 py-2.5 bg-slate-950/85 backdrop-blur-md border-b border-amber-400/35 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+      <header className="relative z-10 shrink-0 px-3 sm:px-5 py-2 sm:py-2.5 [@media(max-height:540px)]:py-1.5 bg-slate-950/85 backdrop-blur-md border-b border-amber-400/35 flex flex-wrap items-center justify-between gap-2 safe-pad-x">
+        <div className="flex items-center gap-2">
           <button
             onClick={() => {
               sound.click();
               onLeave();
             }}
-            className="arcade-btn px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-display font-bold flex items-center gap-1.5 cursor-pointer"
+            className="arcade-btn px-2.5 sm:px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-display font-bold flex items-center gap-1.5 cursor-pointer"
           >
             <LogOut className="w-4 h-4 text-rose-400" />
             <span>Leave Hall</span>
           </button>
 
           <div className="flex items-center gap-2">
-            <div className="w-9 h-9 rounded-xl bg-amber-400/20 border-2 border-amber-400 flex items-center justify-center text-amber-300">
-              <Gavel className="w-5 h-5" />
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-amber-400/20 border-2 border-amber-400 flex items-center justify-center text-amber-300 shrink-0">
+              <Gavel className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
             <div>
-              <h1 className="font-display text-lg sm:text-xl font-bold text-amber-300 leading-none">
+              <h1 className="font-display text-base sm:text-xl font-bold text-amber-300 leading-none">
                 LIVE BIDDING WARS
               </h1>
-              <div className="text-[11px] font-bold text-slate-300 flex items-center gap-2 mt-0.5">
+              <div className="text-[10px] sm:text-[11px] font-bold text-slate-300 flex items-center gap-2 mt-0.5">
                 <span>Lot #{state?.lotNumber || 1}</span>
                 <span>·</span>
                 <span className="text-emerald-300 flex items-center gap-1">
@@ -336,16 +336,16 @@ export function BiddingRoomView({ user, socket, onUserUpdate, onLeave }: Bidding
       )}
 
       {/* Main Layout */}
-      <div className="relative z-10 flex-1 min-h-0 p-3 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-4 overflow-y-auto lg:overflow-hidden game-scroll">
+      <div className="relative z-10 flex-1 min-h-0 p-2.5 sm:p-4 lg:p-5 flex flex-col lg:grid lg:grid-cols-12 gap-3 sm:gap-4 overflow-y-auto lg:overflow-hidden game-scroll safe-pad-x pb-4">
         {/* LEFT/CENTER: AUCTION STAGE */}
-        <div className="lg:col-span-7 xl:col-span-8 flex flex-col gap-3 min-h-0">
+        <div className="shrink-0 lg:shrink lg:col-span-7 xl:col-span-8 flex flex-col gap-3 lg:min-h-0 lg:overflow-y-auto game-scroll">
           {!state ? (
-            <div className="flex-1 rounded-3xl bg-slate-900/90 border-2 border-slate-700 flex items-center justify-center font-display text-lg text-slate-400">
+            <div className="min-h-[200px] lg:flex-1 rounded-3xl bg-slate-900/90 border-2 border-slate-700 flex items-center justify-center font-display text-lg text-slate-400">
               Connecting to Auction Floor...
             </div>
           ) : (
             <div
-              className={`rounded-3xl bg-slate-900/92 backdrop-blur-md border-[3px] p-4 sm:p-5 flex flex-col justify-between gap-4 shadow-2xl transition-colors ${
+              className={`shrink-0 rounded-3xl bg-slate-900/92 backdrop-blur-md border-[3px] p-3 sm:p-5 flex flex-col justify-between gap-3 sm:gap-4 shadow-2xl transition-colors ${
                 isOvertimeZone
                   ? 'border-rose-500 shadow-[0_0_32px_rgba(244,63,94,0.35)]'
                   : 'border-amber-400/75'
@@ -481,7 +481,7 @@ export function BiddingRoomView({ user, socket, onUserUpdate, onLeave }: Bidding
               )}
 
               {/* Bidding Action Controls */}
-              <div className="rounded-2xl bg-slate-950/85 border border-slate-800 p-3.5 space-y-2.5">
+              <div className="shrink-0 rounded-2xl bg-slate-950/85 border border-slate-800 p-3 sm:p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-bold text-slate-300">
                     Next Minimum Bid: <strong className="font-num text-sky-300">{nextMinBid} TC</strong>
@@ -547,7 +547,7 @@ export function BiddingRoomView({ user, socket, onUserUpdate, onLeave }: Bidding
 
               {/* Recent Sold History */}
               {state.history.length > 0 && (
-                <div className="rounded-2xl bg-slate-950/75 border border-slate-800 p-3">
+                <div className="shrink-0 rounded-2xl bg-slate-950/75 border border-slate-800 p-3">
                   <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-400 flex items-center gap-1.5 mb-2">
                     <History className="w-3.5 h-3.5 text-amber-300" />
                     <span>Recent Auction Results</span>
@@ -580,9 +580,9 @@ export function BiddingRoomView({ user, socket, onUserUpdate, onLeave }: Bidding
         </div>
 
         {/* RIGHT: LIVE BID FEED + AUCTION CHAT */}
-        <div className="lg:col-span-5 xl:col-span-4 flex flex-col gap-3 min-h-0">
+        <div className="shrink-0 lg:shrink lg:col-span-5 xl:col-span-4 flex flex-col gap-3 lg:min-h-0">
           {/* Live Bid History */}
-          <div className="rounded-3xl bg-slate-900/92 backdrop-blur-md border-2 border-slate-700 p-3.5 flex flex-col min-h-[160px] max-h-[34dvh]">
+          <div className="shrink-0 lg:shrink rounded-3xl bg-slate-900/92 backdrop-blur-md border-2 border-slate-700 p-3.5 flex flex-col min-h-[160px] max-h-[260px] lg:max-h-[34dvh]">
             <div className="text-xs font-extrabold uppercase tracking-wider text-amber-300 flex items-center justify-between mb-2">
               <span>Live Bid Feed</span>
               <span className="font-num text-slate-400">{state?.bids.length || 0} bids</span>
@@ -613,7 +613,7 @@ export function BiddingRoomView({ user, socket, onUserUpdate, onLeave }: Bidding
           </div>
 
           {/* Live Auction Chat */}
-          <div className="flex-1 min-h-[200px] rounded-3xl bg-slate-900/92 backdrop-blur-md border-2 border-slate-700 p-3.5 flex flex-col">
+          <div className="shrink-0 lg:flex-1 min-h-[200px] max-h-[300px] lg:max-h-none rounded-3xl bg-slate-900/92 backdrop-blur-md border-2 border-slate-700 p-3.5 flex flex-col">
             <div className="text-xs font-extrabold uppercase tracking-wider text-sky-300 mb-2">
               Auction Floor Chat
             </div>

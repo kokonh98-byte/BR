@@ -171,7 +171,7 @@ export function MainMenu({
   const xpPct = Math.min(100, Math.round((user.xp / nextXp) * 100));
 
   return (
-    <div className="relative w-screen h-dvh overflow-y-auto overflow-x-hidden lg:overflow-hidden select-none game-scroll">
+    <div className="relative w-screen h-dvh overflow-y-auto overflow-x-hidden lg:[@media(min-height:600px)]:overflow-hidden select-none game-scroll flex flex-col">
       <canvas
         ref={canvasRef}
         onClick={() => {
@@ -182,15 +182,21 @@ export function MainMenu({
       />
 
       {/* TOP BAR */}
-      <div className="relative z-10 flex flex-wrap items-start justify-between gap-2 px-3 sm:px-5 pt-2.5 sm:pt-4 [@media(max-height:500px)]:pt-2 pointer-events-none">
+      <div
+        className="relative z-10 shrink-0 flex flex-wrap items-center justify-between gap-2 pt-2 sm:pt-3 [@media(max-height:520px)]:pt-1.5 pb-1 pointer-events-none"
+        style={{
+          paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
+          paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
+        }}
+      >
         <div className="pointer-events-auto">
           <div className="flex items-center gap-2">
-            <h1 className="font-display text-3xl sm:text-5xl lg:text-6xl [@media(max-height:500px)]:text-3xl font-bold tracking-tight leading-none -rotate-2">
+            <h1 className="font-display text-2xl sm:text-4xl lg:text-6xl [@media(max-height:520px)]:text-2xl font-bold tracking-tight leading-none -rotate-2">
               <span className="text-white text-outline-lg">Ball</span>{' '}
               <span className="text-amber-400 text-outline-lg">Run</span>
             </h1>
           </div>
-          <p className="text-[11px] sm:text-xs font-bold text-white/90 text-outline-sm pl-1 mt-0.5">
+          <p className="text-[10px] sm:text-xs font-bold text-white/90 text-outline-sm pl-1 mt-0.5 [@media(max-height:520px)]:hidden">
             Developed by kokohack
           </p>
         </div>
@@ -313,12 +319,18 @@ export function MainMenu({
       </div>
 
       {/* RESPONSIVE BODY: Open center viewport on landscape & desktop so runner & background stay clear */}
-      <div className="relative z-10 px-3 sm:px-5 pt-2 sm:pt-3 pb-14 lg:p-0 flex flex-col sm:flex-row sm:justify-between lg:block gap-3 items-start pointer-events-none">
-        {/* LEFT COLUMN: Singleplayer, Marketplace, Multiplayer & Profile Card */}
-        <div className="w-full sm:w-[240px] md:w-[275px] lg:absolute lg:left-5 lg:top-24 lg:w-[315px] flex flex-col gap-2 [@media(max-height:500px)]:gap-1.5 pointer-events-auto">
+      <div
+        className="relative z-10 flex-1 pt-1.5 sm:pt-2 pb-14 lg:[@media(min-height:600px)]:p-0 flex flex-col sm:flex-row sm:justify-between lg:[@media(min-height:600px)]:block gap-2.5 items-start pointer-events-none"
+        style={{
+          paddingLeft: 'max(0.75rem, env(safe-area-inset-left))',
+          paddingRight: 'max(0.75rem, env(safe-area-inset-right))',
+        }}
+      >
+        {/* LEFT COLUMN: Singleplayer, Multiplayer & Profile Card */}
+        <div className="w-full sm:w-[240px] md:w-[265px] lg:[@media(min-height:600px)]:absolute lg:[@media(min-height:600px)]:left-5 lg:[@media(min-height:600px)]:top-24 lg:[@media(min-height:600px)]:w-[315px] flex flex-col gap-1.5 sm:gap-2 [@media(max-height:520px)]:gap-1.5 pointer-events-auto">
           <button
             onClick={() => { sound.click(); onPlaySingle(); }}
-            className="arcade-btn h-12 sm:h-12 [@media(max-height:500px)]:h-10 px-4 sm:px-5 rounded-2xl bg-gradient-to-b from-white to-slate-100 border border-white/60 shadow-[0_6px_20px_rgba(15,23,42,0.45)] lg:-skew-x-6 flex items-center gap-3 cursor-pointer"
+            className="arcade-btn h-11 sm:h-12 [@media(max-height:520px)]:h-9 px-3.5 sm:px-5 rounded-2xl bg-gradient-to-b from-white to-slate-100 border border-white/60 shadow-[0_6px_20px_rgba(15,23,42,0.45)] lg:[@media(min-height:600px)]:-skew-x-6 flex items-center gap-2.5 cursor-pointer"
           >
             <span className="lg:skew-x-6 w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center text-base font-bold shrink-0">
               🏃
@@ -519,11 +531,11 @@ export function MainMenu({
         </div>
 
         {/* RIGHT COLUMN */}
-        <div className="w-full sm:w-[230px] md:w-[265px] lg:absolute lg:right-5 lg:top-20 lg:w-[295px] flex flex-col gap-2 [@media(max-height:500px)]:gap-1.5 pointer-events-auto">
+        <div className="w-full sm:w-[235px] md:w-[260px] lg:[@media(min-height:600px)]:absolute lg:[@media(min-height:600px)]:right-5 lg:[@media(min-height:600px)]:top-20 lg:[@media(min-height:600px)]:w-[295px] flex flex-col gap-1.5 sm:gap-2 [@media(max-height:520px)]:gap-1 pointer-events-auto">
           {canEnterAdminPanel(user) && onOpenAdminPanel && (
             <button
               onClick={() => { sound.click(); onOpenAdminPanel(); }}
-              className="arcade-btn h-10 [@media(max-height:500px)]:h-9 px-4 rounded-xl bg-gradient-to-r from-rose-600 via-red-600 to-amber-500 border-[3px] border-white text-white font-display text-sm font-extrabold flex items-center justify-center gap-2 shadow-xl cursor-pointer"
+              className="arcade-btn h-10 [@media(max-height:520px)]:h-8 px-3 rounded-xl bg-gradient-to-r from-rose-600 via-red-600 to-amber-500 border-[3px] border-white text-white font-display text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 shadow-xl cursor-pointer"
             >
               <Shield className="w-4 h-4" />
               <span>ADMIN PANEL CONTROL</span>

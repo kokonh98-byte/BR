@@ -258,7 +258,7 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
       onClick={handleClose}
     >
       <div
-        className={`w-full max-w-[740px] max-h-[92dvh] flex flex-col rounded-3xl border shadow-2xl overflow-hidden ${panelClass} ${
+        className={`w-full max-w-[740px] max-h-[94dvh] flex flex-col rounded-3xl border shadow-2xl overflow-hidden ${panelClass} ${
           isPrem
             ? 'bg-slate-900/95 border-indigo-400/50 text-white'
             : 'bg-slate-900/95 border-amber-400/45 text-white'
@@ -267,7 +267,7 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
       >
         {/* HEADER */}
         <div
-          className={`border-b border-white/10 px-4 py-3 flex flex-wrap items-center justify-between gap-2 ${
+          className={`shrink-0 border-b border-white/10 px-3 sm:px-4 py-2 sm:py-3 [@media(max-height:540px)]:py-1.5 flex flex-wrap items-center justify-between gap-2 ${
             isPrem
               ? 'bg-gradient-to-r from-[#003087] via-[#0070ba] to-indigo-700 text-white'
               : 'bg-gradient-to-r from-amber-500/90 to-orange-600/90 text-slate-950'
@@ -303,14 +303,14 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
         </div>
 
         {/* NORMAL SHOP vs PREM SHOP SWITCHER */}
-        <div className="px-3 sm:px-4 py-2.5 flex items-center gap-2 sm:gap-3 border-b border-white/10 bg-slate-950/70">
+        <div className="shrink-0 px-3 sm:px-4 py-2 [@media(max-height:540px)]:py-1.5 flex items-center gap-2 sm:gap-3 border-b border-white/10 bg-slate-950/70">
           <button
             onClick={() => {
               sound.tab();
               setShopMode('normal');
               setActiveSession(null);
             }}
-            className={`arcade-btn flex-1 py-2 rounded-xl border font-display text-sm font-bold flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap ${
+            className={`arcade-btn flex-1 py-1.5 sm:py-2 rounded-xl border font-display text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer whitespace-nowrap ${
               shopMode === 'normal'
                 ? 'bg-gradient-to-b from-amber-400 to-orange-500 border-amber-300 text-slate-950 shadow'
                 : 'bg-slate-800/80 border-white/10 text-slate-300 hover:bg-slate-800'
@@ -324,7 +324,7 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
               sound.tab();
               setShopMode('prem');
             }}
-            className={`arcade-btn flex-1 py-2 rounded-xl border font-display text-sm font-bold flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap ${
+            className={`arcade-btn flex-1 py-1.5 sm:py-2 rounded-xl border font-display text-xs sm:text-sm font-bold flex items-center justify-center gap-1.5 sm:gap-2 cursor-pointer whitespace-nowrap ${
               shopMode === 'prem'
                 ? 'bg-gradient-to-b from-[#635bff] to-[#4338ca] border-indigo-300 text-white shadow'
                 : 'bg-slate-800/80 border-white/10 text-slate-300 hover:bg-slate-800'
@@ -338,8 +338,8 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
         {shopMode === 'normal' ? (
           <>
             {/* CURRENCY FILTER + CATEGORY TABS */}
-            <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-slate-900/95">
-              <div className="flex items-center gap-1.5 overflow-x-auto game-scroll flex-1 min-w-0">
+            <div className="shrink-0 px-3 py-1.5 sm:py-2 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-slate-900/95">
+              <div className="flex items-center gap-1.5 overflow-x-auto game-scroll flex-1 min-w-0 pb-2">
                 {TABS.map(t => (
                   <button
                     key={t.id}

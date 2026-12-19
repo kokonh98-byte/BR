@@ -861,11 +861,11 @@ export function RunCrewsModal({
                       <div
                         key={c.id}
                         style={{ borderColor: isMine ? '#22d3ee' : `${c.color}66` }}
-                        className={`rounded-2xl border-2 p-3 sm:p-3.5 flex flex-wrap items-center justify-between gap-3 ${
+                        className={`rounded-2xl border-2 p-3 sm:p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 ${
                           isMine ? 'bg-cyan-950/45' : 'bg-slate-800/80'
                         }`}
                       >
-                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <div className="flex items-center gap-3 w-full sm:w-auto min-w-0 sm:flex-1">
                           <div
                             className={`w-9 h-9 rounded-xl font-num text-sm font-extrabold flex items-center justify-center border shrink-0 ${
                               c.rank === 1
@@ -882,16 +882,16 @@ export function RunCrewsModal({
 
                           <div
                             style={{ background: `${c.color}25`, borderColor: c.color }}
-                            className="w-12 h-12 rounded-2xl border-2 flex items-center justify-center text-2xl shrink-0"
+                            className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl border-2 flex items-center justify-center text-2xl shrink-0"
                           >
                             {resolvedEmblem}
                           </div>
 
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span
                                 style={{ borderColor: c.color, color: c.color }}
-                                className="px-2 py-0.5 rounded bg-slate-950 border font-num text-xs font-extrabold"
+                                className="px-2 py-0.5 rounded bg-slate-950 border font-num text-xs font-extrabold whitespace-nowrap"
                               >
                                 [{c.tag}]
                               </span>
@@ -899,12 +899,12 @@ export function RunCrewsModal({
                                 {c.name}
                               </h3>
                               {bMeta.badge && (
-                                <span className="px-2 py-0.5 rounded-full bg-fuchsia-500/20 border border-fuchsia-400/60 text-fuchsia-200 text-[10px] font-extrabold">
+                                <span className="px-2 py-0.5 rounded-full bg-fuchsia-500/20 border border-fuchsia-400/60 text-fuchsia-200 text-[10px] font-extrabold whitespace-nowrap">
                                   {bMeta.badge}
                                 </span>
                               )}
                               {isMine && (
-                                <span className="px-2 py-0.5 rounded bg-cyan-400 text-slate-950 text-[10px] font-extrabold">
+                                <span className="px-2 py-0.5 rounded bg-cyan-400 text-slate-950 text-[10px] font-extrabold whitespace-nowrap">
                                   YOUR CREW
                                 </span>
                               )}
@@ -912,18 +912,18 @@ export function RunCrewsModal({
                             <div className="text-xs text-slate-300 truncate mt-0.5">
                               {c.description || `Led by ${c.leaderUsername}`}
                             </div>
-                            <div className="flex items-center gap-2 mt-1 text-[11px] text-slate-400 font-num flex-wrap">
-                              <span>
+                            <div className="flex items-center gap-x-2 gap-y-0.5 mt-1 text-[11px] text-slate-400 font-num flex-wrap">
+                              <span className="whitespace-nowrap">
                                 👥 {c.memberCount} / {maxCap}
                               </span>
                               <span>·</span>
-                              <span>👑 {c.leaderUsername}</span>
+                              <span className="truncate max-w-[140px]">👑 {c.leaderUsername}</span>
                               <span>·</span>
-                              <span className="text-fuchsia-300">⚡ {c.boostCount || 0} Boosts</span>
+                              <span className="text-fuchsia-300 whitespace-nowrap">⚡ {c.boostCount || 0} Boosts</span>
                               {c.topMembers.length > 0 && (
                                 <>
                                   <span>·</span>
-                                  <span className="text-slate-300">
+                                  <span className="text-slate-300 whitespace-nowrap">
                                     MVP: {c.topMembers[0].username} ({c.topMembers[0].weeklyPoints} pts)
                                   </span>
                                 </>
@@ -932,60 +932,62 @@ export function RunCrewsModal({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2.5 shrink-0 ml-auto flex-wrap">
-                          <div className="text-right mr-1">
-                            <div className="text-[10px] uppercase font-bold text-amber-300">Weekly War</div>
-                            <div className="font-num text-lg font-extrabold text-amber-300 leading-tight">
+                        <div className="flex items-center justify-between sm:justify-end gap-2.5 w-full sm:w-auto pt-2 sm:pt-0 border-t border-white/10 sm:border-t-0 shrink-0">
+                          <div className="text-left sm:text-right mr-1">
+                            <div className="text-[10px] uppercase font-bold text-amber-300 whitespace-nowrap">Weekly War</div>
+                            <div className="font-num text-base sm:text-lg font-extrabold text-amber-300 leading-tight whitespace-nowrap">
                               {c.weeklyPoints.toLocaleString()} pts
                             </div>
-                            <div className="text-[10px] text-slate-400 font-num">
+                            <div className="text-[10px] text-slate-400 font-num whitespace-nowrap">
                               All-time: {c.totalPoints.toLocaleString()}
                             </div>
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => {
-                              sound.click();
-                              setStripeTestSession(null);
-                              setBoostTarget({
-                                id: c.id,
-                                name: c.name,
-                                tag: c.tag,
-                                emblem: resolvedEmblem,
-                                color: c.color,
-                                boostCount: c.boostCount || 0,
-                              });
-                            }}
-                            className="arcade-btn px-3 py-2 rounded-xl bg-gradient-to-b from-fuchsia-400 to-purple-600 border-2 border-slate-950 text-white font-display text-xs font-extrabold flex items-center gap-1 cursor-pointer shadow"
-                          >
-                            <Zap className="w-3.5 h-3.5" />
-                            <span>Boost</span>
-                          </button>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                sound.click();
+                                setStripeTestSession(null);
+                                setBoostTarget({
+                                  id: c.id,
+                                  name: c.name,
+                                  tag: c.tag,
+                                  emblem: resolvedEmblem,
+                                  color: c.color,
+                                  boostCount: c.boostCount || 0,
+                                });
+                              }}
+                              className="arcade-btn px-3 py-2 rounded-xl bg-gradient-to-b from-fuchsia-400 to-purple-600 border-2 border-slate-950 text-white font-display text-xs font-extrabold flex items-center gap-1 cursor-pointer shadow whitespace-nowrap"
+                            >
+                              <Zap className="w-3.5 h-3.5" />
+                              <span>Boost</span>
+                            </button>
 
-                          {!myCrew && (
-                            c.hasPendingRequest ? (
-                              <button
-                                disabled={busy}
-                                onClick={() => void handleCancelRequest(c.id)}
-                                className="px-3 py-2 rounded-xl bg-slate-700 hover:bg-rose-600 border-2 border-slate-950 text-amber-200 font-display text-xs font-extrabold cursor-pointer"
-                              >
-                                Pending · Cancel
-                              </button>
-                            ) : c.memberCount < maxCap ? (
-                              <button
-                                disabled={busy}
-                                onClick={() => void handleRequestJoin(c.id)}
-                                className="arcade-btn px-3.5 py-2 rounded-xl bg-emerald-400 hover:bg-emerald-300 border-2 border-slate-950 text-slate-950 font-display text-xs font-extrabold cursor-pointer"
-                              >
-                                Request Join
-                              </button>
-                            ) : (
-                              <span className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-[11px] font-bold text-slate-400">
-                                Full
-                              </span>
-                            )
-                          )}
+                            {!myCrew && (
+                              c.hasPendingRequest ? (
+                                <button
+                                  disabled={busy}
+                                  onClick={() => void handleCancelRequest(c.id)}
+                                  className="px-3 py-2 rounded-xl bg-slate-700 hover:bg-rose-600 border-2 border-slate-950 text-amber-200 font-display text-xs font-extrabold cursor-pointer whitespace-nowrap"
+                                >
+                                  Pending · Cancel
+                                </button>
+                              ) : c.memberCount < maxCap ? (
+                                <button
+                                  disabled={busy}
+                                  onClick={() => void handleRequestJoin(c.id)}
+                                  className="arcade-btn px-3.5 py-2 rounded-xl bg-emerald-400 hover:bg-emerald-300 border-2 border-slate-950 text-slate-950 font-display text-xs font-extrabold cursor-pointer whitespace-nowrap"
+                                >
+                                  Request Join
+                                </button>
+                              ) : (
+                                <span className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-[11px] font-bold text-slate-400 whitespace-nowrap">
+                                  Full
+                                </span>
+                              )
+                            )}
+                          </div>
                         </div>
                       </div>
                     );

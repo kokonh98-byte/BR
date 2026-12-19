@@ -418,6 +418,39 @@ export function GameCanvas({
   const openWagerPendingRef = useRef(Boolean(openWagerOnJoin));
   openWagerPendingRef.current = Boolean(openWagerOnJoin) || openWagerPendingRef.current;
 
+  // Auto-shrinking expandable Powerups bar (big at start, tiny during play, tap once to expand big)
+  const [powerupBarExpanded, setPowerupBarExpanded] = useState(true);
+  const powerupCollapseTimerRef = useRef<number | null>(null);
+  const schedulePowerupCollapse = useCallback((delayMs: number) => {
+    if (powerupCollapseTimerRef.current) {
+      window.clearTimeout(powerupCollapseTimerRef.current);
+      powerupCollapseTimerRef.current = null;
+    }
+    powerupCollapseTimerRef.current = window.setTimeout(() => {
+      setPowerupBarExpanded(false);
+      powerupCollapseTimerRef.current = null;
+    }, delayMs);
+  }, []);
+
+  useEffect(() => {
+    if (phase === 'countdown') {
+      if (powerupCollapseTimerRef.current) {
+        window.clearTimeout(powerupCollapseTimerRef.current);
+        powerupCollapseTimerRef.current = null;
+      }
+      setPowerupBarExpanded(true);
+    } else if (phase === 'playing') {
+      setPowerupBarExpanded(true);
+      schedulePowerupCollapse(3500);
+    }
+    return () => {
+      if (powerupCollapseTimerRef.current) {
+        window.clearTimeout(powerupCollapseTimerRef.current);
+        powerupCollapseTimerRef.current = null;
+      }
+    };
+  }, [phase, schedulePowerupCollapse]);
+
   const userRef = useRef(user);
   userRef.current = user;
   const customLevelRef = useRef(customLevel);
@@ -1088,11 +1121,12 @@ export function GameCanvas({
         spawnBurst(px, py, col, 18, 'spark', 1.25);
         spawnRing(px, py, col, 64);
         spawnPopup(px, py - 24, `${POWERUP_INFO[key].name}!`, '#fde047');
+        schedulePowerupCollapse(900);
       } catch {
         // Ignore if out of stock
       }
     },
-    [token, onUserUpdate],
+    [token, onUserUpdate, schedulePowerupCollapse],
   );
 
   const handleLevelComplete = useCallback(async () => {
@@ -2362,105 +2396,194 @@ export function GameCanvas({
         </div>
       )}
 
-      {/* BOTTOM POWERUP HOTBAR + L/R MOVE + JUMP & SLIDE */}
+      {/* BOTTOM CORNER TOUCH CONTROLS: SLIDE (bottom-left) · AUTO-SHRINK POWERUPS (bottom-center) · JUMP (bottom-right) */}
       {(phase === 'playing' || phase === 'countdown') && (
-        <div className="absolute bottom-2.5 sm:bottom-3 left-1/2 -translate-x-1/2 z-20 max-w-[97vw] flex items-center gap-1 sm:gap-1.5 bg-slate-950/80 backdrop-blur-md border border-white/15 rounded-2xl px-2 sm:px-2.5 py-1.5 shadow-2xl overflow-x-auto game-scroll">
-          {HOTBAR_KEYS.map(({ key, shortcut }) => {
-            const info = POWERUP_INFO[key];
-            const count = user.powerups[key] || 0;
-            return (
+        <>
+          {/* BOTTOM-LEFT: SLIDE + subtle L/R move buttons */}
+          <div
+            className="absolute z-20 flex items-end gap-1.5 sm:gap-2 pointer-events-auto"
+            style={{
+              left: 'max(0.75rem, env(safe-area-inset-left))',
+              bottom: 'max(0.75rem, env(safe-area-inset-bottom))',
+            }}
+          >
+            <button
+              type="button"
+              onPointerDown={e => {
+                e.stopPropagation();
+                triggerSlideStart();
+              }}
+              onPointerUp={e => {
+                e.stopPropagation();
+                triggerSlideEnd();
+              }}
+              onPointerLeave={triggerSlideEnd}
+              onPointerCancel={triggerSlideEnd}
+              aria-label="Slide"
+              className="w-[74px] h-[74px] sm:w-20 sm:h-20 rounded-2xl border-2 border-amber-300/75 bg-amber-500/30 active:bg-amber-400/55 active:scale-95 backdrop-blur-sm text-amber-100 font-display text-xs sm:text-sm font-extrabold flex flex-col items-center justify-center gap-0.5 shadow-[0_6px_20px_rgba(0,0,0,0.45)] cursor-pointer touch-none select-none transition-transform"
+            >
+              <span className="text-xl sm:text-2xl leading-none">⬇</span>
+              <span>SLIDE</span>
+              <span className="hidden lg:block text-[9px] text-amber-200/80 font-num">S / ↓</span>
+            </button>
+
+            <div className="flex items-center gap-1 pb-1">
               <button
-                key={key}
+                type="button"
+                onPointerDown={e => {
+                  e.stopPropagation();
+                  gRef.current.moveLeft = true;
+                }}
+                onPointerUp={e => {
+                  e.stopPropagation();
+                  gRef.current.moveLeft = false;
+                }}
+                onPointerLeave={() => {
+                  gRef.current.moveLeft = false;
+                }}
+                onPointerCancel={() => {
+                  gRef.current.moveLeft = false;
+                }}
+                title="Move Left (A / ←)"
+                className="w-10 h-11 sm:w-11 sm:h-11 rounded-xl border border-white/25 bg-slate-950/60 active:bg-slate-800/90 backdrop-blur-sm text-white font-display text-sm font-bold flex items-center justify-center cursor-pointer touch-none select-none"
+              >
+                ◀
+              </button>
+              <button
+                type="button"
+                onPointerDown={e => {
+                  e.stopPropagation();
+                  gRef.current.moveRight = true;
+                }}
+                onPointerUp={e => {
+                  e.stopPropagation();
+                  gRef.current.moveRight = false;
+                }}
+                onPointerLeave={() => {
+                  gRef.current.moveRight = false;
+                }}
+                onPointerCancel={() => {
+                  gRef.current.moveRight = false;
+                }}
+                title="Move Right (D / →)"
+                className="w-10 h-11 sm:w-11 sm:h-11 rounded-xl border border-white/25 bg-slate-950/60 active:bg-slate-800/90 backdrop-blur-sm text-white font-display text-sm font-bold flex items-center justify-center cursor-pointer touch-none select-none"
+              >
+                ▶
+              </button>
+            </div>
+          </div>
+
+          {/* BOTTOM-CENTER: AUTO-SHRINKING POWERUPS DOCK (big at start, tiny during play, single tap expands big) */}
+          <div
+            className="absolute z-20 left-1/2 -translate-x-1/2 pointer-events-auto transition-all duration-300"
+            style={{
+              bottom: 'max(0.55rem, env(safe-area-inset-bottom))',
+            }}
+          >
+            {powerupBarExpanded ? (
+              <div className="flex flex-col items-center gap-1">
+                <div className="flex items-center gap-1.5 bg-slate-950/88 backdrop-blur-md border border-amber-400/50 rounded-2xl px-2.5 py-2 shadow-[0_8px_28px_rgba(0,0,0,0.6)] max-w-[66vw] sm:max-w-[72vw] overflow-x-auto game-scroll">
+                  {HOTBAR_KEYS.map(({ key, shortcut }) => {
+                    const info = POWERUP_INFO[key];
+                    const count = user.powerups[key] || 0;
+                    return (
+                      <button
+                        type="button"
+                        key={key}
+                        onClick={e => {
+                          e.stopPropagation();
+                          if (count > 0) {
+                            void activatePowerUp(key);
+                          } else {
+                            schedulePowerupCollapse(2200);
+                          }
+                        }}
+                        title={`${info.name} (${shortcut})`}
+                        className={`relative w-11 h-11 sm:w-12 sm:h-12 rounded-xl border bg-slate-800/95 active:scale-95 flex items-center justify-center text-xl sm:text-2xl cursor-pointer shrink-0 transition-transform ${
+                          count > 0 ? 'border-amber-300/60 hover:bg-slate-700' : 'border-white/10 opacity-40'
+                        }`}
+                      >
+                        <span>{info.icon}</span>
+                        <span className="absolute -top-1 -right-1 px-1 rounded-md bg-amber-400 text-slate-950 font-num text-[9px] font-extrabold leading-tight">
+                          {count}
+                        </span>
+                        <span className="hidden lg:block absolute -bottom-1 left-1/2 -translate-x-1/2 px-1 rounded bg-slate-950 text-white font-num text-[8px] font-bold">
+                          {shortcut}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      if (powerupCollapseTimerRef.current) {
+                        window.clearTimeout(powerupCollapseTimerRef.current);
+                        powerupCollapseTimerRef.current = null;
+                      }
+                      setPowerupBarExpanded(false);
+                    }}
+                    title="Minimize powerups"
+                    className="w-7 h-10 rounded-lg bg-slate-800/80 border border-white/15 text-slate-300 text-xs font-bold flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    ▾
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
                 onClick={e => {
                   e.stopPropagation();
-                  activatePowerUp(key);
+                  sound.click();
+                  setPowerupBarExpanded(true);
+                  schedulePowerupCollapse(4500);
                 }}
-                title={`${info.name} (${shortcut})`}
-                className={`relative w-9 h-9 sm:w-11 sm:h-11 rounded-xl border border-white/15 bg-slate-800/90 hover:bg-slate-700 flex items-center justify-center text-base sm:text-xl cursor-pointer shrink-0 transition-colors ${
-                  count <= 0 ? 'opacity-45' : ''
-                }`}
+                aria-label="Open Powerups"
+                className="flex items-center gap-1 bg-slate-950/65 hover:bg-slate-900/85 active:scale-95 backdrop-blur-sm border border-white/20 rounded-full px-2 py-1 shadow-lg cursor-pointer transition-all"
               >
-                <span>{info.icon}</span>
-                <span className="absolute -top-1 -right-1 px-1 rounded-md bg-amber-400 text-slate-950 font-num text-[9px] font-extrabold">
-                  {count}
-                </span>
-                <span className="hidden sm:block absolute -bottom-1 left-1/2 -translate-x-1/2 px-1 rounded bg-slate-950 text-white font-num text-[9px] font-bold">
-                  {shortcut}
-                </span>
+                {HOTBAR_KEYS.map(({ key }) => {
+                  const info = POWERUP_INFO[key];
+                  const count = user.powerups[key] || 0;
+                  return (
+                    <span
+                      key={key}
+                      className={`relative w-6 h-6 rounded-full bg-slate-800/85 flex items-center justify-center text-xs ${
+                        count > 0 ? 'opacity-100 ring-1 ring-amber-400/50' : 'opacity-30'
+                      }`}
+                    >
+                      {info.icon}
+                      {count > 0 && (
+                        <span className="absolute -top-0.5 -right-0.5 min-w-[11px] h-[11px] px-0.5 rounded-full bg-amber-400 text-slate-950 font-num text-[7px] font-black flex items-center justify-center leading-none">
+                          {count}
+                        </span>
+                      )}
+                    </span>
+                  );
+                })}
               </button>
-            );
-          })}
+            )}
+          </div>
 
+          {/* BOTTOM-RIGHT: JUMP */}
           <button
+            type="button"
             onPointerDown={e => {
-              e.stopPropagation();
-              gRef.current.moveLeft = true;
-            }}
-            onPointerUp={e => {
-              e.stopPropagation();
-              gRef.current.moveLeft = false;
-            }}
-            onPointerLeave={() => {
-              gRef.current.moveLeft = false;
-            }}
-            onPointerCancel={() => {
-              gRef.current.moveLeft = false;
-            }}
-            title="Move Left (A / ←)"
-            className="relative h-9 sm:h-11 px-2.5 rounded-xl border border-white/25 bg-slate-800/90 hover:bg-slate-700 text-white font-display text-xs font-bold flex items-center justify-center cursor-pointer shrink-0 touch-none"
-          >
-            ◀
-          </button>
-
-          <button
-            onPointerDown={e => {
-              e.stopPropagation();
-              gRef.current.moveRight = true;
-            }}
-            onPointerUp={e => {
-              e.stopPropagation();
-              gRef.current.moveRight = false;
-            }}
-            onPointerLeave={() => {
-              gRef.current.moveRight = false;
-            }}
-            onPointerCancel={() => {
-              gRef.current.moveRight = false;
-            }}
-            title="Move Right (D / →)"
-            className="relative h-9 sm:h-11 px-2.5 rounded-xl border border-white/25 bg-slate-800/90 hover:bg-slate-700 text-white font-display text-xs font-bold flex items-center justify-center cursor-pointer shrink-0 touch-none"
-          >
-            ▶
-          </button>
-
-          <button
-            onPointerDown={e => {
-              e.stopPropagation();
-              triggerSlideStart();
-            }}
-            onPointerUp={e => {
-              e.stopPropagation();
-              triggerSlideEnd();
-            }}
-            onPointerLeave={triggerSlideEnd}
-            onPointerCancel={triggerSlideEnd}
-            className="relative h-9 sm:h-11 px-2.5 sm:px-3 rounded-xl border border-amber-400/40 bg-amber-500/20 hover:bg-amber-500/35 text-amber-200 font-display text-[11px] sm:text-xs font-bold flex flex-col items-center justify-center cursor-pointer shrink-0 touch-none"
-          >
-            <span>SLIDE</span>
-            <span className="hidden sm:block text-[9px] text-amber-300">S / ↓</span>
-          </button>
-
-          <button
-            onClick={e => {
               e.stopPropagation();
               triggerJump();
             }}
-            className="relative h-9 sm:h-11 px-2.5 sm:px-3 rounded-xl border border-sky-400/45 bg-sky-500/25 hover:bg-sky-500/40 text-white font-display text-[11px] sm:text-xs font-bold flex flex-col items-center justify-center cursor-pointer shrink-0"
+            aria-label="Jump"
+            style={{
+              right: 'max(0.75rem, env(safe-area-inset-right))',
+              bottom: 'max(0.75rem, env(safe-area-inset-bottom))',
+            }}
+            className="absolute z-20 w-[82px] h-[82px] sm:w-22 sm:h-22 rounded-full border-2 border-sky-300/80 bg-sky-500/35 active:bg-sky-400/60 active:scale-95 backdrop-blur-sm text-white font-display text-sm sm:text-base font-extrabold flex flex-col items-center justify-center gap-0.5 shadow-[0_6px_22px_rgba(0,0,0,0.5)] cursor-pointer touch-none select-none transition-transform pointer-events-auto"
           >
+            <span className="text-2xl sm:text-3xl leading-none">⬆</span>
             <span>JUMP</span>
-            <span className="hidden sm:block text-[9px] text-sky-300">Space</span>
+            <span className="hidden lg:block text-[9px] text-sky-200/85 font-num">Space</span>
           </button>
-        </div>
+        </>
       )}
 
       {/* PAUSE OVERLAY */}
@@ -2624,10 +2747,10 @@ export function GameCanvas({
                 </div>
               )}
 
-              {/* 2-Column Body */}
-              <div className="grid grid-cols-1 md:grid-cols-12 gap-4 mt-3 flex-1 min-h-0">
+              {/* 2-Column Body (stacks cleanly on mobile/portrait without overlapping) */}
+              <div className="flex flex-col md:grid md:grid-cols-12 gap-3.5 mt-3 shrink-0">
                 {/* LEFT COLUMN: 4 Runner Slots + Wager Panel + Start Buttons */}
-                <div className="md:col-span-7 flex flex-col gap-3 min-h-0">
+                <div className="md:col-span-7 flex flex-col gap-3 shrink-0">
                   <div className="flex items-center justify-between text-xs text-slate-300">
                     <span>
                       {lobbyPlayers.length < 2
@@ -2721,10 +2844,10 @@ export function GameCanvas({
 
                   {/* WAGER GAME PANEL */}
                   <div className="rounded-xl bg-gradient-to-br from-slate-800/95 to-slate-900 border-2 border-amber-500/50 p-3">
-                    <div className="flex items-center justify-between gap-2 mb-2">
-                      <div className="flex items-center gap-2">
-                        <Swords className="w-4 h-4 text-amber-400" />
-                        <span className="font-display font-bold text-sm text-amber-300">
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Swords className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span className="font-display font-bold text-sm text-amber-300 leading-tight">
                           Wager Game (Winner Takes All)
                         </span>
                       </div>
@@ -2736,7 +2859,7 @@ export function GameCanvas({
                             setWagerItems([]);
                             setShowWagerModal(true);
                           }}
-                          className="arcade-btn px-3 py-1 rounded-lg bg-gradient-to-b from-amber-400 to-amber-500 border-2 border-slate-950 text-slate-950 font-display text-xs font-extrabold cursor-pointer"
+                          className="arcade-btn shrink-0 whitespace-nowrap px-3 py-1.5 rounded-lg bg-gradient-to-b from-amber-400 to-amber-500 border-2 border-slate-950 text-slate-950 font-display text-xs font-extrabold cursor-pointer"
                         >
                           + Wager Game
                         </button>
@@ -2831,7 +2954,7 @@ export function GameCanvas({
                 </div>
 
                 {/* RIGHT COLUMN: LIVE LOBBY CHATROOM */}
-                <div className="md:col-span-5 flex flex-col rounded-xl bg-slate-950/75 border-2 border-slate-700/90 overflow-hidden min-h-[240px] max-h-[380px]">
+                <div className="md:col-span-5 flex flex-col rounded-xl bg-slate-950/75 border-2 border-slate-700/90 overflow-hidden min-h-[220px] max-h-[340px] shrink-0">
                   <div className="px-3 py-2 bg-slate-800/90 border-b border-slate-700 flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       <MessageCircle className="w-4 h-4 text-sky-400" />

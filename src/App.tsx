@@ -29,6 +29,7 @@ import { SingleplayerModal } from './components/SingleplayerModal';
 import { TradeModal } from './components/TradeModal';
 import { TradeReputationPromptModal } from './components/TradeReputationPromptModal';
 import { ACHIEVEMENTS, applyCatalogState, subscribeCatalog } from './data/catalog';
+import { useDeviceLayout } from './hooks/useDeviceLayout';
 import {
   hasAnyCommandPermission,
   isStaffRank,
@@ -67,6 +68,7 @@ type ScreenView =
   | 'editor';
 
 export default function App() {
+  useDeviceLayout();
   const [token, setToken] = useState<string | null>(() => {
     try {
       return sessionStorage.getItem('ballrun_token');

@@ -399,11 +399,11 @@ export function MarketplaceView({
       <canvas ref={bgRef} className="fixed inset-0 w-full h-full pointer-events-none" />
       <div className="fixed inset-0 bg-slate-950/38 backdrop-blur-[2px] pointer-events-none" />
 
-      <div className="relative z-10 w-full max-w-[1220px] mx-auto flex-1 md:h-full flex flex-col p-2 sm:p-4 [@media(max-height:500px)]:p-2 gap-2">
+      <div className="relative z-10 w-full max-w-[1220px] mx-auto flex-1 md:h-full flex flex-col p-2 sm:p-4 [@media(max-height:540px)]:p-1.5 [@media(max-height:540px)]:gap-1.5 gap-2 safe-pad-x">
         {/* TOP DARK NEON-GLASS HEADER */}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-baseline gap-2 sm:gap-3">
-            <h1 className="font-display text-xl sm:text-3xl lg:text-4xl font-black tracking-tight text-white text-outline-lg">
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-1.5 sm:gap-2">
+          <div className="flex flex-wrap items-baseline gap-1.5 sm:gap-3">
+            <h1 className="font-display text-lg sm:text-3xl lg:text-4xl [@media(max-height:540px)]:text-lg font-black tracking-tight text-white text-outline-lg">
               MARKETPLACE
             </h1>
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -486,17 +486,17 @@ export function MarketplaceView({
         </div>
 
         {/* MIDDLE AREA: LEFT OFFERS + RIGHT ONLINE TRADERS */}
-        <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12 gap-2.5">
+        <div className="flex-1 min-h-0 grid grid-cols-1 sm:grid-cols-12 gap-2 [@media(max-height:540px)]:gap-1.5">
           {/* LEFT: DARK GLASS OFFERS BOARD + FILTER BAR (keeping NEW compact glossy tiles) */}
-          <div className="md:col-span-8 lg:col-span-9 flex flex-col min-h-[210px] md:min-h-0 rounded-2xl overflow-hidden border border-white/15 bg-slate-950/75 backdrop-blur-md shadow-2xl">
-            <div className="bg-slate-950/85 border-b border-white/10 px-3.5 py-2 flex items-center justify-between gap-2">
-              <span className="font-display text-xs sm:text-base font-extrabold tracking-wide text-white uppercase">
+          <div className="sm:col-span-8 lg:col-span-9 flex flex-col min-h-[180px] sm:min-h-0 rounded-2xl overflow-hidden border border-white/15 bg-slate-950/75 backdrop-blur-md shadow-2xl">
+            <div className="bg-slate-950/85 border-b border-white/10 px-3 py-1.5 [@media(max-height:540px)]:py-1 flex items-center justify-between gap-2 shrink-0">
+              <span className="font-display text-xs sm:text-base [@media(max-height:540px)]:text-xs font-extrabold tracking-wide text-white uppercase">
                 OFFERS ({offers.length})
               </span>
               <span className="text-[10px] sm:text-[11px] font-bold text-amber-300/90 truncate">
                 {myActiveOffer
-                  ? 'Your offer is live — hover any tile for details or click to manage'
-                  : 'Hover any tile for details & coins · Click to negotiate'}
+                  ? 'Your offer is live — tap to manage'
+                  : 'Tap any tile to negotiate · Hover for details'}
               </span>
             </div>
 
@@ -515,7 +515,7 @@ export function MarketplaceView({
                   </p>
                 </div>
               ) : (
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+                <div className="grid grid-cols-2 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-2 sm:gap-2.5">
                   {visibleOffers.map(offer => {
                     const rarity = getItemRarity(offer.makerItem);
                     const rarityMeta = getRarityMeta(rarity);
@@ -580,7 +580,7 @@ export function MarketplaceView({
                             e.currentTarget.click();
                           }
                         }}
-                        className={`group relative h-[60px] rounded-xl overflow-hidden flex items-center gap-2 px-2 bg-gradient-to-b from-[#2c313c] via-[#121620] to-[#080a0f] border text-white shadow-[0_3px_10px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.2)] transition-all select-none outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
+                        className={`group relative min-h-[62px] sm:h-[60px] rounded-xl overflow-hidden flex items-center gap-2 px-2 py-1.5 bg-gradient-to-b from-[#2c313c] via-[#121620] to-[#080a0f] border text-white shadow-[0_3px_10px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.2)] transition-all select-none outline-none focus-visible:ring-2 focus-visible:ring-sky-400 ${
                           mine
                             ? 'border-amber-300 ring-2 ring-amber-400/75 cursor-pointer hover:brightness-110 hover:-translate-y-0.5'
                             : busyWithOther
@@ -660,14 +660,14 @@ export function MarketplaceView({
             </div>
 
             {/* Bottom Offers Bar: Dark Glass Make Offer / Close Offer + 6 Colored Category Checkboxes */}
-            <div className="bg-slate-950/90 border-t border-white/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="shrink-0 bg-slate-950/90 border-t border-white/10 px-2.5 sm:px-3.5 py-2 [@media(max-height:540px)]:py-1.5 flex items-center justify-between gap-2 sm:gap-3">
               {myActiveOffer ? (
                 <button
                   onClick={() => {
                     sound.click();
                     socket?.emit('market:cancel_offer', { offerId: myActiveOffer.offerId });
                   }}
-                  className="arcade-btn h-10 px-5 rounded-xl bg-gradient-to-b from-rose-500 to-red-700 border border-white/20 text-white font-display text-sm sm:text-base font-bold flex items-center gap-1.5 shadow-lg cursor-pointer"
+                  className="arcade-btn shrink-0 h-9 sm:h-10 px-3 sm:px-5 rounded-xl bg-gradient-to-b from-rose-500 to-red-700 border border-white/20 text-white font-display text-xs sm:text-base font-bold flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
                 >
                   <X className="w-4 h-4 stroke-[3]" />
                   <span>Close Offer</span>
@@ -683,14 +683,14 @@ export function MarketplaceView({
                     setNewNote('');
                     setShowMakeOffer(true);
                   }}
-                  className="arcade-btn h-10 px-5 rounded-xl bg-gradient-to-b from-emerald-400 to-emerald-600 border border-white/25 text-white font-display text-sm sm:text-base font-bold flex items-center gap-1.5 shadow-lg cursor-pointer"
+                  className="arcade-btn shrink-0 h-9 sm:h-10 px-3 sm:px-5 rounded-xl bg-gradient-to-b from-emerald-400 to-emerald-600 border border-white/25 text-white font-display text-xs sm:text-base font-bold flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
                 >
                   <Plus className="w-4 h-4 stroke-[3]" />
                   <span>Make Offer</span>
                 </button>
               )}
 
-              <div className="flex flex-wrap items-center gap-3 sm:gap-4 bg-slate-900/80 px-3 py-1.5 rounded-xl border border-white/10">
+              <div className="flex items-center gap-2.5 sm:gap-4 bg-slate-900/80 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-xl border border-white/10 overflow-x-auto game-scroll min-w-0">
                 {CATEGORIES.map(cat => {
                   const checked = enabledCats[cat.id];
                   return (
@@ -701,15 +701,15 @@ export function MarketplaceView({
                         sound.click();
                         setEnabledCats(prev => ({ ...prev, [cat.id]: !prev[cat.id] }));
                       }}
-                      className="flex flex-col items-center gap-1 cursor-pointer group"
+                      className="flex flex-col items-center gap-0.5 sm:gap-1 cursor-pointer group shrink-0"
                     >
-                      <span className="text-[11px] font-bold text-slate-200 leading-none">{cat.label}</span>
+                      <span className="text-[10px] sm:text-[11px] font-bold text-slate-200 leading-none">{cat.label}</span>
                       <span
-                        className={`w-6 h-6 rounded-lg border-2 ${cat.boxBorder} flex items-center justify-center transition-colors ${
+                        className={`w-5 h-5 sm:w-6 sm:h-6 rounded-lg border-2 ${cat.boxBorder} flex items-center justify-center transition-colors ${
                           checked ? cat.checkBg : 'bg-slate-950/80'
                         }`}
                       >
-                        {checked && <Check className="w-4 h-4 text-slate-950 stroke-[3.5]" />}
+                        {checked && <Check className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-950 stroke-[3.5]" />}
                       </span>
                     </button>
                   );
@@ -719,8 +719,8 @@ export function MarketplaceView({
           </div>
 
           {/* RIGHT: ONLINE TRADERS (Dark Glass Header + Search + Full Skin Banners) */}
-          <div className="md:col-span-4 lg:col-span-3 flex flex-col min-h-[140px] max-h-56 md:max-h-none md:min-h-0 rounded-2xl overflow-hidden border border-white/15 bg-slate-950/75 backdrop-blur-md shadow-2xl">
-            <div className="bg-slate-950/85 border-b border-white/10 px-3.5 py-2 flex items-center justify-between">
+          <div className="sm:col-span-4 lg:col-span-3 flex flex-col min-h-[120px] max-h-48 sm:max-h-none sm:min-h-0 rounded-2xl overflow-hidden border border-white/15 bg-slate-950/75 backdrop-blur-md shadow-2xl">
+            <div className="bg-slate-950/85 border-b border-white/10 px-3 py-1.5 [@media(max-height:540px)]:py-1 flex items-center justify-between shrink-0">
               <span className="font-display text-xs sm:text-base font-extrabold tracking-wide text-white uppercase">
                 ONLINE TRADERS
               </span>
@@ -855,8 +855,8 @@ export function MarketplaceView({
         </div>
 
         {/* BOTTOM CHAT TERMINAL */}
-        <div className="h-32 sm:h-40 [@media(max-height:500px)]:h-28 flex flex-col rounded-2xl overflow-hidden border border-white/15 bg-slate-950/80 backdrop-blur-md text-white shadow-2xl shrink-0">
-          <div ref={chatBoxRef} className="flex-1 overflow-y-auto game-scroll px-3.5 py-2 space-y-1 font-mono text-xs sm:text-sm">
+        <div className="h-24 sm:h-36 [@media(max-height:540px)]:h-20 flex flex-col rounded-2xl overflow-hidden border border-white/15 bg-slate-950/80 backdrop-blur-md text-white shadow-2xl shrink-0">
+          <div ref={chatBoxRef} className="flex-1 overflow-y-auto game-scroll px-3 py-1.5 space-y-0.5 font-mono text-xs sm:text-sm">
             {chatLog.map(m => (
               <div key={m.id} className="leading-snug break-words">
                 {m.isSystem ? (

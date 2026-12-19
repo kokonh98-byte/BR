@@ -200,14 +200,14 @@ export function GlobalLeaderboardModal({
       onClick={handleClose}
     >
       <div
-        className={`w-full max-w-5xl max-h-[93dvh] flex flex-col rounded-3xl bg-slate-900 border-[4px] border-amber-400 text-white shadow-2xl overflow-hidden ${panelClass}`}
+        className={`w-full max-w-5xl max-h-[95dvh] flex flex-col rounded-3xl bg-slate-900 border-[4px] border-amber-400 text-white shadow-2xl overflow-hidden ${panelClass}`}
         onClick={e => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="bg-gradient-to-r from-slate-900 via-amber-950/40 to-slate-900 border-b-2 border-slate-700 px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-2xl bg-amber-400/20 border-2 border-amber-400 flex items-center justify-center shrink-0">
-              <Trophy className="w-6 h-6 text-amber-300" />
+        <div className="shrink-0 bg-gradient-to-r from-slate-900 via-amber-950/40 to-slate-900 border-b-2 border-slate-700 px-3 sm:px-5 py-2 sm:py-3 [@media(max-height:540px)]:py-1.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 sm:gap-3">
+            <div className="w-9 h-9 sm:w-11 sm:h-11 [@media(max-height:540px)]:w-8 [@media(max-height:540px)]:h-8 rounded-2xl bg-amber-400/20 border-2 border-amber-400 flex items-center justify-center shrink-0">
+              <Trophy className="w-5 h-5 sm:w-6 sm:h-6 text-amber-300" />
             </div>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
@@ -253,7 +253,7 @@ export function GlobalLeaderboardModal({
         </div>
 
         {/* Category Tabs */}
-        <div className="px-4 sm:px-5 py-2.5 bg-slate-950/75 border-b border-slate-800 grid grid-cols-2 lg:grid-cols-4 gap-2">
+        <div className="shrink-0 px-3 sm:px-5 py-1.5 sm:py-2.5 [@media(max-height:540px)]:py-1.5 bg-slate-950/75 border-b border-slate-800 grid grid-cols-2 sm:grid-cols-4 gap-1.5 sm:gap-2">
           {CATEGORY_TABS.map(tab => {
             const Icon = tab.icon;
             const active = category === tab.id;
@@ -264,13 +264,13 @@ export function GlobalLeaderboardModal({
                   sound.click();
                   setCategory(tab.id);
                 }}
-                className={`arcade-btn px-3 py-2 rounded-xl border text-xs sm:text-sm font-display font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                className={`arcade-btn px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl border text-xs sm:text-sm font-display font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
                   active
                     ? `${tab.accent} shadow-lg`
                     : 'bg-slate-800/80 border-slate-700 text-slate-300 hover:bg-slate-800'
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
+                <Icon className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
                 <span className="truncate">{tab.label}</span>
               </button>
             );
@@ -278,7 +278,7 @@ export function GlobalLeaderboardModal({
         </div>
 
         {/* Daily Top-10 Rank Reward Claim Section */}
-        <div className="mx-4 sm:mx-5 mt-3 rounded-2xl bg-gradient-to-r from-amber-500/15 via-slate-950/90 to-sky-500/15 border border-amber-400/50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+        <div className="shrink-0 mx-3 sm:mx-5 mt-2 sm:mt-3 [@media(max-height:540px)]:mt-1.5 rounded-2xl bg-gradient-to-r from-amber-500/15 via-slate-950/90 to-sky-500/15 border border-amber-400/50 px-3 sm:px-3.5 py-1.5 sm:py-2.5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-amber-400/20 border border-amber-300/60 flex items-center justify-center text-amber-300 shrink-0">
               <Crown className="w-5 h-5" />

@@ -75,6 +75,7 @@ export function MainMenu({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [musicOn, setMusicOn] = useState(sound.musicEnabled);
   const [sfxOn, setSfxOn] = useState(sound.sfxEnabled);
+  const [masterMuted, setMasterMuted] = useState(sound.masterMuted);
   const [musicVol, setMusicVol] = useState(Math.round(sound.musicVolume * 100));
   const [sfxVol, setSfxVol] = useState(Math.round(sound.sfxVolume * 100));
   const [audioPanelOpen, setAudioPanelOpen] = useState(false);
@@ -691,23 +692,47 @@ export function MainMenu({
               </button>
             </div>
 
-            <div className="space-y-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !masterMuted;
+                sound.setMasterMuted(next);
+                setMasterMuted(next);
+                if (!next) sound.click();
+              }}
+              className={`w-full py-2 px-3 rounded-xl border text-xs font-extrabold uppercase tracking-wider flex items-center justify-center gap-2 cursor-pointer transition ${
+                masterMuted
+                  ? 'bg-rose-500/25 border-rose-400/70 text-rose-200 hover:bg-rose-500/35'
+                  : 'bg-slate-800/90 border-white/15 text-slate-200 hover:bg-slate-700'
+              }`}
+            >
+              {masterMuted ? <VolumeX className="w-4 h-4 text-rose-300" /> : <Volume2 className="w-4 h-4 text-emerald-400" />}
+              {masterMuted ? 'All Audio Muted · Unmute' : 'Mute All Audio'}
+            </button>
+
+            <div className={`space-y-1.5 transition-opacity ${masterMuted ? 'opacity-50' : ''}`}>
               <div className="flex items-center justify-between text-xs">
                 <span className="font-bold text-slate-200 flex items-center gap-1.5">
                   <Music className="w-3.5 h-3.5 text-sky-400" />
                   Music
                 </span>
-                <span className="font-num font-bold text-sky-300">{musicOn ? `${musicVol}%` : 'Muted'}</span>
+                <span className="font-num font-bold text-sky-300">
+                  {masterMuted ? 'All Muted' : musicOn && musicVol > 0 ? `${musicVol}%` : 'Muted'}
+                </span>
               </div>
               <div className="flex items-center gap-2">
                 <input
                   type="range"
                   min={0}
                   max={100}
-                  value={musicOn ? musicVol : 0}
+                  value={musicVol}
                   onChange={e => {
                     const v = Number(e.target.value);
                     setMusicVol(v);
+                    if (masterMuted && v > 0) {
+                      sound.setMasterMuted(false);
+                      setMasterMuted(false);
+                    }
                     sound.setMusicVolume(v / 100);
                     setMusicOn(sound.musicEnabled);
                   }}
@@ -717,6 +742,10 @@ export function MainMenu({
                   type="button"
                   onClick={() => {
                     const next = !musicOn;
+                    if (masterMuted && next) {
+                      sound.setMasterMuted(false);
+                      setMasterMuted(false);
+                    }
                     if (next && musicVol === 0) {
                       setMusicVol(50);
                       sound.setMusicVolume(0.5);
@@ -726,31 +755,43 @@ export function MainMenu({
                     setMusicOn(next);
                   }}
                   className={`px-2 py-0.5 rounded-lg text-[10px] font-bold cursor-pointer border ${
-                    musicOn ? 'bg-sky-500/25 border-sky-400 text-sky-200' : 'bg-slate-800 border-slate-600 text-slate-400'
+                    !masterMuted && musicOn && musicVol > 0
+                      ? 'bg-sky-500/25 border-sky-400 text-sky-200'
+                      : 'bg-slate-800 border-slate-600 text-slate-400'
                   }`}
                 >
-                  {musicOn ? 'ON' : 'OFF'}
+                  {!masterMuted && musicOn && musicVol > 0 ? 'ON' : 'OFF'}
                 </button>
               </div>
             </div>
 
-            <div className="space-y-1.5">
+            <div className={`space-y-1.5 transition-opacity ${masterMuted ? 'opacity-50' : ''}`}>
               <div className="flex items-center justify-between text-xs">
                 <span className="font-bold text-slate-200 flex items-center gap-1.5">
-                  {sfxOn ? <Volume2 className="w-3.5 h-3.5 text-emerald-400" /> : <VolumeX className="w-3.5 h-3.5 text-slate-400" />}
+                  {!masterMuted && sfxOn && sfxVol > 0 ? (
+                    <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : (
+                    <VolumeX className="w-3.5 h-3.5 text-slate-400" />
+                  )}
                   Sound FX
                 </span>
-                <span className="font-num font-bold text-emerald-300">{sfxOn ? `${sfxVol}%` : 'Muted'}</span>
+                <span className="font-num font-bold text-emerald-300">
+                  {masterMuted ? 'All Muted' : sfxOn && sfxVol > 0 ? `${sfxVol}%` : 'Muted'}
+                </span>
               </div>
               <div className="flex items-center gap-2">
                 <input
                   type="range"
                   min={0}
                   max={100}
-                  value={sfxOn ? sfxVol : 0}
+                  value={sfxVol}
                   onChange={e => {
                     const v = Number(e.target.value);
                     setSfxVol(v);
+                    if (masterMuted && v > 0) {
+                      sound.setMasterMuted(false);
+                      setMasterMuted(false);
+                    }
                     sound.setSfxVolume(v / 100);
                     setSfxOn(sound.sfxEnabled);
                   }}
@@ -762,6 +803,10 @@ export function MainMenu({
                   type="button"
                   onClick={() => {
                     const next = !sfxOn;
+                    if (masterMuted && next) {
+                      sound.setMasterMuted(false);
+                      setMasterMuted(false);
+                    }
                     if (next && sfxVol === 0) {
                       setSfxVol(80);
                       sound.setSfxVolume(0.8);
@@ -772,17 +817,25 @@ export function MainMenu({
                     if (next) sound.click();
                   }}
                   className={`px-2 py-0.5 rounded-lg text-[10px] font-bold cursor-pointer border ${
-                    sfxOn ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200' : 'bg-slate-800 border-slate-600 text-slate-400'
+                    !masterMuted && sfxOn && sfxVol > 0
+                      ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
+                      : 'bg-slate-800 border-slate-600 text-slate-400'
                   }`}
                 >
-                  {sfxOn ? 'ON' : 'OFF'}
+                  {!masterMuted && sfxOn && sfxVol > 0 ? 'ON' : 'OFF'}
                 </button>
               </div>
             </div>
 
             <button
               type="button"
-              onClick={() => sound.coin(true)}
+              onClick={() => {
+                if (masterMuted) {
+                  sound.setMasterMuted(false);
+                  setMasterMuted(false);
+                }
+                sound.coin(true);
+              }}
               className="w-full py-1.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-white/10 text-[11px] font-bold text-amber-300 cursor-pointer"
             >
               Test Sound Effect
@@ -801,11 +854,16 @@ export function MainMenu({
           <button
             onClick={() => {
               sound.click();
+              setMasterMuted(sound.masterMuted);
               setAudioPanelOpen(prev => !prev);
             }}
-            title="Audio Volume Settings"
-            className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
-              audioPanelOpen ? 'bg-emerald-500/90 text-slate-950' : 'bg-slate-950/75 text-sky-300'
+            title={masterMuted ? 'Audio Settings (All Muted)' : 'Audio Volume Settings'}
+            className={`arcade-btn w-10 h-10 rounded-xl border backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
+              audioPanelOpen
+                ? 'bg-emerald-500/90 border-emerald-300 text-slate-950'
+                : masterMuted
+                ? 'bg-rose-500/25 border-rose-400/70 text-rose-300'
+                : 'bg-slate-950/75 border-white/20 text-sky-300'
             }`}
           >
             <SlidersHorizontal className="w-4 h-4" />
@@ -813,6 +871,10 @@ export function MainMenu({
           <button
             onClick={() => {
               const next = !musicOn;
+              if (masterMuted && next) {
+                sound.setMasterMuted(false);
+                setMasterMuted(false);
+              }
               if (next && musicVol === 0) {
                 setMusicVol(50);
                 sound.setMusicVolume(0.5);
@@ -821,9 +883,9 @@ export function MainMenu({
               }
               setMusicOn(next);
             }}
-            title={musicOn ? 'Mute Music' : 'Enable Music'}
+            title={masterMuted ? 'Audio Muted · Click to Enable Music' : musicOn ? 'Mute Music' : 'Enable Music'}
             className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
-              musicOn ? 'bg-sky-500/90 text-white' : 'bg-slate-950/75 text-slate-300'
+              !masterMuted && musicOn ? 'bg-sky-500/90 text-white' : 'bg-slate-950/75 text-slate-300'
             }`}
           >
             <Music className="w-5 h-5" />
@@ -831,6 +893,10 @@ export function MainMenu({
           <button
             onClick={() => {
               const next = !sfxOn;
+              if (masterMuted && next) {
+                sound.setMasterMuted(false);
+                setMasterMuted(false);
+              }
               if (next && sfxVol === 0) {
                 setSfxVol(80);
                 sound.setSfxVolume(0.8);
@@ -839,12 +905,12 @@ export function MainMenu({
               }
               setSfxOn(next);
             }}
-            title={sfxOn ? 'Mute SFX' : 'Enable SFX'}
+            title={masterMuted ? 'Audio Muted · Click to Enable SFX' : sfxOn ? 'Mute SFX' : 'Enable SFX'}
             className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
-              sfxOn ? 'bg-sky-500/90 text-white' : 'bg-slate-950/75 text-slate-300'
+              !masterMuted && sfxOn ? 'bg-sky-500/90 text-white' : 'bg-slate-950/75 text-slate-300'
             }`}
           >
-            {sfxOn ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
+            {!masterMuted && sfxOn ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
           </button>
           <button
             onClick={() => {

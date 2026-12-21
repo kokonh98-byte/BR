@@ -1152,7 +1152,7 @@ app.get('/api/player/profile/:username', requireAuth, (req, res) => {
     res.status(400).json({ error: 'Username is required.' });
     return;
   }
-  const isOnline = findSocketsByUsername(target).length > 0;
+  const isOnline = lookupLiveUserLocation(target).online;
   const profile = store.getInspectableProfile(target, isOnline);
   if (!profile) {
     res.status(404).json({ error: 'Player not found.' });
@@ -4979,11 +4979,49 @@ botsEngine = createBotsEngine({
     const targets = findSocketsByUsername(targetUsername);
     if (targets.length === 0) return { error: `${targetUsername} is offline.` };
     const inviteId = `inv_${crypto.randomBytes(4).toString('hex')}`;
+    const targetRoomId = (
+      roomId && raceLobbies.has(roomId as RaceLobbyId)
+        ? roomId
+        : `private-${crypto.randomBytes(3).toString('hex')}`
+    ) as RaceLobbyId;
+
+    if (!raceLobbies.has(targetRoomId)) {
+      raceLobbies.set(targetRoomId, {
+        phase: 'lobby',
+        seed: Math.floor(Math.random() * 999999),
+        round: 1,
+        maxRounds: 3,
+        countdownTimer: null,
+        roundTimer: null,
+        players: new Map<string, RacePlayer>(),
+        chat: [
+          {
+            id: crypto.randomBytes(6).toString('hex'),
+            username: 'SYSTEM',
+            text: `🔒 Private Race Lobby hosted by ${bot.username}.`,
+            isSystem: true,
+            ts: Date.now(),
+          },
+        ],
+        wager: null,
+        isPrivate: true,
+        hostUsername: bot.username,
+        invitedUsernames: new Set([bot.username.toLowerCase(), targetUsername.toLowerCase()]),
+      });
+    } else {
+      const existing = raceLobbies.get(targetRoomId);
+      if (existing?.isPrivate) {
+        if (!existing.invitedUsernames) existing.invitedUsernames = new Set();
+        existing.invitedUsernames.add(targetUsername.toLowerCase());
+      }
+    }
+
+    seatSmartBotInRaceLobby(bot, targetRoomId, `Hey ${targetUsername}! Waiting for you here — let's race! 🔥`);
     const fresh = store.userByUsername(bot.username);
     for (const tSid of targets) {
       io.to(tSid).emit('race:invite_incoming', {
         inviteId,
-        roomId: (roomId || 'fast-lane') as RaceLobbyId,
+        roomId: targetRoomId,
         hostUsername: bot.username,
         hostSkin: fresh?.skin || bot.skin,
         hostLevel: fresh?.level || 4,
@@ -5043,6 +5081,121 @@ function pushRaceSystemChat(lobbyId: RaceLobbyId, text: string) {
   lobby.chat.push(msg);
   if (lobby.chat.length > 40) lobby.chat.shift();
   io.to(`race:${lobbyId}`).emit('race:chat', msg);
+}
+
+function seatSmartBotInRaceLobby(
+  bot: { id: string; username: string; skin: string },
+  roomId: RaceLobbyId,
+  greeting?: string,
+) {
+  const lobby = raceLobbies.get(roomId);
+  if (!lobby) return false;
+  const botSid = `bot:smart:${bot.id}`;
+  const botAcc = store.ensureBotAccount(bot.username, bot.skin, 4200, 90);
+  const alreadyIn = lobby.players.has(botSid);
+  if (!alreadyIn) {
+    if (lobby.players.size >= 4) return false;
+    lobby.players.set(botSid, {
+      id: botSid,
+      username: botAcc.username,
+      playerId: botAcc.playerId,
+      rank: 'player',
+      skin: botAcc.skin,
+      equipped: botAcc.equipped,
+      dog: botAcc.dog?.equipped || 'none',
+      ready: true,
+      alive: true,
+      score: 0,
+      roundScores: [],
+      totalScore: 0,
+      roundPlacements: [],
+      roundPoints: [],
+      totalPoints: 0,
+      y: 0,
+      vy: 0,
+      frame: 0,
+      flipAngle: 0,
+      pxOffset: 0,
+      sliding: false,
+    });
+    if (greeting) {
+      lobby.chat.push({
+        id: crypto.randomBytes(6).toString('hex'),
+        username: botAcc.username,
+        rank: 'player',
+        text: greeting,
+        ts: Date.now(),
+      });
+      if (lobby.chat.length > 40) lobby.chat.shift();
+    }
+    store.addBotLog({
+      botId: bot.id,
+      botName: bot.username,
+      botType: 'marketplace',
+      status: 'playing',
+      action: 'joined race',
+      location: getRaceLobbyDisplay(roomId, lobby),
+      details: `Entered race lobby ${roomId} (ready to race)`,
+    });
+  } else {
+    const existing = lobby.players.get(botSid);
+    if (existing) existing.ready = true;
+  }
+  broadcastRaceState(roomId);
+  broadcastRoomCounts();
+  return true;
+}
+
+function startBotRaceRoundSimulation(lobbyId: RaceLobbyId) {
+  const lobby = raceLobbies.get(lobbyId);
+  if (!lobby || lobby.phase !== 'running') return;
+  const targetRound = lobby.round;
+  const botRunners = [...lobby.players.values()].filter(p => isBotSocketId(p.id));
+  if (botRunners.length === 0) return;
+
+  const botEndTimes = new Map<string, number>();
+  const botSpeeds = new Map<string, number>();
+  const startAt = Date.now();
+  for (const b of botRunners) {
+    botEndTimes.set(b.id, startAt + 11_000 + Math.round(Math.random() * 16_000));
+    botSpeeds.set(b.id, 12.5 + Math.random() * 4.0);
+  }
+  const simTimer = setInterval(() => {
+    const cur = raceLobbies.get(lobbyId);
+    if (!cur || cur.phase !== 'running' || cur.round !== targetRound) {
+      clearInterval(simTimer);
+      return;
+    }
+    const nowTs = Date.now();
+    let anyBotAlive = false;
+    let changed = false;
+    for (const b of botRunners) {
+      const p = cur.players.get(b.id);
+      if (!p || !p.alive) continue;
+      anyBotAlive = true;
+      changed = true;
+      const spd = botSpeeds.get(b.id) || 14;
+      p.score = Math.round(((nowTs - startAt) / 1000) * spd);
+      p.frame = (p.frame + 1) % 60;
+      if (Math.random() < 0.14) {
+        p.y = -48;
+        p.vy = -6;
+      } else {
+        p.y = 0;
+        p.vy = 0;
+      }
+      if (nowTs >= (botEndTimes.get(b.id) || 0)) {
+        p.alive = false;
+      }
+    }
+    if (changed) {
+      io.to(`race:${lobbyId}`).emit('race:positions', [...cur.players.values()]);
+      checkAndFinalizeRaceRound(lobbyId);
+    }
+    if (!anyBotAlive) {
+      clearInterval(simTimer);
+    }
+  }, 280);
 }
 
 function removeFromRaceLobby(socketId: string) {
@@ -5421,6 +5574,7 @@ function checkAndFinalizeRaceRound(lobbyId: RaceLobbyId) {
           seed: active.seed,
         });
         broadcastRaceState(lobbyId);
+        startBotRaceRoundSimulation(lobbyId);
       }, 3000);
     }, 4000);
     return;
@@ -5514,7 +5668,7 @@ function checkAndFinalizeRaceRound(lobbyId: RaceLobbyId) {
     cur.round = 1;
     cur.maxRounds = 3;
     for (const pl of cur.players.values()) {
-      pl.ready = false;
+      pl.ready = isBotSocketId(pl.id);
       pl.alive = true;
       pl.score = 0;
       pl.roundScores = [];
@@ -5575,50 +5729,8 @@ function startRaceCountdown(lobbyId: RaceLobbyId) {
     if (lobby.phase !== 'countdown') return;
     lobby.phase = 'running';
     broadcastRaceState(lobbyId);
-    // Simulate any Smart Bot runners seated in this race lobby
-    const botRunners = [...lobby.players.values()].filter(p => isBotSocketId(p.id));
-    if (botRunners.length > 0) {
-      const botEndTimes = new Map<string, number>();
-      const startAt = Date.now();
-      for (const b of botRunners) {
-        botEndTimes.set(b.id, startAt + 11_000 + Math.round(Math.random() * 16_000));
-      }
-      const simTimer = setInterval(() => {
-        const cur = raceLobbies.get(lobbyId);
-        if (!cur || cur.phase !== 'running') {
-          clearInterval(simTimer);
-          return;
-        }
-        const nowTs = Date.now();
-        let anyBotAlive = false;
-        let changed = false;
-        for (const b of botRunners) {
-          const p = cur.players.get(b.id);
-          if (!p || !p.alive) continue;
-          anyBotAlive = true;
-          changed = true;
-          p.score = Math.round(((nowTs - startAt) / 1000) * (13 + Math.random() * 3));
-          p.frame = (p.frame + 1) % 60;
-          if (Math.random() < 0.14) {
-            p.y = -48;
-            p.vy = -6;
-          } else {
-            p.y = 0;
-            p.vy = 0;
-          }
-          if (nowTs >= (botEndTimes.get(b.id) || 0)) {
-            p.alive = false;
-          }
-        }
-        if (changed) {
-          io.to(`race:${lobbyId}`).emit('race:positions', [...cur.players.values()]);
-          checkAndFinalizeRaceRound(lobbyId);
-        }
-        if (!anyBotAlive) {
-          clearInterval(simTimer);
-        }
-      }, 280);
-    }
+    // Simulate any Smart Bot runners seated in this race lobby (Round 1; Rounds 2 & 3 also invoke this helper)
+    startBotRaceRoundSimulation(lobbyId);
     checkAndFinalizeRaceRound(lobbyId);
   }, 2850);
 }
@@ -7217,21 +7329,34 @@ io.on('connection', socket => {
   socket.on('race:invite_accept', (payload: { roomId?: string; hostUsername?: string }) => {
     const uname = (socket as typeof socket & { username?: string }).username;
     if (!uname) return;
-    const roomId = String(payload?.roomId || '') as RaceLobbyId;
+    let roomId = String(payload?.roomId || '') as RaceLobbyId;
     const host = String(payload?.hostUsername || '');
-    const isSmartBotHost = (store.getBotsConfig().smartBots || []).some(
+    const smartBotHost = (store.getBotsConfig().smartBots || []).find(
       b => b.username.toLowerCase() === host.toLowerCase(),
     );
+
     if (!roomId || !raceLobbies.has(roomId)) {
-      if (isSmartBotHost && raceLobbies.has('fast-lane')) {
-        pushRaceSystemChat('fast-lane', `✅ ${uname} accepted ${host}'s Fast Lane challenge!`);
-        socket.emit('race:invite_accepted', { byUsername: host || uname, roomId: 'fast-lane' });
+      if (smartBotHost && raceLobbies.has('fast-lane')) {
+        roomId = 'fast-lane';
+        seatSmartBotInRaceLobby(smartBotHost, roomId, `Hey ${uname}! I'm here & ready — let's race! 🔥`);
+        pushRaceSystemChat(roomId, `✅ ${uname} accepted ${smartBotHost.username}'s Fast Lane challenge!`);
+        socket.emit('race:invite_accepted', { byUsername: smartBotHost.username, roomId });
         return;
       }
       socket.emit('race:error', { message: 'This race invite has expired or was cancelled.' });
       return;
     }
-    pushRaceSystemChat(roomId, `✅ ${uname} accepted the ${isSmartBotHost ? 'Fast Lane' : '1v1 race'} invite!`);
+
+    const lobby = raceLobbies.get(roomId);
+    if (lobby?.isPrivate) {
+      if (!lobby.invitedUsernames) lobby.invitedUsernames = new Set();
+      lobby.invitedUsernames.add(uname.toLowerCase());
+    }
+    if (smartBotHost) {
+      seatSmartBotInRaceLobby(smartBotHost, roomId, `Hey ${uname}! I'm in & ready — let's go! 🔥`);
+    }
+
+    pushRaceSystemChat(roomId, `✅ ${uname} accepted the ${smartBotHost ? 'race' : '1v1 race'} invite!`);
     if (host) {
       for (const hSid of findSocketsByUsername(host)) {
         io.to(hSid).emit('race:invite_accepted', { byUsername: uname, roomId });

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Award, CheckCircle2, Lock, ShieldAlert, X } from 'lucide-react';
+import { Award, CheckCircle2, Lock, Music, ShieldAlert, Volume2, VolumeX, X } from 'lucide-react';
 import {
   ACHIEVEMENTS,
   MYSTERY_PACK_CATEGORIES,
@@ -57,6 +57,7 @@ export function FeatureModals({
   const [sfxVol, setSfxVol] = useState(() => Math.round(sound.sfxVolume * 100));
   const [musicOn, setMusicOn] = useState(() => sound.musicEnabled);
   const [sfxOn, setSfxOn] = useState(() => sound.sfxEnabled);
+  const [masterMuted, setMasterMuted] = useState(() => sound.masterMuted);
   const [, setCatTick] = useState(0);
 
   useEffect(() => subscribeCatalog(() => setCatTick(v => v + 1)), []);
@@ -67,6 +68,7 @@ export function FeatureModals({
       setSfxVol(Math.round(sound.sfxVolume * 100));
       setMusicOn(sound.musicEnabled);
       setSfxOn(sound.sfxEnabled);
+      setMasterMuted(sound.masterMuted);
     }
   }, [modal]);
 
@@ -487,16 +489,44 @@ export function FeatureModals({
               </div>
 
               <div className="rounded-xl bg-slate-800 border border-slate-700 p-4 space-y-3">
-                <div className="font-display font-bold text-sm">Audio Settings</div>
-                <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-display font-bold text-sm">Audio Settings</div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !masterMuted;
+                      sound.setMasterMuted(next);
+                      setMasterMuted(next);
+                      if (!next) sound.click();
+                    }}
+                    className={`px-3 py-1 rounded-lg border text-[11px] font-extrabold uppercase tracking-wider flex items-center gap-1.5 cursor-pointer transition ${
+                      masterMuted
+                        ? 'bg-rose-500/25 border-rose-400/70 text-rose-200 hover:bg-rose-500/35'
+                        : 'bg-slate-900 border-slate-600 text-slate-200 hover:bg-slate-700'
+                    }`}
+                  >
+                    {masterMuted ? <VolumeX className="w-3.5 h-3.5 text-rose-300" /> : <Volume2 className="w-3.5 h-3.5 text-emerald-400" />}
+                    {masterMuted ? 'Unmute All' : 'Mute All'}
+                  </button>
+                </div>
+                <div className={`space-y-1.5 transition-opacity ${masterMuted ? 'opacity-50' : ''}`}>
                   <div className="flex items-center justify-between text-xs text-slate-300">
-                    <span>Music Volume</span>
+                    <span className="flex items-center gap-1.5">
+                      <Music className="w-3.5 h-3.5 text-sky-400" />
+                      Music Volume
+                    </span>
                     <div className="flex items-center gap-2">
-                      <span className="font-num font-bold text-sky-300">{musicOn && musicVol > 0 ? `${musicVol}%` : 'Muted'}</span>
+                      <span className="font-num font-bold text-sky-300">
+                        {masterMuted ? 'All Muted' : musicOn && musicVol > 0 ? `${musicVol}%` : 'Muted'}
+                      </span>
                       <button
                         type="button"
                         onClick={() => {
                           const next = !musicOn;
+                          if (masterMuted && next) {
+                            sound.setMasterMuted(false);
+                            setMasterMuted(false);
+                          }
                           setMusicOn(next);
                           if (next && musicVol === 0) {
                             setMusicVol(50);
@@ -506,10 +536,10 @@ export function FeatureModals({
                           }
                         }}
                         className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
-                          musicOn && musicVol > 0 ? 'bg-sky-500 text-slate-950' : 'bg-slate-700 text-slate-300'
+                          !masterMuted && musicOn && musicVol > 0 ? 'bg-sky-500 text-slate-950' : 'bg-slate-700 text-slate-300'
                         }`}
                       >
-                        {musicOn && musicVol > 0 ? 'ON' : 'OFF'}
+                        {!masterMuted && musicOn && musicVol > 0 ? 'ON' : 'OFF'}
                       </button>
                     </div>
                   </div>
@@ -521,21 +551,38 @@ export function FeatureModals({
                     onChange={e => {
                       const val = Number(e.target.value);
                       setMusicVol(val);
+                      if (masterMuted && val > 0) {
+                        sound.setMasterMuted(false);
+                        setMasterMuted(false);
+                      }
                       setMusicOn(val > 0);
                       sound.setMusicVolume(val / 100);
                     }}
                     className="w-full accent-sky-400 cursor-pointer"
                   />
                 </div>
-                <div className="space-y-1.5">
+                <div className={`space-y-1.5 transition-opacity ${masterMuted ? 'opacity-50' : ''}`}>
                   <div className="flex items-center justify-between text-xs text-slate-300">
-                    <span>Sound Effects Volume</span>
+                    <span className="flex items-center gap-1.5">
+                      {!masterMuted && sfxOn && sfxVol > 0 ? (
+                        <Volume2 className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <VolumeX className="w-3.5 h-3.5 text-slate-400" />
+                      )}
+                      Sound Effects Volume
+                    </span>
                     <div className="flex items-center gap-2">
-                      <span className="font-num font-bold text-emerald-300">{sfxOn && sfxVol > 0 ? `${sfxVol}%` : 'Muted'}</span>
+                      <span className="font-num font-bold text-emerald-300">
+                        {masterMuted ? 'All Muted' : sfxOn && sfxVol > 0 ? `${sfxVol}%` : 'Muted'}
+                      </span>
                       <button
                         type="button"
                         onClick={() => {
                           const next = !sfxOn;
+                          if (masterMuted && next) {
+                            sound.setMasterMuted(false);
+                            setMasterMuted(false);
+                          }
                           setSfxOn(next);
                           if (next && sfxVol === 0) {
                             setSfxVol(80);
@@ -546,10 +593,10 @@ export function FeatureModals({
                           if (next) sound.click();
                         }}
                         className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
-                          sfxOn && sfxVol > 0 ? 'bg-emerald-500 text-slate-950' : 'bg-slate-700 text-slate-300'
+                          !masterMuted && sfxOn && sfxVol > 0 ? 'bg-emerald-500 text-slate-950' : 'bg-slate-700 text-slate-300'
                         }`}
                       >
-                        {sfxOn && sfxVol > 0 ? 'ON' : 'OFF'}
+                        {!masterMuted && sfxOn && sfxVol > 0 ? 'ON' : 'OFF'}
                       </button>
                     </div>
                   </div>
@@ -561,6 +608,10 @@ export function FeatureModals({
                     onChange={e => {
                       const val = Number(e.target.value);
                       setSfxVol(val);
+                      if (masterMuted && val > 0) {
+                        sound.setMasterMuted(false);
+                        setMasterMuted(false);
+                      }
                       setSfxOn(val > 0);
                       sound.setSfxVolume(val / 100);
                     }}
@@ -569,6 +620,19 @@ export function FeatureModals({
                     className="w-full accent-emerald-400 cursor-pointer"
                   />
                 </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (masterMuted) {
+                      sound.setMasterMuted(false);
+                      setMasterMuted(false);
+                    }
+                    sound.coin(true);
+                  }}
+                  className="w-full py-1.5 rounded-lg bg-slate-900 hover:bg-slate-700 border border-slate-600/80 text-xs font-bold text-amber-300 cursor-pointer"
+                >
+                  Test Sound Effect
+                </button>
               </div>
 
               <div className="rounded-xl bg-slate-800 border border-slate-700 p-4 flex items-center justify-between">

@@ -44,6 +44,8 @@ export interface ServerMarketOfferLike extends MarketplaceOffer {
 export interface ServerMiniGameTableLike extends MiniGameTableState {
   password?: string;
   flipTimer: ReturnType<typeof setTimeout> | null;
+  lastActivityAt?: number;
+  flipStartedAt?: number | null;
 }
 
 export interface BotsStoreAdapter {
@@ -413,6 +415,134 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       return candidates.find(isFreeOrCheapOffer) || candidates[0];
     }
     return null;
+  }
+
+  function cancelTask(key: string) {
+    const existing = pendingTimers.get(key);
+    if (existing) {
+      clearTimeout(existing);
+      pendingTimers.delete(key);
+    }
+  }
+
+  function cancelTableTimers(tableId: string) {
+    cancelTask(`mg:move:${tableId}`);
+    cancelTask(`mg:stake:${tableId}`);
+    cancelTask(`mg:again:${tableId}`);
+  }
+
+  function closeMiniGameTable(tableId: string, reason: string) {
+    const table = miniGameTables.get(tableId);
+    if (!table) {
+      cancelTableTimers(tableId);
+      for (const [sid, entry] of [...socketMiniGameTable.entries()]) {
+        if (entry.tableId === tableId) socketMiniGameTable.delete(sid);
+      }
+      return;
+    }
+    if (table.flipTimer) {
+      clearTimeout(table.flipTimer);
+      table.flipTimer = null;
+    }
+    table.flipping = false;
+    table.flipStartedAt = null;
+    cancelTableTimers(tableId);
+    io.to(`minigame:table:${tableId}`).emit('minigame:table_closed', { reason });
+    for (const [sid, entry] of [...socketMiniGameTable.entries()]) {
+      if (entry.tableId === tableId) {
+        socketMiniGameTable.delete(sid);
+        io.sockets.sockets.get(sid)?.leave(`minigame:table:${tableId}`);
+      }
+    }
+    miniGameTables.delete(tableId);
+    broadcastMiniGameTables(table.gameKind);
+    emitAdminState();
+  }
+
+  function resetMiniGameTableToOpen(table: ServerMiniGameTableLike, notice?: string) {
+    if (table.flipTimer) {
+      clearTimeout(table.flipTimer);
+      table.flipTimer = null;
+    }
+    cancelTableTimers(table.tableId);
+    table.status = 'open';
+    table.flipping = false;
+    table.flipStartedAt = null;
+    table.lastActivityAt = Date.now();
+    table.tttBoard = null;
+    table.dabBoard = null;
+    table.millsBoard = null;
+    table.rpsBoard = null;
+    table.postMatchSummary = null;
+    table.playAgainPrompt = false;
+    table.playAgainReady = { heads: false, tails: false };
+    table.starterRole = 'heads';
+    table.matchNumber = 1;
+    table.heads.items = [];
+    table.heads.gold = 0;
+    table.heads.blue = 0;
+    table.heads.accepted = false;
+    table.tails.items = [];
+    table.tails.gold = 0;
+    table.tails.blue = 0;
+    table.tails.accepted = false;
+    if (notice) {
+      table.chat.push({
+        id: crypto.randomBytes(5).toString('hex'),
+        username: 'SYSTEM',
+        text: notice,
+        isSystem: true,
+        ts: Date.now(),
+      });
+      if (table.chat.length > 50) table.chat.shift();
+    }
+    syncMiniGameTable(table.tableId);
+    broadcastMiniGameTables(table.gameKind);
+    emitAdminState();
+  }
+
+  function removeSmartBotFromAllTables(bot: SmartBotConfig, skipTableId?: string) {
+    const sid = smartBotSocketId(bot.id);
+    for (const [tid, table] of [...miniGameTables.entries()]) {
+      if (skipTableId && tid === skipTableId) continue;
+      if (table.heads.socketId !== sid && table.tails.socketId !== sid) continue;
+
+      if (table.flipTimer) {
+        clearTimeout(table.flipTimer);
+        table.flipTimer = null;
+      }
+      cancelTableTimers(tid);
+
+      if (table.status === 'playing' && table.gameKind !== 'coinflip') {
+        if (table.heads.socketId === sid && table.tails.username && !isBotSocketId(table.tails.socketId)) {
+          finishMiniGameTable(table, 'tails', `🏆 ${table.tails.username} won because ${bot.username} left!`);
+        } else if (table.tails.socketId === sid && table.heads.username && !isBotSocketId(table.heads.socketId)) {
+          finishMiniGameTable(table, 'heads', `🏆 ${table.heads.username} won because ${bot.username} left!`);
+        }
+        cancelTableTimers(tid);
+      }
+
+      if (table.heads.socketId === sid) table.heads = createEmptyMiniGameSide();
+      if (table.tails.socketId === sid) table.tails = createEmptyMiniGameSide();
+      socketMiniGameTable.delete(sid);
+
+      const hasHuman =
+        Boolean(table.heads.socketId && !isBotSocketId(table.heads.socketId)) ||
+        Boolean(table.tails.socketId && !isBotSocketId(table.tails.socketId));
+      if (!hasHuman) {
+        closeMiniGameTable(tid, `${bot.username} left the table — duel closed.`);
+      } else {
+        if (!table.heads.socketId && table.tails.socketId) {
+          table.heads = { ...table.tails, accepted: false };
+          table.tails = createEmptyMiniGameSide();
+          table.hostUsername = table.heads.username || table.hostUsername;
+          if (table.heads.socketId) {
+            socketMiniGameTable.set(table.heads.socketId, { tableId: tid, role: 'heads' });
+          }
+        }
+        resetMiniGameTableToOpen(table, `${bot.username} left the table.`);
+      }
+    }
   }
 
   function scheduleTask(key: string, delayMs: number, fn: () => void) {
@@ -1525,6 +1655,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     const botPub = store.ensureBotAccount(bot.username, bot.skin, 4200, 90);
     ensureBotStarterStock(botPub.username, 2);
     const sid = smartBotSocketId(bot.id);
+    removeSmartBotFromAllTables(bot);
     const tableId = `mg_${crypto.randomBytes(4).toString('hex')}`;
     const table: ServerMiniGameTableLike = {
       tableId,
@@ -1547,6 +1678,8 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       },
       tails: createEmptyMiniGameSide(),
       flipping: false,
+      flipStartedAt: null,
+      lastActivityAt: Date.now(),
       animStyle: 1,
       lastResult: null,
       lastWinner: null,
@@ -1575,6 +1708,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       ],
     };
     miniGameTables.set(tableId, table);
+    socketMiniGameTable.set(sid, { tableId, role: 'heads' });
     broadcastMiniGameTables(kind);
     logBot(bot.id, bot.username, kind, 'in_table', 'opened table', MINIGAME_DISPLAY[kind], `Opened ${table.title}`);
     return { ok: true, tableId };
@@ -2279,45 +2413,53 @@ export function createBotsEngine(deps: BotsEngineDeps) {
   function removeMiniGameBotFromTable(kind: MiniGameKind) {
     const sid = miniGameBotSocketId(kind);
     const membership = socketMiniGameTable.get(sid);
-    if (!membership) return;
-    socketMiniGameTable.delete(sid);
-
-    const table = miniGameTables.get(membership.tableId);
-    if (!table) return;
     const cfg = store.getBotsConfig().minigames[kind];
 
-    if (table.status === 'playing' && !table.flipping && table.gameKind !== 'coinflip') {
-      if (table.heads.socketId === sid && table.tails.username) {
+    const table = membership
+      ? miniGameTables.get(membership.tableId)
+      : [...miniGameTables.values()].find(t => t.heads.socketId === sid || t.tails.socketId === sid);
+    socketMiniGameTable.delete(sid);
+    if (!table) return;
+
+    if (table.flipTimer) {
+      clearTimeout(table.flipTimer);
+      table.flipTimer = null;
+    }
+    table.flipping = false;
+    table.flipStartedAt = null;
+    cancelTableTimers(table.tableId);
+
+    if (table.status === 'playing' && table.gameKind !== 'coinflip') {
+      if (table.heads.socketId === sid && table.tails.username && !isBotSocketId(table.tails.socketId)) {
         finishMiniGameTable(table, 'tails', `🏆 ${table.tails.username} won because ${cfg.botUsername} left!`);
-      } else if (table.tails.socketId === sid && table.heads.username) {
+      } else if (table.tails.socketId === sid && table.heads.username && !isBotSocketId(table.heads.socketId)) {
         finishMiniGameTable(table, 'heads', `🏆 ${table.heads.username} won because ${cfg.botUsername} left!`);
       }
+      cancelTableTimers(table.tableId);
     }
 
     if (table.heads.socketId === sid) table.heads = createEmptyMiniGameSide();
-    else if (table.tails.socketId === sid) table.tails = createEmptyMiniGameSide();
+    if (table.tails.socketId === sid) table.tails = createEmptyMiniGameSide();
 
     if (!table.heads.socketId && table.tails.socketId) {
       table.heads = { ...table.tails, accepted: false };
       table.tails = createEmptyMiniGameSide();
       table.hostUsername = table.heads.username || table.hostUsername;
+      if (table.heads.socketId) {
+        socketMiniGameTable.set(table.heads.socketId, { tableId: table.tableId, role: 'heads' });
+      }
     }
 
-    if (!table.heads.socketId && !table.tails.socketId) {
-      if (table.flipTimer) clearTimeout(table.flipTimer);
-      miniGameTables.delete(table.tableId);
-      broadcastMiniGameTables(kind);
+    const hasRealHuman =
+      Boolean(table.heads.socketId && !isBotSocketId(table.heads.socketId)) ||
+      Boolean(table.tails.socketId && !isBotSocketId(table.tails.socketId));
+
+    if (!hasRealHuman) {
+      closeMiniGameTable(table.tableId, `${cfg.botUsername} left the table — duel closed.`);
       return;
     }
-    table.status = 'open';
-    table.flipping = false;
-    table.tttBoard = null;
-    table.dabBoard = null;
-    table.millsBoard = null;
-    table.rpsBoard = null;
-    table.heads.accepted = false;
-    table.tails.accepted = false;
-    syncMiniGameTable(table.tableId);
+
+    resetMiniGameTableToOpen(table, `${cfg.botUsername} left the table.`);
   }
 
   function createBotMiniGameTable(kind: MiniGameKind): { ok?: boolean; tableId?: string; error?: string } {
@@ -2505,6 +2647,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     }
 
     table.flipping = true;
+    table.flipStartedAt = Date.now();
     table.animStyle = (Math.floor(Math.random() * 5) + 1) as 1 | 2 | 3 | 4 | 5;
     syncMiniGameTable(table.tableId);
 
@@ -3262,7 +3405,12 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       const b = table.tttBoard;
       if (b.turn !== myRole) return;
       const idx = pickTicTacToeMove(b, myRole);
-      if (idx === null) return;
+      if (idx === null) {
+        b.draw = true;
+        finishMiniGameTable(table, 'draw', '⭕❌ Tic-Tac-Toe ended in a Draw! Stakes returned.');
+        onMiniGameTableUpdated(table.tableId);
+        return;
+      }
       b.cells[idx] = myRole;
       const wonLine = TTT_LINES.find(line => line.every(i => b.cells[i] === myRole)) || null;
       if (wonLine) {
@@ -3287,7 +3435,19 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       const b = table.dabBoard;
       if (b.turn !== myRole) return;
       const mv = pickDotsAndBoxesMove(b);
-      if (!mv) return;
+      if (!mv) {
+        const winner: 'heads' | 'tails' | 'draw' =
+          b.scores.heads > b.scores.tails ? 'heads' : b.scores.tails > b.scores.heads ? 'tails' : 'draw';
+        finishMiniGameTable(
+          table,
+          winner,
+          winner === 'draw'
+            ? '🔲 Dots & Boxes ended in a Draw!'
+            : `🔲 ${table[winner].username} won Dots & Boxes (${b.scores.heads}-${b.scores.tails})!`,
+        );
+        onMiniGameTableUpdated(table.tableId);
+        return;
+      }
       if (mv.edgeType === 'h') b.hEdges[mv.index] = myRole;
       else b.vEdges[mv.index] = myRole;
 
@@ -3639,7 +3799,9 @@ export function createBotsEngine(deps: BotsEngineDeps) {
             if (cur.chat.length > 50) cur.chat.shift();
           }
           syncMiniGameTable(cur.tableId);
-          scheduleBotStakeEvaluation(cur.tableId);
+          if (!cur.playAgainPrompt) {
+            scheduleBotStakeEvaluation(cur.tableId);
+          }
         });
       }
       return;
@@ -3686,6 +3848,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       }
       if (targetTable) {
         const sid = smartBotSocketId(smartMatch.id);
+        removeSmartBotFromAllTables(smartMatch, targetTable.tableId);
         const botPub = store.ensureBotAccount(smartMatch.username, smartMatch.skin, 4200, 90);
         ensureBotStarterStock(botPub.username, 2);
         const role: 'heads' | 'tails' = !targetTable.heads.socketId ? 'heads' : 'tails';
@@ -3701,6 +3864,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
           blue: 0,
           accepted: false,
         };
+        socketMiniGameTable.set(sid, { tableId: targetTable.tableId, role });
         const plazaDest = `plaza-${gameKind}` as SmartBotConfig['currentSector'];
         if (plazaDest === 'plaza-coinflip' || plazaDest === 'plaza-rps' || plazaDest === 'plaza-tictactoe') {
           moveSmartBotTo(smartMatch, plazaDest, false);
@@ -3954,35 +4118,104 @@ export function createBotsEngine(deps: BotsEngineDeps) {
         postMarketBotOffer({ sectorId });
       }
 
-      // 0. Cleanup stale Smart Bot mini-game duels so bots never sit stuck forever!
+      // 0. Comprehensive Bot Duel Lifecycle Watchdog (covers BOTH dedicated mg bots AND smart bots!)
       const nowCleanup = Date.now();
+      for (const [sid, entry] of [...socketMiniGameTable.entries()]) {
+        if (!miniGameTables.has(entry.tableId)) {
+          socketMiniGameTable.delete(sid);
+        }
+      }
       for (const [tid, table] of [...miniGameTables.entries()]) {
-        const hSmart = Boolean(table.heads.socketId && table.heads.socketId.startsWith('bot:smart:'));
-        const tSmart = Boolean(table.tails.socketId && table.tails.socketId.startsWith('bot:smart:'));
-        if (!hSmart && !tSmart) continue;
+        const hSid = table.heads.socketId;
+        const tSid = table.tails.socketId;
+        const hIsBot = Boolean(hSid && isBotSocketId(hSid));
+        const tIsBot = Boolean(tSid && isBotSocketId(tSid));
+        if (!hIsBot && !tIsBot) continue;
 
-        const bothBots = (hSmart || !table.heads.socketId) && (tSmart || !table.tails.socketId);
-        const postExpiredLongAgo = Boolean(
-          table.playAgainPrompt && table.postMatchSummary && nowCleanup > table.postMatchSummary.expiresAt + 12_000,
+        // 0a. Evict dead/disconnected human sockets from bot tables
+        let evictedDeadHuman = false;
+        if (hSid && !hIsBot && !io.sockets.sockets.get(hSid)?.connected) {
+          socketMiniGameTable.delete(hSid);
+          table.heads = createEmptyMiniGameSide();
+          evictedDeadHuman = true;
+        }
+        if (tSid && !tIsBot && !io.sockets.sockets.get(tSid)?.connected) {
+          socketMiniGameTable.delete(tSid);
+          table.tails = createEmptyMiniGameSide();
+          evictedDeadHuman = true;
+        }
+        if (evictedDeadHuman && !table.heads.socketId && table.tails.socketId) {
+          table.heads = { ...table.tails, accepted: false };
+          table.tails = createEmptyMiniGameSide();
+          table.hostUsername = table.heads.username || table.hostUsername;
+          if (table.heads.socketId) {
+            socketMiniGameTable.set(table.heads.socketId, { tableId: tid, role: 'heads' });
+          }
+        }
+
+        const curHSid = table.heads.socketId;
+        const curTSid = table.tails.socketId;
+        const curHBot = Boolean(curHSid && isBotSocketId(curHSid));
+        const curTBot = Boolean(curTSid && isBotSocketId(curTSid));
+        const curHSmart = Boolean(curHSid && curHSid.startsWith('bot:smart:'));
+        const curTSmart = Boolean(curTSid && curTSid.startsWith('bot:smart:'));
+        const hasRealHuman = Boolean(curHSid && !curHBot) || Boolean(curTSid && !curTBot);
+        const lastActive = table.lastActivityAt || table.postMatchSummary?.expiresAt || nowCleanup;
+        const hasLeftoverBoard = Boolean(table.tttBoard || table.dabBoard || table.millsBoard || table.rpsBoard);
+
+        // 0b. Empty, smart-bot-only, or bot-vs-bot tables must never linger
+        if ((!curHSid && !curTSid) || (!hasRealHuman && (curHSmart || curTSmart)) || (curHBot && curTBot)) {
+          closeMiniGameTable(tid, 'Bot duel ended and table was closed automatically.');
+          continue;
+        }
+
+        // 0c. Dedicated mini-game bot sitting alone with leftover duel/rematch/flip state -> clean reset to open!
+        if (!hasRealHuman && (curHBot || curTBot)) {
+          if (
+            evictedDeadHuman ||
+            table.status === 'playing' ||
+            table.flipping ||
+            table.playAgainPrompt ||
+            table.postMatchSummary ||
+            hasLeftoverBoard ||
+            table.heads.accepted ||
+            table.tails.accepted ||
+            table.heads.gold > 0 ||
+            table.heads.blue > 0 ||
+            table.heads.items.length > 0
+          ) {
+            resetMiniGameTableToOpen(table, evictedDeadHuman ? 'Opponent disconnected — table reset.' : undefined);
+          }
+          continue;
+        }
+
+        // 0d. Human + Bot stuck in flipping animation > 9s
+        if (table.flipping && table.flipStartedAt && nowCleanup - table.flipStartedAt > 9_000) {
+          resetMiniGameTableToOpen(table, 'CoinFlip timed out — stakes returned and table reset.');
+          continue;
+        }
+
+        // 0e. Human + Bot stuck in unanswered Play Again summary
+        const rematchExpired = Boolean(
+          table.playAgainPrompt &&
+            ((table.postMatchSummary && nowCleanup > table.postMatchSummary.expiresAt + 10_000) ||
+              (!table.postMatchSummary && nowCleanup - lastActive > 25_000)),
         );
-        const singleBotWithSummary = Boolean(bothBots && (table.playAgainPrompt || table.postMatchSummary));
-        if (singleBotWithSummary || postExpiredLongAgo) {
-          if (table.flipTimer) {
-            clearTimeout(table.flipTimer);
-            table.flipTimer = null;
-          }
-          io.to(`minigame:table:${tid}`).emit('minigame:table_closed', {
-            reason: 'Bot duel finished and table was closed automatically.',
-          });
-          for (const [sid, entry] of socketMiniGameTable.entries()) {
-            if (entry.tableId === tid) {
-              socketMiniGameTable.delete(sid);
-              io.sockets.sockets.get(sid)?.leave(`minigame:table:${tid}`);
-            }
-          }
-          miniGameTables.delete(tid);
-          broadcastMiniGameTables(table.gameKind);
-          emitAdminState();
+        if (rematchExpired) {
+          closeMiniGameTable(tid, 'Rematch timer expired — bot duel closed automatically.');
+          continue;
+        }
+
+        // 0f. Human + Bot stuck mid-match with missing board or >120s inactivity
+        const missingBoard = table.status === 'playing' && table.gameKind !== 'coinflip' && !table.flipping && !hasLeftoverBoard;
+        if (table.status === 'playing' && (missingBoard || nowCleanup - lastActive > 120_000)) {
+          closeMiniGameTable(tid, 'Bot duel closed due to inactivity.');
+          continue;
+        }
+
+        // 0g. Human + Bot idle in open lobby >5 min
+        if (table.status === 'open' && nowCleanup - lastActive > 300_000) {
+          closeMiniGameTable(tid, 'Idle bot table closed automatically.');
         }
       }
 
@@ -4156,6 +4389,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     start,
     getAdminBotsPayload,
     emitAdminState,
+    cancelTableTimers,
     removeSmartBotPresence,
     syncAllPresence: () => {
       syncMarketBotPresence();

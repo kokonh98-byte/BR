@@ -4114,6 +4114,8 @@ const EMPTY_EQUIPPED = {
 interface ServerMiniGameTable extends MiniGameTableState {
   password?: string;
   flipTimer: ReturnType<typeof setTimeout> | null;
+  lastActivityAt?: number;
+  flipStartedAt?: number | null;
 }
 
 const miniGameTables = new Map<string, ServerMiniGameTable>();
@@ -4242,10 +4244,18 @@ function broadcastMiniGameTables(kind?: MiniGameKind) {
 function syncMiniGameTable(tableId: string) {
   const t = miniGameTables.get(tableId);
   if (!t) return;
+  t.lastActivityAt = Date.now();
   let specCount = 0;
   const members: Array<{ socketId: string; role: 'heads' | 'tails' | 'spectator' }> = [];
-  for (const [sid, entry] of socketMiniGameTable.entries()) {
+  for (const [sid, entry] of [...socketMiniGameTable.entries()]) {
     if (entry.tableId === tableId) {
+      if (!isBotSocketId(sid)) {
+        const sock = io.sockets.sockets.get(sid);
+        if (!sock || !sock.connected) {
+          socketMiniGameTable.delete(sid);
+          continue;
+        }
+      }
       members.push({ socketId: sid, role: entry.role });
       if (entry.role === 'spectator') specCount += 1;
     }
@@ -4414,11 +4424,29 @@ function finishMiniGameTable(
       `${MINIGAME_DISPLAY[cur.gameKind]}: ${cur.title}`,
     );
     if ('error' in result) {
+      if (cur.flipTimer) {
+        clearTimeout(cur.flipTimer);
+        cur.flipTimer = null;
+      }
+      cur.flipping = false;
+      cur.flipStartedAt = null;
       cur.status = 'open';
+      cur.tttBoard = null;
+      cur.dabBoard = null;
+      cur.millsBoard = null;
+      cur.rpsBoard = null;
+      cur.postMatchSummary = null;
+      cur.playAgainPrompt = false;
+      cur.playAgainReady = { heads: false, tails: false };
       cur.heads.accepted = false;
       cur.tails.accepted = false;
+      cur.lastActivityAt = Date.now();
       io.to(`minigame:table:${cur.tableId}`).emit('minigame:error', { message: result.error });
       syncMiniGameTable(cur.tableId);
+      if (botsEngine) {
+        botsEngine.cancelTableTimers?.(cur.tableId);
+        botsEngine.onMiniGameTableUpdated(cur.tableId);
+      }
       return;
     }
     for (const [uname, pubUser] of Object.entries(result.updatedUsers)) {
@@ -4483,6 +4511,13 @@ function finishMiniGameTable(
     expiresAt: Date.now() + 15000,
   };
 
+  if (cur.flipTimer) {
+    clearTimeout(cur.flipTimer);
+    cur.flipTimer = null;
+  }
+  cur.flipping = false;
+  cur.flipStartedAt = null;
+  cur.lastActivityAt = Date.now();
   cur.status = 'open';
   cur.postMatchSummary = postSummary;
   cur.lastResult = outcome;
@@ -4539,12 +4574,27 @@ function removeFromMiniGameTable(socketId: string) {
     return;
   }
 
+  if (table.flipTimer) {
+    clearTimeout(table.flipTimer);
+    table.flipTimer = null;
+  }
+  table.flipping = false;
+  table.flipStartedAt = null;
+
+  // Cancel any pending bot move/stake/rematch timers before mutating seats
+  if (botsEngine) {
+    botsEngine.cancelTableTimers?.(table.tableId);
+  }
+
   // If a player forfeits mid-match while playing a board game with both seats filled, award win to remaining opponent!
-  if (table.status === 'playing' && !table.flipping && table.gameKind !== 'coinflip') {
+  if (table.status === 'playing' && table.gameKind !== 'coinflip') {
     if (table.heads.socketId === socketId && table.tails.username) {
       finishMiniGameTable(table, 'tails', `🏆 ${table.tails.username} won because ${table.heads.username} forfeited!`);
     } else if (table.tails.socketId === socketId && table.heads.username) {
       finishMiniGameTable(table, 'heads', `🏆 ${table.heads.username} won because ${table.tails.username} forfeited!`);
+    }
+    if (botsEngine) {
+      botsEngine.cancelTableTimers?.(table.tableId);
     }
   }
 
@@ -4562,24 +4612,30 @@ function removeFromMiniGameTable(socketId: string) {
     table.heads = { ...table.tails, accepted: false };
     table.tails = createEmptyMiniGameSide();
     table.hostUsername = table.heads.username || table.hostUsername;
+    if (table.heads.socketId) {
+      socketMiniGameTable.set(table.heads.socketId, { tableId: table.tableId, role: 'heads' });
+    }
   }
 
+  const headsIsBot = Boolean(table.heads.socketId && isBotSocketId(table.heads.socketId));
+  const tailsIsBot = Boolean(table.tails.socketId && isBotSocketId(table.tails.socketId));
   const headsIsSmartBot = Boolean(table.heads.socketId && table.heads.socketId.startsWith('bot:smart:'));
   const tailsIsSmartBot = Boolean(table.tails.socketId && table.tails.socketId.startsWith('bot:smart:'));
-  const onlySmartBotsLeft =
-    (table.heads.socketId && headsIsSmartBot && !table.tails.socketId) ||
-    (table.tails.socketId && tailsIsSmartBot && !table.heads.socketId) ||
-    (headsIsSmartBot && tailsIsSmartBot);
+  const hasRealHuman =
+    Boolean(table.heads.socketId && !headsIsBot) || Boolean(table.tails.socketId && !tailsIsBot);
+  const shouldCloseTable =
+    (!table.heads.socketId && !table.tails.socketId) ||
+    (!hasRealHuman && (headsIsSmartBot || tailsIsSmartBot)) ||
+    (headsIsBot && tailsIsBot);
 
-  if ((!table.heads.socketId && !table.tails.socketId) || onlySmartBotsLeft) {
-    if (table.flipTimer) {
-      clearTimeout(table.flipTimer);
-      table.flipTimer = null;
+  if (shouldCloseTable) {
+    if (botsEngine) {
+      botsEngine.cancelTableTimers?.(table.tableId);
     }
     io.to(`minigame:table:${table.tableId}`).emit('minigame:table_closed', {
       reason: leftUser ? `${leftUser} left the table — duel closed.` : 'Table closed because all players left.',
     });
-    for (const [sid, entry] of socketMiniGameTable.entries()) {
+    for (const [sid, entry] of [...socketMiniGameTable.entries()]) {
       if (entry.tableId === table.tableId) {
         socketMiniGameTable.delete(sid);
         io.sockets.sockets.get(sid)?.leave(`minigame:table:${table.tableId}`);
@@ -4595,10 +4651,8 @@ function removeFromMiniGameTable(socketId: string) {
 
   table.status = 'open';
   table.flipping = false;
-  if (table.flipTimer) {
-    clearTimeout(table.flipTimer);
-    table.flipTimer = null;
-  }
+  table.flipStartedAt = null;
+  table.lastActivityAt = Date.now();
   table.tttBoard = null;
   table.dabBoard = null;
   table.millsBoard = null;
@@ -4619,7 +4673,7 @@ function removeFromMiniGameTable(socketId: string) {
   });
   if (table.chat.length > 50) table.chat.shift();
   syncMiniGameTable(table.tableId);
-  if (isBotSocketId(table.heads.socketId) || isBotSocketId(table.tails.socketId)) {
+  if (botsEngine && (isBotSocketId(table.heads.socketId) || isBotSocketId(table.tails.socketId))) {
     botsEngine.onMiniGameTableUpdated(table.tableId);
   }
 }
@@ -8070,6 +8124,7 @@ io.on('connection', socket => {
       }
 
       table.flipping = true;
+      table.flipStartedAt = Date.now();
       table.animStyle = (Math.floor(Math.random() * 5) + 1) as 1 | 2 | 3 | 4 | 5;
       syncMiniGameTable(table.tableId);
 

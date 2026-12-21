@@ -4558,8 +4558,11 @@ export const store = {
   getGlobalLeaderboard(
     category: 'coins' | 'tc' | 'mpWins' | 'playtime' = 'coins',
   ): GlobalLeaderboardEntry[] {
+    const smartNames = new Set(
+      (db.botConfig?.smartBots || []).map(b => b.username.toLowerCase()),
+    );
     const list = Object.values(db.users)
-      .filter(u => !u.banned && !u.isBot)
+      .filter(u => !u.banned && (!u.isBot || smartNames.has(u.username.toLowerCase())))
       .map(u => {
         ensureUserShape(u);
         return {
@@ -7952,6 +7955,110 @@ export const store = {
     db.botLogs = [];
     save();
     return { success: true };
+  },
+
+  recordBotSingleplayerRun(
+    username: string,
+    distance: number,
+    goldEarned: number,
+    blueEarned: number,
+    xpEarned: number,
+  ) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u || !u.isBot) return null;
+    ensureUserShape(u);
+    const dist = Math.max(50, Math.floor(distance || 0));
+    const gold = Math.max(0, Math.floor(goldEarned || 0));
+    const blue = Math.max(0, Math.floor(blueEarned || 0));
+    const xp = Math.max(5, Math.floor(xpEarned || 0));
+    const isNewBest = dist > (u.best || 0);
+    if (isNewBest) u.best = dist;
+    u.gold = Math.max(0, Math.floor((u.gold || 0) + gold));
+    u.blue = Math.max(0, Math.floor((u.blue || 0) + blue));
+    u.totalEarnings = Math.max(0, Math.floor((u.totalEarnings || 0) + gold));
+    u.xp = Math.max(0, Math.floor((u.xp || 0) + xp));
+    const xpNeed = 100 + (u.level || 1) * 50;
+    let leveledUp = false;
+    while (u.xp >= xpNeed) {
+      u.xp -= xpNeed;
+      u.level = (u.level || 1) + 1;
+      leveledUp = true;
+    }
+    if (!u.weeklyStats) u.weeklyStats = { weekKey: getISOWeekKey(), wins: 0, earnings: 0, bestLevelTimeMs: null, playtimeMinutes: 0 };
+    u.weeklyStats.earnings = Math.max(0, Math.floor((u.weeklyStats.earnings || 0) + gold));
+    u.weeklyStats.playtimeMinutes = Math.max(0, Math.floor((u.weeklyStats.playtimeMinutes || 0) + Math.max(1, Math.round(dist / 600))));
+    save();
+    return {
+      best: u.best,
+      isNewBest,
+      gold: u.gold,
+      blue: u.blue,
+      level: u.level,
+      xp: u.xp,
+      leveledUp,
+      playtimeMinutes: u.weeklyStats.playtimeMinutes,
+    };
+  },
+
+  recordBotMpWin(username: string, rewardGold = 50) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u || !u.isBot) return null;
+    ensureUserShape(u);
+    if (!u.weeklyStats) u.weeklyStats = { weekKey: getISOWeekKey(), wins: 0, earnings: 0, bestLevelTimeMs: null, playtimeMinutes: 0 };
+    u.weeklyStats.wins = Math.max(0, Math.floor((u.weeklyStats.wins || 0) + 1));
+    u.weeklyStats.earnings = Math.max(0, Math.floor((u.weeklyStats.earnings || 0) + Math.max(0, Math.floor(rewardGold))));
+    u.gold = Math.max(0, Math.floor((u.gold || 0) + Math.max(0, Math.floor(rewardGold))));
+    u.totalEarnings = Math.max(0, Math.floor((u.totalEarnings || 0) + Math.max(0, Math.floor(rewardGold))));
+    save();
+    return { wins: u.weeklyStats.wins, gold: u.gold };
+  },
+
+  getBotDetailedLogs(botId: string, username: string) {
+    const unameLow = String(username || '').toLowerCase();
+    const u = db.users[unameLow];
+    if (u) ensureUserShape(u);
+    const invSummary = this.getBotInventorySummary(username);
+    const tradeLogs = (db.tradeLogs || [])
+      .filter(
+        t =>
+          (t.sellerUsername || '').toLowerCase() === unameLow ||
+          (t.buyerUsername || '').toLowerCase() === unameLow,
+      )
+      .slice(0, 100);
+    const chatLogs = (db.chatLogs || [])
+      .filter(c => (c.username || '').toLowerCase() === unameLow)
+      .slice(-150)
+      .reverse();
+    const playerLogs = (db.botLogs || [])
+      .filter(
+        l =>
+          l.botId === botId ||
+          (l.botName || '').toLowerCase() === unameLow,
+      )
+      .slice(0, 150);
+
+    return {
+      botId,
+      username,
+      profile: u
+        ? {
+            username: u.username,
+            skin: u.skin,
+            level: u.level || 1,
+            xp: u.xp || 0,
+            best: u.best || 0,
+            gold: Math.max(0, Math.floor(u.gold || 0)),
+            blue: Math.max(0, Math.floor(u.blue || 0)),
+            wins: Math.max(0, Math.floor(u.weeklyStats?.wins || 0)),
+            playtimeMinutes: Math.max(0, Math.floor(u.weeklyStats?.playtimeMinutes || 0)),
+            itemCount: invSummary.itemCount,
+            inventory: invSummary.inventory,
+          }
+        : null,
+      tradeLogs,
+      chatLogs,
+      playerLogs,
+    };
   },
 
   adminSetBotBalance(username: string, goldRaw: number, blueRaw: number) {

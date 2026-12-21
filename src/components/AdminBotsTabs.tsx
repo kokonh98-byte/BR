@@ -4,9 +4,11 @@ import {
   Bot,
   CheckCircle2,
   Coins,
+  Eye,
   Gamepad2,
   MessageSquare,
   PackagePlus,
+  Play,
   Plus,
   RefreshCw,
   Save,
@@ -16,6 +18,7 @@ import {
   Sliders,
   Store,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { getEffectiveSkins } from '../data/catalog';
@@ -121,6 +124,7 @@ function SmartFleetManager({
 
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState<SmartBotConfig | null>(null);
+  const [inspectingBot, setInspectingBot] = useState<SmartBotConfig | null>(null);
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
   const [targetInput, setTargetInput] = useState(targetA);
 
@@ -410,10 +414,15 @@ function SmartFleetManager({
               }`}
             >
               <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="font-display text-sm font-bold text-white flex items-center gap-1.5 truncate">
+                <button
+                  type="button"
+                  onClick={() => setInspectingBot(bot)}
+                  className="min-w-0 text-left group cursor-pointer"
+                  title="Open full Bot Inspector & Logs"
+                >
+                  <div className="font-display text-sm font-bold text-white group-hover:text-sky-300 transition-colors flex items-center gap-1.5 truncate">
                     <span className={`w-2 h-2 rounded-full shrink-0 ${st && st.status !== 'offline' ? 'bg-emerald-400' : 'bg-slate-500'}`} />
-                    <span className="truncate">{bot.username}</span>
+                    <span className="truncate underline decoration-white/20 group-hover:decoration-sky-400">{bot.username}</span>
                     <span className="px-1.5 py-0.2 rounded bg-sky-500/20 border border-sky-400/40 text-[9px] font-extrabold uppercase text-sky-200">
                       {bot.personality}
                     </span>
@@ -421,7 +430,7 @@ function SmartFleetManager({
                   <div className="text-[10px] text-white/65 truncate mt-0.5">
                     {st?.location || bot.currentSector} · 🪙 {st?.gold ?? 0} · 🎒 {st?.itemCount ?? 0}
                   </div>
-                </div>
+                </button>
                 <StatusBadge status={st?.status || (bot.enabled ? 'online' : 'offline')} />
               </div>
 
@@ -478,8 +487,17 @@ function SmartFleetManager({
                 <button
                   type="button"
                   disabled={busy}
+                  onClick={() => setInspectingBot(bot)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/85 hover:bg-emerald-400 text-slate-950 text-[10px] font-bold cursor-pointer ml-auto"
+                  title="Inspect stats, Trade/Chat/Player logs & actions"
+                >
+                  <Eye className="w-3 h-3" /> Logs
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
                   onClick={() => setEditing({ ...bot })}
-                  className="px-2 py-1 rounded-lg bg-sky-500/80 hover:bg-sky-400 text-slate-950 text-[10px] font-bold cursor-pointer ml-auto"
+                  className="px-2 py-1 rounded-lg bg-sky-500/80 hover:bg-sky-400 text-slate-950 text-[10px] font-bold cursor-pointer"
                 >
                   Edit
                 </button>
@@ -518,6 +536,384 @@ function SmartFleetManager({
             </div>
           );
         })}
+      </div>
+
+      {inspectingBot && (
+        <BotInspectorModal
+          bot={inspectingBot}
+          status={botsState?.statuses.find(s => s.botId === inspectingBot.id)}
+          adminToken={adminToken}
+          onClose={() => setInspectingBot(null)}
+          onRunCmd={runFleetCmd}
+          busy={busy}
+        />
+      )}
+    </div>
+  );
+}
+
+interface BotDetailedLogsPayload {
+  botId: string;
+  username: string;
+  profile: {
+    username: string;
+    skin: string;
+    level: number;
+    xp: number;
+    best: number;
+    gold: number;
+    blue: number;
+    wins: number;
+    playtimeMinutes: number;
+    itemCount: number;
+    inventory: Array<{ kind: string; id: string; name: string; qty: number }>;
+  } | null;
+  tradeLogs: Array<{
+    id: string;
+    ts: number;
+    source: string;
+    sectorOrRoom: string;
+    sellerUsername: string;
+    buyerUsername: string;
+    sellerGaveItems?: Array<{ name?: string; id?: string }>;
+    buyerGaveItems?: Array<{ name?: string; id?: string }>;
+    sellerGaveGold?: number;
+    buyerGaveGold?: number;
+    sellerGaveBlue?: number;
+    buyerGaveBlue?: number;
+  }>;
+  chatLogs: Array<{
+    id: string;
+    ts: number;
+    room: string;
+    username: string;
+    text: string;
+  }>;
+  playerLogs: BotLogEntry[];
+}
+
+function BotInspectorModal({
+  bot,
+  status,
+  adminToken,
+  onClose,
+  onRunCmd,
+  busy,
+}: {
+  bot: SmartBotConfig;
+  status?: BotStatusSnapshot;
+  adminToken: string;
+  onClose: () => void;
+  onRunCmd: (body: Record<string, unknown>, label: string) => Promise<void>;
+  busy: boolean;
+}) {
+  const [tab, setTab] = useState<'overview' | 'trades' | 'chat' | 'activity'>('overview');
+  const [data, setData] = useState<BotDetailedLogsPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState('');
+  const [inviteTarget, setInviteTarget] = useState('');
+  const [chatMsg, setChatMsg] = useState('');
+
+  async function loadLogs() {
+    setLoading(true);
+    setErr('');
+    try {
+      const res = await apiFetch<BotDetailedLogsPayload>(
+        `/api/admin/bots/fleet/logs?botId=${encodeURIComponent(bot.id)}`,
+        { token: adminToken },
+      );
+      setData(res);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Failed to load bot logs');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void loadLogs();
+  }, [bot.id]);
+
+  async function trigger(body: Record<string, unknown>, label: string) {
+    await onRunCmd({ ...body, botId: bot.id }, label);
+    void loadLogs();
+  }
+
+  const p = data?.profile;
+
+  return (
+    <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-5">
+      <div className="w-full max-w-4xl max-h-[90vh] flex flex-col rounded-2xl bg-slate-950/95 border-2 border-sky-400/60 shadow-2xl overflow-hidden text-white">
+        {/* Header */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 bg-gradient-to-r from-sky-900/60 via-slate-900 to-emerald-900/50 border-b border-white/15">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 font-display text-lg font-extrabold">
+              <Bot className="w-5 h-5 text-emerald-300 shrink-0" />
+              <span className="truncate">{bot.username}</span>
+              <span className="px-2 py-0.5 rounded bg-sky-500/20 border border-sky-400/40 text-[10px] font-extrabold uppercase text-sky-200">
+                {bot.personality}
+              </span>
+              <StatusBadge status={status?.status || (bot.enabled ? 'online' : 'offline')} />
+            </div>
+            <div className="text-[11px] text-white/70 truncate mt-0.5">
+              Room: {status?.location || bot.currentSector} · Bot ID: {bot.id}
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void loadLogs()}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-bold cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-white cursor-pointer"
+              aria-label="Close Bot Inspector"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Tabs */}
+        <div className="flex flex-wrap gap-1.5 px-4 py-2 bg-black/35 border-b border-white/10 text-xs font-bold">
+          <button
+            type="button"
+            onClick={() => setTab('overview')}
+            className={`px-3 py-1.5 rounded-lg cursor-pointer ${tab === 'overview' ? 'bg-sky-500 text-slate-950' : 'bg-white/5 text-white/75 hover:bg-white/10'}`}
+          >
+            Overview &amp; Actions
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('trades')}
+            className={`px-3 py-1.5 rounded-lg cursor-pointer ${tab === 'trades' ? 'bg-amber-400 text-slate-950' : 'bg-white/5 text-white/75 hover:bg-white/10'}`}
+          >
+            Trade Log ({data?.tradeLogs.length ?? 0})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('chat')}
+            className={`px-3 py-1.5 rounded-lg cursor-pointer ${tab === 'chat' ? 'bg-emerald-400 text-slate-950' : 'bg-white/5 text-white/75 hover:bg-white/10'}`}
+          >
+            Chat Log ({data?.chatLogs.length ?? 0})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('activity')}
+            className={`px-3 py-1.5 rounded-lg cursor-pointer ${tab === 'activity' ? 'bg-purple-400 text-slate-950' : 'bg-white/5 text-white/75 hover:bg-white/10'}`}
+          >
+            Player Log ({data?.playerLogs.length ?? 0})
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-4 space-y-4 text-xs">
+          {err && (
+            <div className="p-2.5 rounded-xl bg-rose-900/50 border border-rose-500/60 text-rose-200 font-bold">
+              {err}
+            </div>
+          )}
+
+          {tab === 'overview' && (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                {[
+                  { label: 'Level / XP', val: `Lv.${p?.level ?? 1} (${p?.xp ?? 0} XP)` },
+                  { label: 'Best SP Run', val: `${p?.best ?? 0}m` },
+                  { label: 'Gold / TC', val: `${p?.gold ?? status?.gold ?? 0}g · ${p?.blue ?? status?.blue ?? 0} TC` },
+                  { label: 'MP Wins / Time', val: `${p?.wins ?? 0} wins · ${p?.playtimeMinutes ?? 0}m` },
+                ].map(card => (
+                  <div key={card.label} className="rounded-xl bg-white/5 border border-white/15 p-3">
+                    <div className="text-[10px] uppercase tracking-wider text-white/60 font-bold">{card.label}</div>
+                    <div className="font-num text-sm font-extrabold text-sky-300 mt-1">{card.val}</div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="rounded-xl bg-white/5 border border-white/15 p-3 space-y-2.5">
+                <div className="font-display font-bold text-sm text-amber-300">Quick Live Controls</div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void trigger({ action: 'run_singleplayer' }, `${bot.username} completed a Singleplayer run!`)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    <Play className="w-3.5 h-3.5" /> Simulate SP Run
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void trigger({ action: 'post_offer' }, `${bot.username} posted & shouted an offer!`)}
+                    className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Post Offer + Shout
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void trigger({ action: 'open_minigame_table', gameKind: 'coinflip' }, `${bot.username} opened a CoinFlip table!`)}
+                    className="px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Open CoinFlip Table
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void trigger({ action: 'open_minigame_table', gameKind: 'rps' }, `${bot.username} opened an RPS table!`)}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-400 hover:bg-indigo-300 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Open RPS Table
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/10">
+                  <input
+                    type="text"
+                    value={inviteTarget}
+                    onChange={e => setInviteTarget(e.target.value)}
+                    placeholder="Player username (blank = first online)"
+                    className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void trigger({ action: 'invite_race', targetUsername: inviteTarget.trim() }, `${bot.username} sent a Fast Lane invite!`)}
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Invite Fast Lane
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void trigger({ action: 'invite_minigame', gameKind: 'coinflip', targetUsername: inviteTarget.trim() }, `${bot.username} sent a CoinFlip invite!`)}
+                    className="px-2.5 py-1.5 rounded-lg bg-orange-400 hover:bg-orange-300 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Invite CoinFlip
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void trigger({ action: 'invite_minigame', gameKind: 'tictactoe', targetUsername: inviteTarget.trim() }, `${bot.username} sent a Tic-Tac-Toe invite!`)}
+                    className="px-2.5 py-1.5 rounded-lg bg-teal-400 hover:bg-teal-300 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Invite TTT
+                  </button>
+                </div>
+
+                <div className="flex gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={chatMsg}
+                    onChange={e => setChatMsg(e.target.value)}
+                    placeholder={`Send message as ${bot.username}...`}
+                    className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !chatMsg.trim()}
+                    onClick={() => {
+                      const txt = chatMsg.trim();
+                      setChatMsg('');
+                      void trigger({ action: 'send_chat', text: txt }, `${bot.username} said: "${txt}"`);
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold cursor-pointer disabled:opacity-40"
+                  >
+                    <Send className="w-3.5 h-3.5" /> Say
+                  </button>
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-white/5 border border-white/15 p-3 space-y-2">
+                <div className="font-display font-bold text-sm text-sky-300">Inventory ({p?.itemCount ?? 0} items)</div>
+                {(!p?.inventory || p.inventory.length === 0) ? (
+                  <div className="text-white/55">No items in inventory.</div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {p.inventory.map(it => (
+                      <span key={`${it.kind}:${it.id}`} className="px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-[11px] font-bold">
+                        {it.name} <span className="text-amber-300">×{it.qty}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+
+          {tab === 'trades' && (
+            <div className="space-y-2">
+              {(!data?.tradeLogs || data.tradeLogs.length === 0) ? (
+                <div className="p-6 text-center text-white/55 bg-white/5 rounded-xl border border-white/10">
+                  No completed trades recorded for {bot.username} yet.
+                </div>
+              ) : (
+                data.tradeLogs.map(t => (
+                  <div key={t.id} className="rounded-xl bg-white/5 border border-amber-400/25 p-3 space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-bold text-amber-300">
+                        {t.sellerUsername} ⇄ {t.buyerUsername}
+                      </span>
+                      <span className="text-white/55 font-num">{new Date(t.ts).toLocaleString()}</span>
+                    </div>
+                    <div className="text-[11px] text-white/80">
+                      <span className="text-white/50">{t.source} · {t.sectorOrRoom}</span> — {t.sellerUsername} gave {t.sellerGaveGold || 0}g/{t.sellerGaveBlue || 0}TC ({(t.sellerGaveItems || []).map(x => x.name || x.id).join(', ') || 'no items'}) · {t.buyerUsername} gave {t.buyerGaveGold || 0}g/{t.buyerGaveBlue || 0}TC ({(t.buyerGaveItems || []).map(x => x.name || x.id).join(', ') || 'no items'})
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {tab === 'chat' && (
+            <div className="space-y-1.5">
+              {(!data?.chatLogs || data.chatLogs.length === 0) ? (
+                <div className="p-6 text-center text-white/55 bg-white/5 rounded-xl border border-white/10">
+                  No chat messages logged for {bot.username} yet.
+                </div>
+              ) : (
+                data.chatLogs.map(c => (
+                  <div key={c.id} className="rounded-lg bg-white/5 border border-white/10 px-3 py-2 flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <span className="px-1.5 py-0.5 mr-2 rounded bg-emerald-500/20 border border-emerald-400/40 text-[9px] font-extrabold uppercase text-emerald-200">
+                        {c.room}
+                      </span>
+                      <span className="text-white">{c.text}</span>
+                    </div>
+                    <span className="text-[10px] text-white/50 font-num shrink-0">{new Date(c.ts).toLocaleTimeString()}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {tab === 'activity' && (
+            <div className="space-y-1.5">
+              {(!data?.playerLogs || data.playerLogs.length === 0) ? (
+                <div className="p-6 text-center text-white/55 bg-white/5 rounded-xl border border-white/10">
+                  No activity logs recorded for {bot.username} yet.
+                </div>
+              ) : (
+                data.playerLogs.map(l => (
+                  <div key={l.id} className="rounded-lg bg-white/5 border border-white/10 px-3 py-2 flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <span className="px-1.5 py-0.5 mr-2 rounded bg-purple-500/20 border border-purple-400/40 text-[9px] font-extrabold uppercase text-purple-200">
+                        {l.action}
+                      </span>
+                      <span className="text-white/90 font-bold mr-1.5">{l.location}</span>
+                      <span className="text-white/75">{l.details}</span>
+                    </div>
+                    <span className="text-[10px] text-white/50 font-num shrink-0">{new Date(l.ts).toLocaleTimeString()}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

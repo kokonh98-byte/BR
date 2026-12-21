@@ -53,9 +53,22 @@ export function FeatureModals({
   const [reportReason, setReportReason] = useState('');
   const [msg, setMsg] = useState('');
   const [achFilter, setAchFilter] = useState<'all' | 'earned' | 'locked' | AchievementBadgeTier>('all');
+  const [musicVol, setMusicVol] = useState(() => Math.round(sound.musicVolume * 100));
+  const [sfxVol, setSfxVol] = useState(() => Math.round(sound.sfxVolume * 100));
+  const [musicOn, setMusicOn] = useState(() => sound.musicEnabled);
+  const [sfxOn, setSfxOn] = useState(() => sound.sfxEnabled);
   const [, setCatTick] = useState(0);
 
   useEffect(() => subscribeCatalog(() => setCatTick(v => v + 1)), []);
+
+  useEffect(() => {
+    if (modal === 'settings') {
+      setMusicVol(Math.round(sound.musicVolume * 100));
+      setSfxVol(Math.round(sound.sfxVolume * 100));
+      setMusicOn(sound.musicEnabled);
+      setSfxOn(sound.sfxEnabled);
+    }
+  }, [modal]);
 
   if (modal === 'streak') {
     return (
@@ -471,6 +484,91 @@ export function FeatureModals({
                 >
                   Log Out
                 </button>
+              </div>
+
+              <div className="rounded-xl bg-slate-800 border border-slate-700 p-4 space-y-3">
+                <div className="font-display font-bold text-sm">Audio Settings</div>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs text-slate-300">
+                    <span>Music Volume</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-num font-bold text-sky-300">{musicOn && musicVol > 0 ? `${musicVol}%` : 'Muted'}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !musicOn;
+                          setMusicOn(next);
+                          if (next && musicVol === 0) {
+                            setMusicVol(50);
+                            sound.setMusicVolume(0.5);
+                          } else {
+                            sound.setMusic(next);
+                          }
+                        }}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                          musicOn && musicVol > 0 ? 'bg-sky-500 text-slate-950' : 'bg-slate-700 text-slate-300'
+                        }`}
+                      >
+                        {musicOn && musicVol > 0 ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={musicVol}
+                    onChange={e => {
+                      const val = Number(e.target.value);
+                      setMusicVol(val);
+                      setMusicOn(val > 0);
+                      sound.setMusicVolume(val / 100);
+                    }}
+                    className="w-full accent-sky-400 cursor-pointer"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs text-slate-300">
+                    <span>Sound Effects Volume</span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-num font-bold text-emerald-300">{sfxOn && sfxVol > 0 ? `${sfxVol}%` : 'Muted'}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !sfxOn;
+                          setSfxOn(next);
+                          if (next && sfxVol === 0) {
+                            setSfxVol(80);
+                            sound.setSfxVolume(0.8);
+                          } else {
+                            sound.setSfxEnabled(next);
+                          }
+                          if (next) sound.click();
+                        }}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                          sfxOn && sfxVol > 0 ? 'bg-emerald-500 text-slate-950' : 'bg-slate-700 text-slate-300'
+                        }`}
+                      >
+                        {sfxOn && sfxVol > 0 ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={sfxVol}
+                    onChange={e => {
+                      const val = Number(e.target.value);
+                      setSfxVol(val);
+                      setSfxOn(val > 0);
+                      sound.setSfxVolume(val / 100);
+                    }}
+                    onMouseUp={() => sound.coin(false)}
+                    onTouchEnd={() => sound.coin(false)}
+                    className="w-full accent-emerald-400 cursor-pointer"
+                  />
+                </div>
               </div>
 
               <div className="rounded-xl bg-slate-800 border border-slate-700 p-4 flex items-center justify-between">

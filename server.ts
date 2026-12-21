@@ -3058,6 +3058,22 @@ app.post('/api/admin/bots/fleet/command', requireAdmin, requireAnyAdminPerm(['ta
   res.json({ ...(r || {}), state: botsEngine.getAdminBotsPayload() });
 });
 
+app.get('/api/admin/bots/fleet/logs', requireAdmin, requireAnyAdminPerm(['tab_bot_monitor', 'tab_market_bot']), (req, res) => {
+  const botId = String(req.query?.botId || '').trim();
+  if (!botId) {
+    res.status(400).json({ error: 'botId is required.' });
+    return;
+  }
+  const fleet = store.getBotsConfig().smartBots || [];
+  const bot = fleet.find(b => b.id === botId);
+  if (!bot) {
+    res.status(404).json({ error: 'Smart bot not found.' });
+    return;
+  }
+  const details = store.getBotDetailedLogs(bot.id, bot.username);
+  res.json({ ...details, bot });
+});
+
 // ---------- REAL-TIME SOCKET.IO (MULTIPLAYER RACE + OPEN WORLD + LIVE TRADING + COINFLIP) ----------
 const OPEN_WORLD_ROOMS: OpenWorldRoomId[] = [
   'marketroom-a',
@@ -4410,6 +4426,21 @@ function finishMiniGameTable(
       syncUserIntoLiveWorld(uname);
     }
   }
+  if (winnerUsername) {
+    const wSid = outcome === 'heads' ? cur.heads.socketId : cur.tails.socketId;
+    if (wSid?.startsWith('bot:smart:')) {
+      store.recordBotMpWin(winnerUsername, 0);
+      store.addBotLog({
+        botId: wSid.slice('bot:smart:'.length),
+        botName: winnerUsername,
+        botType: cur.gameKind,
+        status: 'in_table',
+        action: 'won minigame',
+        location: MINIGAME_DISPLAY[cur.gameKind],
+        details: `Beat ${outcome === 'heads' ? tUser : hUser} in ${MINIGAME_DISPLAY[cur.gameKind]}!`,
+      });
+    }
+  }
 
   const stakesParts: string[] = [];
   if (potGold > 0) stakesParts.push(`${potGold} Gold`);
@@ -4814,6 +4845,38 @@ botsEngine = createBotsEngine({
   pushUpdatedUserToSockets,
   syncUserIntoLiveWorld,
   broadcastRoomCounts,
+  getOnlineRealPlayers: () => {
+    const out: Array<{ socketId: string; username: string; location: string }> = [];
+    for (const s of io.sockets.sockets.values()) {
+      const uname = (s as typeof s & { username?: string }).username;
+      if (!uname || isBotSocketId(s.id)) continue;
+      const mt = marketTraders.get(s.id);
+      const mp = miniGamePlazaPlayers.get(s.id);
+      const location = mt
+        ? MARKET_SECTOR_DISPLAY[mt.sectorId]
+        : mp
+          ? `${MINIGAME_DISPLAY[mp.gameKind]} Plaza`
+          : 'Online';
+      out.push({ socketId: s.id, username: uname, location });
+    }
+    return out;
+  },
+  createSmartBotRaceInvite: (bot, targetUsername, roomId) => {
+    const targets = findSocketsByUsername(targetUsername);
+    if (targets.length === 0) return { error: `${targetUsername} is offline.` };
+    const inviteId = `inv_${crypto.randomBytes(4).toString('hex')}`;
+    const fresh = store.userByUsername(bot.username);
+    for (const tSid of targets) {
+      io.to(tSid).emit('race:invite_incoming', {
+        inviteId,
+        roomId: (roomId || 'fast-lane') as RaceLobbyId,
+        hostUsername: bot.username,
+        hostSkin: fresh?.skin || bot.skin,
+        hostLevel: fresh?.level || 4,
+      });
+    }
+    return { ok: true };
+  },
 });
 
 function broadcastCoinFlipRoom(roomId: OpenWorldRoomId) {
@@ -6944,11 +7007,19 @@ io.on('connection', socket => {
     if (!uname) return;
     const roomId = String(payload?.roomId || '') as RaceLobbyId;
     const host = String(payload?.hostUsername || '');
+    const isSmartBotHost = (store.getBotsConfig().smartBots || []).some(
+      b => b.username.toLowerCase() === host.toLowerCase(),
+    );
     if (!roomId || !raceLobbies.has(roomId)) {
+      if (isSmartBotHost && raceLobbies.has('fast-lane')) {
+        pushRaceSystemChat('fast-lane', `✅ ${uname} accepted ${host}'s Fast Lane challenge!`);
+        socket.emit('race:invite_accepted', { byUsername: host || uname, roomId: 'fast-lane' });
+        return;
+      }
       socket.emit('race:error', { message: 'This race invite has expired or was cancelled.' });
       return;
     }
-    pushRaceSystemChat(roomId, `✅ ${uname} accepted the 1v1 race invite!`);
+    pushRaceSystemChat(roomId, `✅ ${uname} accepted the ${isSmartBotHost ? 'Fast Lane' : '1v1 race'} invite!`);
     if (host) {
       for (const hSid of findSocketsByUsername(host)) {
         io.to(hSid).emit('race:invite_accepted', { byUsername: uname, roomId });

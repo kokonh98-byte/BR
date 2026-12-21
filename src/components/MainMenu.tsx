@@ -16,6 +16,7 @@ import {
   Trophy,
   User as UserIcon,
   Users,
+  SlidersHorizontal,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -74,6 +75,9 @@ export function MainMenu({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [musicOn, setMusicOn] = useState(sound.musicEnabled);
   const [sfxOn, setSfxOn] = useState(sound.sfxEnabled);
+  const [musicVol, setMusicVol] = useState(Math.round(sound.musicVolume * 100));
+  const [sfxVol, setSfxVol] = useState(Math.round(sound.sfxVolume * 100));
+  const [audioPanelOpen, setAudioPanelOpen] = useState(false);
   const [, setCatRev] = useState(0);
   const hopRef = useRef(0);
   const prevCurrencyRef = useRef({ gold: user.gold, blue: user.blue });
@@ -670,50 +674,189 @@ export function MainMenu({
       </div>
 
       {/* BOTTOM-RIGHT UTILITY ICONS */}
-      <div className="fixed lg:absolute right-3 sm:right-5 bottom-3 z-20 flex items-center gap-2">
-        <button
-          onClick={() => { sound.click(); onOpenModal('streak'); }}
-          title="Daily Login Streak"
-          className="arcade-btn w-10 h-10 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/20 text-orange-400 flex items-center justify-center shadow-lg cursor-pointer"
-        >
-          <Flame className="w-5 h-5" />
-        </button>
-        <button
-          onClick={() => {
-            const next = !musicOn;
-            sound.setMusic(next);
-            setMusicOn(next);
-          }}
-          title={musicOn ? 'Mute Music' : 'Enable Music'}
-          className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
-            musicOn ? 'bg-sky-500/90 text-white' : 'bg-slate-950/75 text-slate-300'
-          }`}
-        >
-          <Music className="w-5 h-5" />
-        </button>
-        <button
-          onClick={() => {
-            const next = !sfxOn;
-            sound.sfxEnabled = next;
-            setSfxOn(next);
-          }}
-          title={sfxOn ? 'Mute SFX' : 'Enable SFX'}
-          className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
-            sfxOn ? 'bg-sky-500/90 text-white' : 'bg-slate-950/75 text-slate-300'
-          }`}
-        >
-          {sfxOn ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
-        </button>
-        <button
-          onClick={() => {
-            if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-            else requestLandscapeFullscreen().catch(() => {});
-          }}
-          title="Fullscreen Landscape"
-          className="arcade-btn w-10 h-10 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/20 text-white flex items-center justify-center shadow-lg cursor-pointer"
-        >
-          <Maximize2 className="w-5 h-5" />
-        </button>
+      <div className="fixed lg:absolute right-3 sm:right-5 bottom-3 z-20 flex flex-col items-end gap-2">
+        {audioPanelOpen && (
+          <div className="w-64 rounded-2xl bg-slate-950/92 backdrop-blur-xl border border-sky-400/35 p-3.5 shadow-[0_14px_40px_rgba(2,6,23,0.85)] text-white space-y-3 animate-modal-spring-in">
+            <div className="flex items-center justify-between">
+              <span className="font-display text-xs font-extrabold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                Audio Settings
+              </span>
+              <button
+                type="button"
+                onClick={() => setAudioPanelOpen(false)}
+                className="text-[11px] font-bold text-slate-400 hover:text-white cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-slate-200 flex items-center gap-1.5">
+                  <Music className="w-3.5 h-3.5 text-sky-400" />
+                  Music
+                </span>
+                <span className="font-num font-bold text-sky-300">{musicOn ? `${musicVol}%` : 'Muted'}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={musicOn ? musicVol : 0}
+                  onChange={e => {
+                    const v = Number(e.target.value);
+                    setMusicVol(v);
+                    sound.setMusicVolume(v / 100);
+                    setMusicOn(sound.musicEnabled);
+                  }}
+                  className="flex-1 accent-sky-400 cursor-pointer"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !musicOn;
+                    if (next && musicVol === 0) {
+                      setMusicVol(50);
+                      sound.setMusicVolume(0.5);
+                    } else {
+                      sound.setMusic(next);
+                    }
+                    setMusicOn(next);
+                  }}
+                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold cursor-pointer border ${
+                    musicOn ? 'bg-sky-500/25 border-sky-400 text-sky-200' : 'bg-slate-800 border-slate-600 text-slate-400'
+                  }`}
+                >
+                  {musicOn ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-slate-200 flex items-center gap-1.5">
+                  {sfxOn ? <Volume2 className="w-3.5 h-3.5 text-emerald-400" /> : <VolumeX className="w-3.5 h-3.5 text-slate-400" />}
+                  Sound FX
+                </span>
+                <span className="font-num font-bold text-emerald-300">{sfxOn ? `${sfxVol}%` : 'Muted'}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={sfxOn ? sfxVol : 0}
+                  onChange={e => {
+                    const v = Number(e.target.value);
+                    setSfxVol(v);
+                    sound.setSfxVolume(v / 100);
+                    setSfxOn(sound.sfxEnabled);
+                  }}
+                  onMouseUp={() => sound.coin(false)}
+                  onTouchEnd={() => sound.coin(false)}
+                  className="flex-1 accent-emerald-400 cursor-pointer"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !sfxOn;
+                    if (next && sfxVol === 0) {
+                      setSfxVol(80);
+                      sound.setSfxVolume(0.8);
+                    } else {
+                      sound.setSfxEnabled(next);
+                    }
+                    setSfxOn(next);
+                    if (next) sound.click();
+                  }}
+                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold cursor-pointer border ${
+                    sfxOn ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200' : 'bg-slate-800 border-slate-600 text-slate-400'
+                  }`}
+                >
+                  {sfxOn ? 'ON' : 'OFF'}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => sound.coin(true)}
+              className="w-full py-1.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-white/10 text-[11px] font-bold text-amber-300 cursor-pointer"
+            >
+              Test Sound Effect
+            </button>
+          </div>
+        )}
+
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => { sound.click(); onOpenModal('streak'); }}
+            title="Daily Login Streak"
+            className="arcade-btn w-10 h-10 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/20 text-orange-400 flex items-center justify-center shadow-lg cursor-pointer"
+          >
+            <Flame className="w-5 h-5" />
+          </button>
+          <button
+            onClick={() => {
+              sound.click();
+              setAudioPanelOpen(prev => !prev);
+            }}
+            title="Audio Volume Settings"
+            className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
+              audioPanelOpen ? 'bg-emerald-500/90 text-slate-950' : 'bg-slate-950/75 text-sky-300'
+            }`}
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => {
+              const next = !musicOn;
+              if (next && musicVol === 0) {
+                setMusicVol(50);
+                sound.setMusicVolume(0.5);
+              } else {
+                sound.setMusic(next);
+              }
+              setMusicOn(next);
+            }}
+            title={musicOn ? 'Mute Music' : 'Enable Music'}
+            className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
+              musicOn ? 'bg-sky-500/90 text-white' : 'bg-slate-950/75 text-slate-300'
+            }`}
+          >
+            <Music className="w-5 h-5" />
+          </button>
+          <button
+            onClick={() => {
+              const next = !sfxOn;
+              if (next && sfxVol === 0) {
+                setSfxVol(80);
+                sound.setSfxVolume(0.8);
+              } else {
+                sound.setSfxEnabled(next);
+              }
+              setSfxOn(next);
+            }}
+            title={sfxOn ? 'Mute SFX' : 'Enable SFX'}
+            className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
+              sfxOn ? 'bg-sky-500/90 text-white' : 'bg-slate-950/75 text-slate-300'
+            }`}
+          >
+            {sfxOn ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
+          </button>
+          <button
+            onClick={() => {
+              if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+              else requestLandscapeFullscreen().catch(() => {});
+            }}
+            title="Fullscreen Landscape"
+            className="arcade-btn w-10 h-10 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/20 text-white flex items-center justify-center shadow-lg cursor-pointer"
+          >
+            <Maximize2 className="w-5 h-5" />
+          </button>
+        </div>
       </div>
     </div>
   );

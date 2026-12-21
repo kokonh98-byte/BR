@@ -68,6 +68,9 @@ export interface BotsStoreAdapter {
   addBotLog(entry: Omit<BotLogEntry, 'id' | 'ts'>): BotLogEntry;
   getBotLogs(limit?: number): BotLogEntry[];
   clearBotLogs(): { success: boolean };
+  recordChatLog?(entry: { room: string; username: string; rank?: UserRank; text: string; isSystem?: boolean; isAdmin?: boolean }): void;
+  recordBotSingleplayerRun?(username: string, distance: number, goldEarned: number, blueEarned: number, xpEarned: number): { best: number; isNewBest: boolean; gold: number; blue: number; level: number; xp: number; leveledUp: boolean; playtimeMinutes: number } | null;
+  recordBotMpWin?(username: string, rewardGold?: number): { wins: number; gold: number } | null;
   adminSetBotBalance(username: string, gold: number, blue: number): { success?: boolean; error?: string; user?: UserProfile };
   grantItemToPlayer(username: string, kind: string, itemId: string): { success?: boolean; error?: string; user?: UserProfile };
   revokeItemFromPlayer(username: string, kind: string, itemId: string): { success?: boolean; error?: string; user?: UserProfile };
@@ -123,6 +126,8 @@ export interface BotsEngineDeps {
   pushUpdatedUserToSockets: (username: string, pubUser?: UserProfile) => void;
   syncUserIntoLiveWorld: (username: string) => void;
   broadcastRoomCounts: () => void;
+  getOnlineRealPlayers?: () => Array<{ socketId: string; username: string; location: string }>;
+  createSmartBotRaceInvite?: (bot: SmartBotConfig, targetUsername: string, roomId: string) => { ok?: boolean; error?: string };
 }
 
 const ALL_CATEGORIES: BotItemCategoryKey[] = ['skin', 'head', 'eyes', 'mouth', 'neck', 'hands', 'shoes', 'wings', 'bg', 'dog'];
@@ -317,12 +322,15 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     pushUpdatedUserToSockets,
     syncUserIntoLiveWorld,
     broadcastRoomCounts,
+    getOnlineRealPlayers,
+    createSmartBotRaceInvite,
   } = deps;
 
   const marketSectorChatCooldown = new Map<MarketplaceSectorId, number>();
   const smartBotChatCooldown = new Map<string, number>();
   const smartBotActionCooldown = new Map<string, number>();
   const smartBotRoamCooldown = new Map<string, number>();
+  const smartBotInviteCooldown = new Map<string, number>();
   const smartBotRuntimeLoc = new Map<string, SmartBotConfig['currentSector']>();
   const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const lastBotStatusMemo = new Map<string, string>();
@@ -330,6 +338,9 @@ export function createBotsEngine(deps: BotsEngineDeps) {
   let mainLoopTimer: ReturnType<typeof setInterval> | null = null;
   let lastAutoPostAt = 0;
   let lastSmartGlobalChatAt = 0;
+  let lastSmartRunAt = 0;
+  let lastSmartInviteAt = 0;
+  let lastSmartCalloutAt = 0;
 
   function scheduleTask(key: string, delayMs: number, fn: () => void) {
     const existing = pendingTimers.get(key);
@@ -932,6 +943,14 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     offer.chat.push(msg);
     if (offer.chat.length > 50) offer.chat.shift();
     emitOfferSync(offer);
+    if (!isSystem) {
+      store.recordChatLog?.({
+        room: `offer:${offer.sectorId}`,
+        username: botName,
+        rank: 'player',
+        text: msg.text,
+      });
+    }
   }
 
   function pushSmartSectorChat(bot: SmartBotConfig, sectorId: MarketplaceSectorId, text: string) {
@@ -947,6 +966,12 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     if (arr.length > 60) arr.shift();
     marketChatHistory.set(sectorId, arr);
     io.to(`market:${sectorId}`).emit('market:chat', msg);
+    store.recordChatLog?.({
+      room: `market:${sectorId}`,
+      username: bot.username,
+      rank: 'player',
+      text: msg.text,
+    });
     logBot(bot.id, bot.username, 'marketplace', 'online', 'chat message', MARKET_SECTOR_DISPLAY[sectorId], `"${msg.text}"`);
   }
 
@@ -1350,7 +1375,187 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     marketOffers.set(offerId, offer);
     broadcastMarketSector(targetSector);
     logBot(bot.id, bot.username, 'marketplace', 'in_offer', 'created offer', MARKET_SECTOR_DISPLAY[targetSector], `Listed "${chosen.name}" (${offer.category})`);
+    if (bot.canChat) {
+      const shout = pickRandom([
+        `📢 Trading [${chosen.name}] for ~${req.minRequired}g or cool swaps! Check my offer!`,
+        `Selling [${chosen.name}] (~${req.minRequired}–${req.maxExpected}g) — open to fair trades!`,
+        `Just listed [${chosen.name}]! Jump in if you wanna offer!`,
+      ]);
+      pushSmartSectorChat(bot, targetSector, shout);
+    }
     return { ok: true, offerId };
+  }
+
+  function getTableBotRole(table: ServerMiniGameTableLike): 'heads' | 'tails' | null {
+    const dedicatedSid = miniGameBotSocketId(table.gameKind);
+    if (table.heads.socketId === dedicatedSid || table.heads.socketId?.startsWith('bot:smart:')) return 'heads';
+    if (table.tails.socketId === dedicatedSid || table.tails.socketId?.startsWith('bot:smart:')) return 'tails';
+    return null;
+  }
+
+  function findSmartBotTable(bot: SmartBotConfig): { table: ServerMiniGameTableLike; role: 'heads' | 'tails' } | null {
+    const sid = smartBotSocketId(bot.id);
+    for (const table of miniGameTables.values()) {
+      if (table.heads.socketId === sid) return { table, role: 'heads' };
+      if (table.tails.socketId === sid) return { table, role: 'tails' };
+    }
+    return null;
+  }
+
+  function simulateSmartBotSingleplayerRun(bot: SmartBotConfig, manual = false): { ok?: boolean; error?: string; distance?: number; isNewBest?: boolean } {
+    if (!bot.enabled && !manual) return { error: `${bot.username} is offline.` };
+    store.ensureBotAccount(bot.username, bot.skin, 4200, 90);
+    const distance = Math.floor(320 + Math.random() * 2780);
+    const goldEarned = Math.max(18, Math.round(distance / (14 + Math.random() * 6)));
+    const blueEarned = Math.random() < 0.28 ? Math.floor(1 + Math.random() * 3) : 0;
+    const xpEarned = Math.max(25, Math.round(distance / (18 + Math.random() * 8)));
+    const res = store.recordBotSingleplayerRun?.(bot.username, distance, goldEarned, blueEarned, xpEarned);
+    if (!res) return { error: 'Could not record singleplayer run.' };
+
+    const detail = `Ran ${distance}m (+${goldEarned}g${blueEarned > 0 ? `, +${blueEarned} TC` : ''}, +${xpEarned} XP)${res.isNewBest ? ' · NEW BEST!' : ''}${res.leveledUp ? ` · LV.${res.level}!` : ''}`;
+    logBot(bot.id, bot.username, 'marketplace', 'online', 'singleplayer run', 'Singleplayer', detail);
+
+    if (res.isNewBest && bot.canChat) {
+      const loc = smartBotRuntimeLoc.get(bot.id) || bot.currentSector;
+      if (MARKET_SECTORS.includes(loc as MarketplaceSectorId)) {
+        pushSmartSectorChat(bot, loc as MarketplaceSectorId, `Just hit a new personal best of ${distance}m in Singleplayer! 🔥`);
+      }
+    }
+    return { ok: true, distance, isNewBest: res.isNewBest };
+  }
+
+  function openSmartBotMiniGameTable(bot: SmartBotConfig, kind: MiniGameKind): { ok?: boolean; tableId?: string; error?: string } {
+    const existing = findSmartBotTable(bot);
+    if (existing) {
+      if (existing.table.gameKind === kind && existing.table.status === 'open') {
+        return { ok: true, tableId: existing.table.tableId };
+      }
+      if (existing.table.status === 'playing') {
+        return { error: `${bot.username} is already playing ${MINIGAME_DISPLAY[existing.table.gameKind]}.` };
+      }
+      // Leave old open table
+      if (existing.table.heads.socketId === smartBotSocketId(bot.id)) existing.table.heads = createEmptyMiniGameSide();
+      else existing.table.tails = createEmptyMiniGameSide();
+      if (!existing.table.heads.socketId && !existing.table.tails.socketId) {
+        miniGameTables.delete(existing.table.tableId);
+      } else {
+        syncMiniGameTable(existing.table.tableId);
+      }
+      broadcastMiniGameTables(existing.table.gameKind);
+    }
+
+    const plazaDest = `plaza-${kind}` as SmartBotConfig['currentSector'];
+    if (plazaDest === 'plaza-coinflip' || plazaDest === 'plaza-rps' || plazaDest === 'plaza-tictactoe') {
+      moveSmartBotTo(bot, plazaDest, false);
+    }
+
+    const botPub = store.ensureBotAccount(bot.username, bot.skin, 4200, 90);
+    ensureBotStarterStock(botPub.username, 2);
+    const sid = smartBotSocketId(bot.id);
+    const tableId = `mg_${crypto.randomBytes(4).toString('hex')}`;
+    const table: ServerMiniGameTableLike = {
+      tableId,
+      gameKind: kind,
+      title: `${botPub.username}'s Table`,
+      hostUsername: botPub.username,
+      hasPassword: false,
+      status: 'open',
+      heads: {
+        socketId: sid,
+        playerId: botPub.playerId,
+        username: botPub.username,
+        skin: botPub.skin,
+        equipped: botPub.equipped,
+        dog: botPub.dog?.equipped || 'none',
+        items: [],
+        gold: 0,
+        blue: 0,
+        accepted: false,
+      },
+      tails: createEmptyMiniGameSide(),
+      flipping: false,
+      animStyle: 1,
+      lastResult: null,
+      lastWinner: null,
+      lastPotGold: 0,
+      lastPotBlue: 0,
+      lastPotItemsCount: 0,
+      playAgainPrompt: false,
+      playAgainReady: { heads: false, tails: false },
+      starterRole: 'heads',
+      matchNumber: 1,
+      spectatorCount: 0,
+      flipTimer: null,
+      tttBoard: null,
+      dabBoard: null,
+      millsBoard: null,
+      rpsBoard: null,
+      postMatchSummary: null,
+      chat: [
+        {
+          id: crypto.randomBytes(5).toString('hex'),
+          username: 'SYSTEM',
+          text: `${botPub.username} opened a ${MINIGAME_DISPLAY[kind]} table!`,
+          isSystem: true,
+          ts: Date.now(),
+        },
+      ],
+    };
+    miniGameTables.set(tableId, table);
+    broadcastMiniGameTables(kind);
+    logBot(bot.id, bot.username, kind, 'in_table', 'opened table', MINIGAME_DISPLAY[kind], `Opened ${table.title}`);
+    return { ok: true, tableId };
+  }
+
+  function invitePlayerFromSmartBot(
+    bot: SmartBotConfig,
+    targetUsername: string,
+    kind: 'race' | MiniGameKind,
+  ): { ok?: boolean; error?: string; tableId?: string } {
+    const cleanTarget = String(targetUsername || '').trim();
+    if (!cleanTarget) return { error: 'No target player specified.' };
+    const online = getOnlineRealPlayers?.() || [];
+    const targetSockets = online.filter(p => p.username.toLowerCase() === cleanTarget.toLowerCase());
+    if (targetSockets.length === 0) return { error: `${cleanTarget} is not currently online.` };
+    const actualName = targetSockets[0].username;
+
+    if (kind === 'race') {
+      if (createSmartBotRaceInvite) {
+        const res = createSmartBotRaceInvite(bot, actualName, 'fast-lane');
+        if (res.error) return res;
+      } else {
+        const inviteId = `inv_${crypto.randomBytes(4).toString('hex')}`;
+        const fresh = store.userByUsername(bot.username);
+        for (const p of targetSockets) {
+          io.to(p.socketId).emit('race:invite_incoming', {
+            inviteId,
+            roomId: 'fast-lane',
+            hostUsername: bot.username,
+            hostSkin: fresh?.skin || bot.skin,
+            hostLevel: fresh?.level || 4,
+          });
+        }
+      }
+      logBot(bot.id, bot.username, 'marketplace', 'online', 'sent invite', 'Fast Lane', `Invited ${actualName} to Fast Lane race`);
+      return { ok: true };
+    }
+
+    const opened = openSmartBotMiniGameTable(bot, kind);
+    if (opened.error || !opened.tableId) return { error: opened.error || 'Could not open table.' };
+
+    const fresh = store.userByUsername(bot.username);
+    const inviteId = `mg_inv_${crypto.randomBytes(4).toString('hex')}`;
+    for (const p of targetSockets) {
+      io.to(p.socketId).emit('minigame:invite_incoming', {
+        inviteId,
+        fromUsername: bot.username,
+        fromSkin: fresh?.skin || bot.skin,
+        gameKind: kind,
+        tableId: opened.tableId,
+      });
+    }
+    logBot(bot.id, bot.username, kind, 'in_table', 'sent invite', MINIGAME_DISPLAY[kind], `Invited ${actualName} to ${MINIGAME_DISPLAY[kind]} (Table ${opened.tableId})`);
+    return { ok: true, tableId: opened.tableId };
   }
 
   function makeSmartBotJoinOffer(bot: SmartBotConfig, offerId: string, manual = false): { ok?: boolean; error?: string } {
@@ -2024,9 +2229,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     const table = miniGameTables.get(tableId);
     if (!table || table.status === 'playing' || table.flipping || table.playAgainPrompt) return;
 
-    const botSid = miniGameBotSocketId(table.gameKind);
-    const botRole: 'heads' | 'tails' | null =
-      table.heads.socketId === botSid ? 'heads' : table.tails.socketId === botSid ? 'tails' : null;
+    const botRole = getTableBotRole(table);
     if (!botRole) return;
 
     const oppRole: 'heads' | 'tails' = botRole === 'heads' ? 'tails' : 'heads';
@@ -2725,9 +2928,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     const table = miniGameTables.get(tableId);
     if (!table || table.status !== 'playing' || table.playAgainPrompt) return;
 
-    const botSid = miniGameBotSocketId(table.gameKind);
-    const myRole: 'heads' | 'tails' | null =
-      table.heads.socketId === botSid ? 'heads' : table.tails.socketId === botSid ? 'tails' : null;
+    const myRole = getTableBotRole(table);
     if (!myRole) return;
     const oppRole: 'heads' | 'tails' = myRole === 'heads' ? 'tails' : 'heads';
 
@@ -3058,9 +3259,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
   function scheduleBotMoveIfNeeded(tableId: string) {
     const table = miniGameTables.get(tableId);
     if (!table || table.status !== 'playing' || table.playAgainPrompt) return;
-    const botSid = miniGameBotSocketId(table.gameKind);
-    const botRole: 'heads' | 'tails' | null =
-      table.heads.socketId === botSid ? 'heads' : table.tails.socketId === botSid ? 'tails' : null;
+    const botRole = getTableBotRole(table);
     if (!botRole) return;
 
     let botNeedsTurn = false;
@@ -3079,9 +3278,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
   function onMiniGameTableUpdated(tableId: string) {
     const table = miniGameTables.get(tableId);
     if (!table) return;
-    const botSid = miniGameBotSocketId(table.gameKind);
-    const botRole: 'heads' | 'tails' | null =
-      table.heads.socketId === botSid ? 'heads' : table.tails.socketId === botSid ? 'tails' : null;
+    const botRole = getTableBotRole(table);
     if (!botRole) return;
     const oppRole: 'heads' | 'tails' = botRole === 'heads' ? 'tails' : 'heads';
 
@@ -3110,7 +3307,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
             cur.chat.push({
               id: crypto.randomBytes(5).toString('hex'),
               username: 'SYSTEM',
-              text: `${cfg.botUsername} is ready for Match #${cur.matchNumber}! (${nextStarterName} moves first)`,
+              text: `${cur[botRole].username || cfg.botUsername} is ready for Match #${cur.matchNumber}! (${nextStarterName} moves first)`,
               isSystem: true,
               ts: Date.now(),
             });
@@ -3147,7 +3344,54 @@ export function createBotsEngine(deps: BotsEngineDeps) {
         break;
       }
     }
-    if (!matchedKind) return { handled: false };
+    if (!matchedKind) {
+      // Also allow inviting any enabled Smart Bot to a mini-game!
+      const smartMatch = getSmartBotsList().find(b => b.enabled && b.username.toLowerCase() === targetLow);
+      if (!smartMatch) return { handled: false };
+      let targetTable: ServerMiniGameTableLike | undefined = tableId ? miniGameTables.get(tableId) : undefined;
+      if (!targetTable || targetTable.gameKind !== gameKind || targetTable.status === 'playing') {
+        targetTable = [...miniGameTables.values()].find(
+          t =>
+            t.gameKind === gameKind &&
+            t.status === 'open' &&
+            (t.heads.username?.toLowerCase() === inviterUsername.toLowerCase() ||
+              t.tails.username?.toLowerCase() === inviterUsername.toLowerCase()) &&
+            (!t.heads.username || !t.tails.username),
+        );
+      }
+      if (targetTable) {
+        const sid = smartBotSocketId(smartMatch.id);
+        const botPub = store.ensureBotAccount(smartMatch.username, smartMatch.skin, 4200, 90);
+        ensureBotStarterStock(botPub.username, 2);
+        const role: 'heads' | 'tails' = !targetTable.heads.socketId ? 'heads' : 'tails';
+        targetTable[role] = {
+          socketId: sid,
+          playerId: botPub.playerId,
+          username: botPub.username,
+          skin: botPub.skin,
+          equipped: botPub.equipped,
+          dog: botPub.dog?.equipped || 'none',
+          items: [],
+          gold: 0,
+          blue: 0,
+          accepted: false,
+        };
+        const plazaDest = `plaza-${gameKind}` as SmartBotConfig['currentSector'];
+        if (plazaDest === 'plaza-coinflip' || plazaDest === 'plaza-rps' || plazaDest === 'plaza-tictactoe') {
+          moveSmartBotTo(smartMatch, plazaDest, false);
+        }
+        syncMiniGameTable(targetTable.tableId);
+        scheduleBotStakeEvaluation(targetTable.tableId);
+        logBot(smartMatch.id, smartMatch.username, gameKind, 'in_table', 'accepted invite', MINIGAME_DISPLAY[gameKind], `Joined ${inviterUsername}'s table ${targetTable.title}`);
+        return { handled: true, message: `${smartMatch.username} joined your ${MINIGAME_DISPLAY[gameKind]} table!` };
+      }
+      const opened = openSmartBotMiniGameTable(smartMatch, gameKind);
+      if (opened.ok) {
+        logBot(smartMatch.id, smartMatch.username, gameKind, 'in_table', 'accepted invite', MINIGAME_DISPLAY[gameKind], `Opened table for ${inviterUsername}`);
+        return { handled: true, message: `${smartMatch.username} moved to ${MINIGAME_DISPLAY[gameKind]} and opened a table — click Join!` };
+      }
+      return { handled: true, error: opened.error || `${smartMatch.username} could not join right now.` };
+    }
 
     const cfg = cfgMap[matchedKind];
     if (matchedKind !== gameKind) {
@@ -3431,6 +3675,44 @@ export function createBotsEngine(deps: BotsEngineDeps) {
             pushSmartSectorChat(speaker, sec, pickRandom(SMART_SECTOR_CHAT_LINES[speaker.personality]));
           }
         }
+
+        // 4. Periodic simulated Singleplayer run so smart bots appear naturally on Global Leaderboard
+        if (fleet.length > 0 && now - lastSmartRunAt > 48_000 && Math.random() < 0.35) {
+          const runner = pickRandom(fleet);
+          lastSmartRunAt = now;
+          simulateSmartBotSingleplayerRun(runner, false);
+        }
+
+        // 5. Occasional game callout in Market A chat (Fast Lane / Mini-Games)
+        if (chatters.length > 0 && now - lastSmartCalloutAt > 65_000 && Math.random() < 0.22) {
+          const caller = pickRandom(chatters);
+          lastSmartCalloutAt = now;
+          const sec = (smartBotRuntimeLoc.get(caller.id) || caller.currentSector) as MarketplaceSectorId;
+          pushSmartSectorChat(
+            caller,
+            sec,
+            pickRandom([
+              'Anyone down for a Fast Lane race? 🏃',
+              'Heading to CoinFlip plaza soon, who wants a duel? 🪙',
+              'Who wants a quick Tic-Tac-Toe or RPS match? 🎲',
+              'Looking for someone to race in Fast Lane, hmu!',
+            ]),
+          );
+        }
+
+        // 6. Respectful, low-rate autonomous invites to real online players (per-player 3 min cooldown)
+        const realPlayers = getOnlineRealPlayers?.() || [];
+        if (realPlayers.length > 0 && fleet.length > 0 && now - lastSmartInviteAt > 75_000 && Math.random() < 0.25) {
+          const eligiblePlayers = realPlayers.filter(p => (smartBotInviteCooldown.get(p.username.toLowerCase()) || 0) < now);
+          if (eligiblePlayers.length > 0) {
+            const target = pickRandom(eligiblePlayers);
+            const inviter = pickRandom(fleet);
+            const gameChoice: 'race' | MiniGameKind = pickRandom(['race', 'coinflip', 'rps', 'tictactoe']);
+            lastSmartInviteAt = now;
+            smartBotInviteCooldown.set(target.username.toLowerCase(), now + 180_000);
+            invitePlayerFromSmartBot(inviter, target.username, gameChoice);
+          }
+        }
       }
     }, 3500);
   }
@@ -3564,6 +3846,8 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       offerId?: string;
       text?: string;
       note?: string;
+      targetUsername?: string;
+      gameKind?: 'race' | MiniGameKind;
     }) => {
       const fleet = getSmartBotsList();
       if (cmd.action === 'bring_all_a') {
@@ -3631,6 +3915,40 @@ export function createBotsEngine(deps: BotsEngineDeps) {
           return { error: `${bot.username} is not the maker of an active offer.` };
         }
         const res = executeSmartBotAccept(offer, bot);
+        emitAdminState();
+        return res;
+      }
+      if (cmd.action === 'run_singleplayer') {
+        const res = simulateSmartBotSingleplayerRun(bot, true);
+        emitAdminState();
+        return res;
+      }
+      if (cmd.action === 'open_minigame_table') {
+        const gKind: MiniGameKind =
+          cmd.gameKind && (MINIGAME_KINDS as string[]).includes(cmd.gameKind)
+            ? (cmd.gameKind as MiniGameKind)
+            : 'coinflip';
+        const res = openSmartBotMiniGameTable(bot, gKind);
+        emitAdminState();
+        return res;
+      }
+      if (cmd.action === 'invite_race') {
+        const real = getOnlineRealPlayers?.() || [];
+        const target = String(cmd.targetUsername || '').trim() || real[0]?.username || '';
+        if (!target) return { error: 'No online real players to invite.' };
+        const res = invitePlayerFromSmartBot(bot, target, 'race');
+        emitAdminState();
+        return res;
+      }
+      if (cmd.action === 'invite_minigame') {
+        const real = getOnlineRealPlayers?.() || [];
+        const target = String(cmd.targetUsername || '').trim() || real[0]?.username || '';
+        if (!target) return { error: 'No online real players to invite.' };
+        const gKind: MiniGameKind =
+          cmd.gameKind && (MINIGAME_KINDS as string[]).includes(cmd.gameKind)
+            ? (cmd.gameKind as MiniGameKind)
+            : 'coinflip';
+        const res = invitePlayerFromSmartBot(bot, target, gKind);
         emitAdminState();
         return res;
       }

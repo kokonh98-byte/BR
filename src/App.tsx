@@ -138,6 +138,8 @@ export default function App() {
   const [activeTrade, setActiveTrade] = useState<ActiveTradeSession | null>(null);
   const [incomingRaceInvite, setIncomingRaceInvite] = useState<PrivateRaceInvitePayload | null>(null);
   const [incomingMiniInvite, setIncomingMiniInvite] = useState<MiniGameInvitePayload | null>(null);
+  const [pendingRaceInvite, setPendingRaceInvite] = useState<{ targetUsername: string; roomId: RaceLobbyId } | null>(null);
+  const [pendingMiniInvite, setPendingMiniInvite] = useState<{ targetUsername: string; gameKind: MiniGameKind; inviteId?: string } | null>(null);
 
   // Room-scoped /gc-item challenge modal & post-trade Trust/Scam prompt modal
   const [activeGiveaway, setActiveGiveaway] = useState<GiveawayChallengePayload | null>(null);
@@ -488,6 +490,8 @@ export default function App() {
       setIncomingTrade(null);
       setIncomingRaceInvite(null);
       setIncomingMiniInvite(null);
+      setPendingRaceInvite(null);
+      setPendingMiniInvite(null);
       setScreen('auth');
       showToastRef.current(d.reason || 'Disconnected by administrator');
     });
@@ -506,15 +510,62 @@ export default function App() {
       sound.powerup();
       setIncomingRaceInvite(inv);
     });
-    s.on('race:invite_sent', (d: { targetUsername: string }) => {
-      showToastRef.current(`Private race invite sent to ${d.targetUsername}!`);
+    s.on('race:invite_sent', (d: { targetUsername: string; roomId?: RaceLobbyId }) => {
+      if (d?.roomId) setPendingRaceInvite({ targetUsername: d.targetUsername, roomId: d.roomId });
+      showToastRef.current(`1v1 Race invite sent to ${d.targetUsername} — waiting for response...`);
+    });
+    s.on('race:invite_accepted', (d: { byUsername: string; roomId: RaceLobbyId }) => {
+      setPendingRaceInvite(null);
+      setIncomingRaceInvite(null);
+      setActiveModal(null);
+      setShowSingleChooser(false);
+      setShowMultiChooser(false);
+      setOpenWagerOnJoin(false);
+      setRaceLobbyId(d.roomId);
+      setScreen('multi');
+      sound.victory();
+      showToastRef.current(`⚔️ Entering 1v1 Private Race Lobby with ${d.byUsername}!`);
     });
     s.on('race:invite_declined', (d: { byUsername: string }) => {
-      showToastRef.current(`${d.byUsername} declined your race invite.`);
+      setPendingRaceInvite(null);
+      sound.errorBuzz();
+      showToastRef.current(`❌ ${d.byUsername} declined your 1v1 Race invite.`);
+    });
+    s.on('race:invite_cancelled', (d: { byUsername?: string }) => {
+      setIncomingRaceInvite(null);
+      if (d?.byUsername) showToastRef.current(`${d.byUsername} cancelled the 1v1 Race invite.`);
     });
     s.on('minigame:invite_incoming', (inv: MiniGameInvitePayload) => {
       sound.powerup();
       setIncomingMiniInvite(inv);
+    });
+    s.on('minigame:invite_sent', (d: { targetUsername: string; gameKind: MiniGameKind; inviteId?: string }) => {
+      setPendingMiniInvite({ targetUsername: d.targetUsername, gameKind: d.gameKind, inviteId: d.inviteId });
+      showToastRef.current(`${d.gameKind.toUpperCase()} challenge sent to ${d.targetUsername} — waiting...`);
+    });
+    s.on('minigame:invite_accepted', (d: { byUsername: string; gameKind: MiniGameKind; tableId?: string }) => {
+      setPendingMiniInvite(null);
+      setActiveModal(null);
+      setShowSingleChooser(false);
+      setShowMultiChooser(false);
+      setMiniGameKind(d.gameKind);
+      setScreen('minigames');
+      sound.victory();
+      showToastRef.current(`🎲 ${d.byUsername} accepted your ${d.gameKind} challenge!`);
+      if (d.tableId) {
+        window.setTimeout(() => {
+          s.emit('minigame:join_table', { tableId: d.tableId });
+        }, 200);
+      }
+    });
+    s.on('minigame:invite_declined', (d: { byUsername: string; gameKind: MiniGameKind }) => {
+      setPendingMiniInvite(null);
+      sound.errorBuzz();
+      showToastRef.current(`❌ ${d.byUsername} declined your ${d.gameKind} challenge.`);
+    });
+    s.on('minigame:invite_cancelled', (d: { byUsername?: string }) => {
+      setIncomingMiniInvite(null);
+      if (d?.byUsername) showToastRef.current(`${d.byUsername} cancelled the challenge.`);
     });
 
     // Trade lifecycle listeners
@@ -658,6 +709,8 @@ export default function App() {
     setIncomingTrade(null);
     setIncomingRaceInvite(null);
     setIncomingMiniInvite(null);
+    setPendingRaceInvite(null);
+    setPendingMiniInvite(null);
     setActiveGiveaway(null);
     setActiveRepPrompt(null);
     setSpamMuteAlert(null);
@@ -850,11 +903,12 @@ export default function App() {
                 </button>
                 <button
                   onClick={() => {
-                    const targetRoom = incomingRaceInvite.roomId;
+                    const inv = incomingRaceInvite;
                     setIncomingRaceInvite(null);
-                    setOpenWagerOnJoin(false);
-                    setRaceLobbyId(targetRoom);
-                    setScreen('multi');
+                    socket?.emit('race:invite_accept', {
+                      roomId: inv.roomId,
+                      hostUsername: inv.hostUsername,
+                    });
                   }}
                   className="arcade-btn flex-1 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 border-2 border-slate-950 text-slate-950 font-display font-extrabold text-sm cursor-pointer"
                 >
@@ -1247,14 +1301,12 @@ export default function App() {
               </button>
               <button
                 onClick={() => {
-                  const targetRoom = incomingRaceInvite.roomId;
+                  const inv = incomingRaceInvite;
                   setIncomingRaceInvite(null);
-                  setShowSingleChooser(false);
-                  setShowMultiChooser(false);
-                  setActiveModal(null);
-                  setOpenWagerOnJoin(false);
-                  setRaceLobbyId(targetRoom);
-                  setScreen('multi');
+                  socket?.emit('race:invite_accept', {
+                    roomId: inv.roomId,
+                    hostUsername: inv.hostUsername,
+                  });
                 }}
                 className="arcade-btn flex-1 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 border-2 border-slate-950 text-slate-950 font-display font-extrabold text-sm cursor-pointer"
               >
@@ -1290,7 +1342,14 @@ export default function App() {
             </p>
             <div className="flex gap-2.5 pt-1">
               <button
-                onClick={() => setIncomingMiniInvite(null)}
+                onClick={() => {
+                  const inv = incomingMiniInvite;
+                  setIncomingMiniInvite(null);
+                  socket?.emit('minigame:invite_decline', {
+                    fromUsername: inv.fromUsername,
+                    gameKind: inv.gameKind,
+                  });
+                }}
                 className="flex-1 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 font-display font-bold text-sm cursor-pointer"
               >
                 Decline
@@ -1299,6 +1358,11 @@ export default function App() {
                 onClick={() => {
                   const inv = incomingMiniInvite;
                   setIncomingMiniInvite(null);
+                  socket?.emit('minigame:invite_accept', {
+                    fromUsername: inv.fromUsername,
+                    gameKind: inv.gameKind,
+                    tableId: inv.tableId,
+                  });
                   setShowSingleChooser(false);
                   setShowMultiChooser(false);
                   setActiveModal(null);
@@ -1383,6 +1447,40 @@ export default function App() {
       {announcement && (
         <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[60] px-6 py-2.5 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-600 border-2 border-white text-slate-950 font-display text-sm font-bold shadow-2xl">
           📢 SERVER ANNOUNCEMENT: {announcement}
+        </div>
+      )}
+
+      {(pendingRaceInvite || pendingMiniInvite) && (
+        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[65] flex items-center gap-2.5 px-4 py-2 rounded-full bg-slate-950/92 backdrop-blur-md border border-sky-400/70 text-white shadow-[0_8px_28px_rgba(14,165,233,0.3)] animate-modal-spring-in">
+          <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping shrink-0" />
+          <span className="font-display text-xs sm:text-sm font-bold whitespace-nowrap">
+            {pendingRaceInvite
+              ? `Waiting for ${pendingRaceInvite.targetUsername} (1v1 Race)...`
+              : `Waiting for ${pendingMiniInvite?.targetUsername} (${pendingMiniInvite?.gameKind})...`}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              sound.click();
+              if (pendingRaceInvite) {
+                socket?.emit('race:invite_cancel', {
+                  roomId: pendingRaceInvite.roomId,
+                  targetUsername: pendingRaceInvite.targetUsername,
+                });
+                setPendingRaceInvite(null);
+              } else if (pendingMiniInvite) {
+                socket?.emit('minigame:invite_cancel', {
+                  targetUsername: pendingMiniInvite.targetUsername,
+                  inviteId: pendingMiniInvite.inviteId,
+                });
+                setPendingMiniInvite(null);
+              }
+              showToast('Invite cancelled.');
+            }}
+            className="px-2.5 py-0.5 rounded-full bg-rose-600 hover:bg-rose-500 text-[11px] font-bold text-white cursor-pointer"
+          >
+            Cancel
+          </button>
         </div>
       )}
 

@@ -33,6 +33,8 @@ import type {
   MiniGameAggressionProfile,
   MiniGameBotEntryConfig,
   MiniGameKind,
+  SmartBotConfig,
+  SmartBotPersonality,
 } from '../types/game';
 import { apiFetch } from '../utils/api';
 
@@ -77,13 +79,447 @@ function StatusBadge({ status }: { status: string }) {
       ? 'bg-fuchsia-500/25 border-fuchsia-400 text-fuchsia-200'
       : low === 'in_offer' || low === 'in_table'
         ? 'bg-amber-500/25 border-amber-400 text-amber-200'
-        : low === 'online'
-          ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
-          : 'bg-slate-700/60 border-slate-500 text-slate-300';
+        : low === 'roaming'
+          ? 'bg-sky-500/25 border-sky-400 text-sky-200'
+          : low === 'online'
+            ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200'
+            : 'bg-slate-700/60 border-slate-500 text-slate-300';
   return (
     <span className={`inline-flex items-center px-2 py-0.5 rounded-md border text-[10px] font-extrabold uppercase ${cls}`}>
       {status}
     </span>
+  );
+}
+
+const SMART_ROOMS: Array<{ id: SmartBotConfig['currentSector']; label: string }> = [
+  { id: 'sector-a', label: 'Market A' },
+  { id: 'sector-b', label: 'Market B' },
+  { id: 'sector-c', label: 'Market C' },
+  { id: 'plaza-coinflip', label: 'CoinFlip Plaza' },
+  { id: 'plaza-rps', label: 'RPS Plaza' },
+  { id: 'plaza-tictactoe', label: 'TicTacToe Plaza' },
+  { id: 'offline', label: 'Offline' },
+];
+
+const PERSONALITIES: SmartBotPersonality[] = ['friendly', 'haggler', 'collector', 'casual', 'social'];
+
+function SmartFleetManager({
+  adminToken,
+  botsState,
+  onStateChange,
+  onFlash,
+}: {
+  adminToken: string;
+  botsState: AdminBotsStatePayload | null;
+  onStateChange: (next: AdminBotsStatePayload) => void;
+  onFlash: (msg: string) => void;
+}) {
+  const skins = getEffectiveSkins().filter(s => s.id !== 'stick_white');
+  const smartBots = botsState?.config.smartBots || [];
+  const fleetEnabled = botsState?.config.smartFleetEnabled !== false;
+  const targetA = botsState?.config.smartMarketTargetA ?? 10;
+
+  const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState<SmartBotConfig | null>(null);
+  const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
+  const [targetInput, setTargetInput] = useState(targetA);
+
+  useEffect(() => {
+    setTargetInput(targetA);
+  }, [targetA]);
+
+  async function saveFleetSettings(patch: { smartFleetEnabled?: boolean; smartMarketTargetA?: number }) {
+    setBusy(true);
+    try {
+      const next = await apiFetch<AdminBotsStatePayload>('/api/admin/bots/fleet/settings', {
+        method: 'POST',
+        token: adminToken,
+        body: patch,
+      });
+      onStateChange(next);
+      onFlash('Smart Bot Fleet settings updated!');
+    } catch (err) {
+      onFlash(err instanceof Error ? err.message : 'Failed to update fleet settings');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveSmartBot(bot: SmartBotConfig) {
+    setBusy(true);
+    try {
+      const next = await apiFetch<AdminBotsStatePayload>('/api/admin/bots/fleet/upsert', {
+        method: 'POST',
+        token: adminToken,
+        body: bot,
+      });
+      onStateChange(next);
+      setEditing(null);
+      onFlash(`Saved smart bot "${bot.username}"!`);
+    } catch (err) {
+      onFlash(err instanceof Error ? err.message : 'Failed to save smart bot');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteSmartBot(bot: SmartBotConfig) {
+    setBusy(true);
+    try {
+      const next = await apiFetch<AdminBotsStatePayload>('/api/admin/bots/fleet/delete', {
+        method: 'POST',
+        token: adminToken,
+        body: { botId: bot.id },
+      });
+      onStateChange(next);
+      if (editing?.id === bot.id) setEditing(null);
+      onFlash(`Removed smart bot "${bot.username}".`);
+    } catch (err) {
+      onFlash(err instanceof Error ? err.message : 'Failed to delete smart bot');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runFleetCmd(body: Record<string, unknown>, label: string) {
+    setBusy(true);
+    try {
+      const res = await apiFetch<{ state?: AdminBotsStatePayload }>('/api/admin/bots/fleet/command', {
+        method: 'POST',
+        token: adminToken,
+        body,
+      });
+      if (res.state) onStateChange(res.state);
+      onFlash(label);
+    } catch (err) {
+      onFlash(err instanceof Error ? err.message : 'Fleet command failed');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const onlineCount = (botsState?.statuses || []).filter(s => s.kind === 'smart' && s.status !== 'offline').length;
+  const inACount = (botsState?.statuses || []).filter(s => s.kind === 'smart' && s.currentSector === 'sector-a' && s.status !== 'offline').length;
+
+  return (
+    <div className="bg-white/15 backdrop-blur-sm border border-sky-400/35 rounded-2xl p-4 space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="font-display text-base sm:text-lg font-bold text-sky-300 flex items-center gap-2">
+            <Bot className="w-5 h-5 text-emerald-300" />
+            <span>Smart Bot Fleet Manager ({smartBots.length} bots · {onlineCount} online · {inACount} in Market A)</span>
+          </h3>
+          <p className="text-[11px] text-white/75">
+            Human-like roaming bots that chat, selectively join offers, post listings, and visit other servers with real players.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => saveFleetSettings({ smartFleetEnabled: !fleetEnabled })}
+            className={`px-3 py-1.5 rounded-xl font-extrabold border cursor-pointer disabled:opacity-50 ${
+              fleetEnabled
+                ? 'bg-emerald-500 text-slate-950 border-emerald-200'
+                : 'bg-rose-600 text-white border-rose-300'
+            }`}
+          >
+            Fleet: {fleetEnabled ? 'ON' : 'OFF'}
+          </button>
+          <div className="flex items-center gap-1 bg-black/35 border border-white/20 rounded-xl px-2 py-1">
+            <span className="text-[10px] text-white/70 font-bold">Target A:</span>
+            <input
+              type="number"
+              min={0}
+              max={30}
+              value={targetInput}
+              onChange={e => setTargetInput(Math.max(0, Math.min(30, Number(e.target.value) || 0)))}
+              onBlur={() => saveFleetSettings({ smartMarketTargetA: targetInput })}
+              className="w-11 bg-slate-900 border border-white/20 rounded text-center text-amber-300 font-num font-bold text-xs py-0.5"
+            />
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => runFleetCmd({ action: 'bring_all_a' }, 'Moved all enabled smart bots to Market A!')}
+            className="px-2.5 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+          >
+            Bring All to A
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => runFleetCmd({ action: 'random_roam' }, 'Triggered random roam wave!')}
+            className="px-2.5 py-1.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+          >
+            Roam Wave
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() =>
+              setEditing({
+                id: `sb_${Date.now()}`,
+                username: `Runner${smartBots.length + 1}`,
+                skin: skins[0]?.id || 'classic',
+                enabled: true,
+                personality: 'friendly',
+                homeSector: 'sector-a',
+                currentSector: 'sector-a',
+                canPostOffers: true,
+                canJoinOffers: true,
+                canChat: true,
+                canRoam: true,
+                offerJoinChance: 25,
+                postOfferChance: 20,
+                chatChance: 40,
+                roamChance: 20,
+                greetingText: 'Hey! Down to trade or chat!',
+              })
+            }
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" /> Add Bot
+          </button>
+        </div>
+      </div>
+
+      {/* Inline Add / Edit Editor */}
+      {editing && (
+        <div className="rounded-xl bg-slate-950/90 border-2 border-sky-400/70 p-3.5 space-y-3 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-display font-bold text-sky-300 text-sm">
+              {smartBots.some(b => b.id === editing.id) ? `Edit Bot: ${editing.username}` : 'Create New Smart Bot'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setEditing(null)}
+              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-white cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <label className="space-y-0.5">
+              <span className="text-[10px] text-white/70 font-bold">Username</span>
+              <input
+                type="text"
+                value={editing.username}
+                onChange={e => setEditing({ ...editing, username: e.target.value })}
+                className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white font-bold"
+              />
+            </label>
+            <label className="space-y-0.5">
+              <span className="text-[10px] text-white/70 font-bold">Skin</span>
+              <select
+                value={editing.skin}
+                onChange={e => setEditing({ ...editing, skin: e.target.value })}
+                className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white"
+              >
+                {skins.map(s => (
+                  <option key={s.id} value={s.id}>{s.name}</option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-0.5">
+              <span className="text-[10px] text-white/70 font-bold">Personality</span>
+              <select
+                value={editing.personality}
+                onChange={e => setEditing({ ...editing, personality: e.target.value as SmartBotPersonality })}
+                className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white capitalize"
+              >
+                {PERSONALITIES.map(p => (
+                  <option key={p} value={p}>{p}</option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-0.5">
+              <span className="text-[10px] text-white/70 font-bold">Home Sector</span>
+              <select
+                value={editing.homeSector}
+                onChange={e => setEditing({ ...editing, homeSector: e.target.value as MarketplaceSectorId })}
+                className="w-full px-2 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white"
+              >
+                {SECTORS.map(s => (
+                  <option key={s.id} value={s.id}>{s.label}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <label className="block space-y-0.5">
+            <span className="text-[10px] text-white/70 font-bold">Greeting Line</span>
+            <input
+              type="text"
+              value={editing.greetingText || ''}
+              onChange={e => setEditing({ ...editing, greetingText: e.target.value })}
+              className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white"
+            />
+          </label>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {[
+              { flag: 'canJoinOffers' as const, pct: 'offerJoinChance' as const, label: 'Join Offer %' },
+              { flag: 'canPostOffers' as const, pct: 'postOfferChance' as const, label: 'Post Offer %' },
+              { flag: 'canChat' as const, pct: 'chatChance' as const, label: 'Chat %' },
+              { flag: 'canRoam' as const, pct: 'roamChance' as const, label: 'Roam %' },
+            ].map(item => (
+              <div key={item.flag} className="rounded-lg bg-black/40 border border-white/15 p-2 space-y-1">
+                <label className="flex items-center justify-between gap-1 cursor-pointer">
+                  <span className="font-bold text-[10px]">{item.label}</span>
+                  <input
+                    type="checkbox"
+                    checked={editing[item.flag]}
+                    onChange={e => setEditing({ ...editing, [item.flag]: e.target.checked })}
+                  />
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={editing[item.pct]}
+                    onChange={e => setEditing({ ...editing, [item.pct]: Number(e.target.value) })}
+                    className="flex-1 accent-amber-400"
+                  />
+                  <span className="font-num font-bold text-amber-300 w-7 text-right">{editing[item.pct]}%</span>
+                </div>
+              </div>
+            ))}
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => saveSmartBot(editing)}
+              className="inline-flex items-center gap-1 px-4 py-1.5 rounded-xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+            >
+              <Save className="w-3.5 h-3.5" /> Save Bot
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Bot Cards Grid */}
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+        {smartBots.map(bot => {
+          const st = botsState?.statuses.find(s => s.botId === bot.id);
+          return (
+            <div
+              key={bot.id}
+              className={`rounded-xl border p-3 space-y-2 text-xs ${
+                bot.enabled ? 'bg-black/35 border-white/20' : 'bg-black/55 border-rose-500/35 opacity-70'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="font-display text-sm font-bold text-white flex items-center gap-1.5 truncate">
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${st && st.status !== 'offline' ? 'bg-emerald-400' : 'bg-slate-500'}`} />
+                    <span className="truncate">{bot.username}</span>
+                    <span className="px-1.5 py-0.2 rounded bg-sky-500/20 border border-sky-400/40 text-[9px] font-extrabold uppercase text-sky-200">
+                      {bot.personality}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-white/65 truncate mt-0.5">
+                    {st?.location || bot.currentSector} · 🪙 {st?.gold ?? 0} · 🎒 {st?.itemCount ?? 0}
+                  </div>
+                </div>
+                <StatusBadge status={st?.status || (bot.enabled ? 'online' : 'offline')} />
+              </div>
+
+              <div className="flex flex-wrap gap-1 text-[10px] text-white/75 font-num">
+                <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10">Join {bot.offerJoinChance}%</span>
+                <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10">Post {bot.postOfferChance}%</span>
+                <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10">Chat {bot.chatChance}%</span>
+                <span className="px-1.5 py-0.5 rounded bg-white/5 border border-white/10">Roam {bot.roamChance}%</span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/10">
+                <select
+                  value={st?.currentSector || bot.currentSector}
+                  onChange={e =>
+                    runFleetCmd(
+                      { action: 'move_sector', botId: bot.id, sectorId: e.target.value },
+                      `Moved ${bot.username} → ${e.target.value}`,
+                    )
+                  }
+                  className="px-1.5 py-1 rounded-lg bg-slate-900 border border-white/20 text-[10px] text-white font-bold"
+                >
+                  {SMART_ROOMS.map(r => (
+                    <option key={r.id} value={r.id}>{r.label}</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => runFleetCmd({ action: 'toggle_enabled', botId: bot.id }, `Toggled ${bot.username}`)}
+                  className={`px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                    bot.enabled ? 'bg-emerald-500 text-slate-950' : 'bg-rose-600 text-white'
+                  }`}
+                >
+                  {bot.enabled ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => runFleetCmd({ action: 'post_offer', botId: bot.id }, `${bot.username} posted an offer!`)}
+                  className="px-2 py-1 rounded-lg bg-amber-400 text-slate-950 text-[10px] font-bold cursor-pointer"
+                >
+                  Offer
+                </button>
+                {st?.activeOfferId && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => runFleetCmd({ action: 'leave_offer', botId: bot.id }, `${bot.username} left offer.`)}
+                    className="px-2 py-1 rounded-lg bg-rose-700 text-white text-[10px] font-bold cursor-pointer"
+                  >
+                    Leave
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setEditing({ ...bot })}
+                  className="px-2 py-1 rounded-lg bg-sky-500/80 hover:bg-sky-400 text-slate-950 text-[10px] font-bold cursor-pointer ml-auto"
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => deleteSmartBot(bot)}
+                  className="p-1 rounded-lg bg-rose-800/80 hover:bg-rose-600 text-white cursor-pointer"
+                  title="Delete bot"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+
+              <div className="flex gap-1">
+                <input
+                  type="text"
+                  value={chatDrafts[bot.id] || ''}
+                  onChange={e => setChatDrafts(prev => ({ ...prev, [bot.id]: e.target.value }))}
+                  placeholder={`Chat as ${bot.username}...`}
+                  className="flex-1 min-w-0 px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-[11px] text-white"
+                />
+                <button
+                  type="button"
+                  disabled={busy || !(chatDrafts[bot.id] || '').trim()}
+                  onClick={() => {
+                    const txt = (chatDrafts[bot.id] || '').trim();
+                    setChatDrafts(prev => ({ ...prev, [bot.id]: '' }));
+                    runFleetCmd({ action: 'send_chat', botId: bot.id, text: txt }, `${bot.username} sent chat!`);
+                  }}
+                  className="px-2 py-1 rounded-lg bg-sky-500 text-slate-950 text-[10px] font-bold cursor-pointer disabled:opacity-40"
+                >
+                  Say
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 }
 
@@ -150,6 +586,14 @@ export function BotMonitoringTab({
 
   return (
     <div className="space-y-4">
+      {/* SMART BOT FLEET MANAGER (10+ ROAMING BOTS) */}
+      <SmartFleetManager
+        adminToken={adminToken}
+        botsState={botsState}
+        onStateChange={onStateChange}
+        onFlash={onFlash}
+      />
+
       {/* LIVE BOT STATUS CARDS */}
       <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1172,7 +1616,7 @@ export function MiniGameBotsTab({
     setWalletDraft(prev => {
       const nextW = { ...prev };
       for (const s of botsState.statuses) {
-        if (s.kind !== 'marketplace' && !dirtyWalletsRef.current[s.kind]) {
+        if (s.kind !== 'marketplace' && s.kind !== 'smart' && !dirtyWalletsRef.current[s.kind]) {
           nextW[s.kind] = { gold: s.gold, blue: s.blue };
         }
       }

@@ -3008,6 +3008,56 @@ app.post('/api/admin/bots/logs/clear', requireAdmin, requireAnyAdminPerm(['tab_b
   res.json({ success: true, state: botsEngine.getAdminBotsPayload() });
 });
 
+app.post('/api/admin/bots/fleet/settings', requireAdmin, requireAnyAdminPerm(['tab_bot_monitor', 'tab_market_bot']), async (req, res) => {
+  const body = req.body || {};
+  store.updateSmartBotsConfig({
+    ...(typeof body.smartFleetEnabled === 'boolean' ? { smartFleetEnabled: body.smartFleetEnabled } : {}),
+    ...(typeof body.smartMarketTargetA === 'number' ? { smartMarketTargetA: body.smartMarketTargetA } : {}),
+    ...(Array.isArray(body.smartBots) ? { smartBots: body.smartBots } : {}),
+  });
+  store.recordAdminAudit('bots.fleet_settings', getAdminActor(req), 'Updated Smart Bot Fleet settings.');
+  if (!(await commitAdminMutation(res))) return;
+  botsEngine.syncAllPresence();
+  res.json(botsEngine.getAdminBotsPayload());
+});
+
+app.post('/api/admin/bots/fleet/upsert', requireAdmin, requireAnyAdminPerm(['tab_bot_monitor', 'tab_market_bot']), async (req, res) => {
+  const username = String(req.body?.username || '').trim();
+  if (!username || username.length < 2) {
+    res.status(400).json({ error: 'Bot username must be at least 2 characters.' });
+    return;
+  }
+  store.upsertSmartBot({ ...req.body, username });
+  store.recordAdminAudit('bots.fleet_upsert', getAdminActor(req), `Saved Smart Bot ${username}`, username);
+  if (!(await commitAdminMutation(res))) return;
+  botsEngine.syncAllPresence();
+  res.json(botsEngine.getAdminBotsPayload());
+});
+
+app.post('/api/admin/bots/fleet/delete', requireAdmin, requireAnyAdminPerm(['tab_bot_monitor', 'tab_market_bot']), async (req, res) => {
+  const botId = String(req.body?.botId || '').trim();
+  if (!botId) {
+    res.status(400).json({ error: 'botId is required.' });
+    return;
+  }
+  botsEngine.removeSmartBotPresence(botId);
+  store.deleteSmartBot(botId);
+  store.recordAdminAudit('bots.fleet_delete', getAdminActor(req), `Removed Smart Bot ${botId}`, botId);
+  if (!(await commitAdminMutation(res))) return;
+  botsEngine.syncAllPresence();
+  res.json(botsEngine.getAdminBotsPayload());
+});
+
+app.post('/api/admin/bots/fleet/command', requireAdmin, requireAnyAdminPerm(['tab_bot_monitor', 'tab_market_bot']), (req, res) => {
+  const r = botsEngine.executeSmartFleetCommand(req.body || {});
+  if (r && 'error' in r && r.error) {
+    res.status(400).json(r);
+    return;
+  }
+  store.recordAdminAudit('bots.fleet_command', getAdminActor(req), `Smart fleet command: ${req.body?.action || ''} (${req.body?.botId || 'all'})`);
+  res.json({ ...(r || {}), state: botsEngine.getAdminBotsPayload() });
+});
+
 // ---------- REAL-TIME SOCKET.IO (MULTIPLAYER RACE + OPEN WORLD + LIVE TRADING + COINFLIP) ----------
 const OPEN_WORLD_ROOMS: OpenWorldRoomId[] = [
   'marketroom-a',
@@ -6882,9 +6932,46 @@ io.on('connection', socket => {
     }
 
     if (createdNew || currentLobbyId !== roomId) {
-      socket.emit('race:private_created', { roomId });
+      // Do NOT force-navigate the inviter! Wait until the invitee accepts.
+      socket.emit('race:invite_sent', { targetUsername: targetUser.username, roomId });
     } else {
-      socket.emit('race:invite_sent', { targetUsername: targetUser.username });
+      socket.emit('race:invite_sent', { targetUsername: targetUser.username, roomId });
+    }
+  });
+
+  socket.on('race:invite_accept', (payload: { roomId?: string; hostUsername?: string }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const roomId = String(payload?.roomId || '') as RaceLobbyId;
+    const host = String(payload?.hostUsername || '');
+    if (!roomId || !raceLobbies.has(roomId)) {
+      socket.emit('race:error', { message: 'This race invite has expired or was cancelled.' });
+      return;
+    }
+    pushRaceSystemChat(roomId, `✅ ${uname} accepted the 1v1 race invite!`);
+    if (host) {
+      for (const hSid of findSocketsByUsername(host)) {
+        io.to(hSid).emit('race:invite_accepted', { byUsername: uname, roomId });
+      }
+    }
+    socket.emit('race:invite_accepted', { byUsername: host || uname, roomId });
+  });
+
+  socket.on('race:invite_cancel', (payload: { roomId?: string; targetUsername?: string }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const roomId = String(payload?.roomId || '') as RaceLobbyId;
+    const target = String(payload?.targetUsername || '');
+    if (roomId && roomId.startsWith('private-') && raceLobbies.has(roomId)) {
+      const lobby = raceLobbies.get(roomId);
+      if (lobby && lobby.players.size === 0) {
+        raceLobbies.delete(roomId);
+      }
+    }
+    if (target) {
+      for (const tSid of findSocketsByUsername(target)) {
+        io.to(tSid).emit('race:invite_cancelled', { byUsername: uname, roomId });
+      }
     }
   });
 
@@ -6892,12 +6979,17 @@ io.on('connection', socket => {
     const uname = (socket as typeof socket & { username?: string }).username;
     if (!uname) return;
     const host = String(payload?.hostUsername || '');
-    if (payload?.roomId && raceLobbies.has(payload.roomId as RaceLobbyId)) {
-      pushRaceSystemChat(payload.roomId as RaceLobbyId, `${uname} declined the race invite.`);
+    const roomId = String(payload?.roomId || '') as RaceLobbyId;
+    if (roomId && raceLobbies.has(roomId)) {
+      const lobby = raceLobbies.get(roomId);
+      pushRaceSystemChat(roomId, `${uname} declined the race invite.`);
+      if (lobby && lobby.isPrivate && lobby.players.size === 0) {
+        raceLobbies.delete(roomId);
+      }
     }
     if (host) {
       for (const hSid of findSocketsByUsername(host)) {
-        io.to(hSid).emit('race:invite_declined', { byUsername: uname });
+        io.to(hSid).emit('race:invite_declined', { byUsername: uname, roomId });
       }
     }
   });
@@ -7345,6 +7437,47 @@ io.on('connection', socket => {
     };
     for (const sid of sids) {
       io.to(sid).emit('minigame:invite_incoming', invitePayload);
+    }
+    socket.emit('minigame:invite_sent', {
+      targetUsername: targetName,
+      gameKind,
+      inviteId: invitePayload.inviteId,
+      tableId: payload?.tableId,
+    });
+  });
+
+  socket.on('minigame:invite_accept', (payload: { fromUsername?: string; gameKind?: MiniGameKind; tableId?: string }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const fromName = String(payload?.fromUsername || '').trim();
+    const gameKind = normalizeMiniGameKind(payload?.gameKind);
+    if (fromName) {
+      for (const fSid of findSocketsByUsername(fromName)) {
+        io.to(fSid).emit('minigame:invite_accepted', { byUsername: uname, gameKind, tableId: payload?.tableId });
+      }
+    }
+  });
+
+  socket.on('minigame:invite_decline', (payload: { fromUsername?: string; gameKind?: MiniGameKind }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const fromName = String(payload?.fromUsername || '').trim();
+    const gameKind = normalizeMiniGameKind(payload?.gameKind);
+    if (fromName) {
+      for (const fSid of findSocketsByUsername(fromName)) {
+        io.to(fSid).emit('minigame:invite_declined', { byUsername: uname, gameKind });
+      }
+    }
+  });
+
+  socket.on('minigame:invite_cancel', (payload: { targetUsername?: string; inviteId?: string }) => {
+    const uname = (socket as typeof socket & { username?: string }).username;
+    if (!uname) return;
+    const targetName = String(payload?.targetUsername || '').trim();
+    if (targetName) {
+      for (const tSid of findSocketsByUsername(targetName)) {
+        io.to(tSid).emit('minigame:invite_cancelled', { byUsername: uname, inviteId: payload?.inviteId });
+      }
     }
   });
 
@@ -8226,7 +8359,7 @@ const pendingCrewBoostSessions = new Map<
 >();
 const pendingPrankSessions = new Map<
   string,
-  { username: string; targetUsername: string; isDemo: boolean; createdAt: number }
+  { username: string; targetUsername: string; effectId?: string; isDemo: boolean; createdAt: number }
 >();
 const consumedStripeSessions = new Set<string>();
 
@@ -8854,9 +8987,15 @@ app.post('/api/admin/bidding/action', requireAdmin, requireAdminPerm('tab_biddin
 });
 
 // ---------- PRANKS ("ПАКОСТИ") ROUTES ----------
-function dispatchPrankHit(fromUsername: string, targetUsername: string, paidWith: 'bc' | 'stripe'): PrankHitPayload {
+function dispatchPrankHit(
+  fromUsername: string,
+  targetUsername: string,
+  paidWith: 'bc' | 'stripe',
+  requestedEffectId?: string,
+): PrankHitPayload {
   const fromUser = store.userByUsername(fromUsername);
-  const eff = PRANK_EFFECTS[Math.floor(Math.random() * PRANK_EFFECTS.length)];
+  const picked = requestedEffectId ? PRANK_EFFECTS.find(e => e.id === requestedEffectId) : undefined;
+  const eff = picked || PRANK_EFFECTS[Math.floor(Math.random() * PRANK_EFFECTS.length)];
   const payload: PrankHitPayload = {
     id: `prank_${crypto.randomBytes(5).toString('hex')}`,
     effectId: eff.id,
@@ -8884,6 +9023,7 @@ function dispatchPrankHit(fromUsername: string, targetUsername: string, paidWith
 app.post('/api/prank/send', requireAuth, async (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
   const targetUsername = String(req.body?.targetUsername || '').trim();
+  const effectId = req.body?.effectId ? String(req.body.effectId).trim() : undefined;
   if (!targetUsername) {
     res.status(400).json({ error: 'Target player is required.' });
     return;
@@ -8908,13 +9048,14 @@ app.post('/api/prank/send', requireAuth, async (req, res) => {
   }
   await store.flushPendingSave();
   pushUpdatedUserToSockets(user.username, charge.user);
-  const prank = dispatchPrankHit(user.username, targetUser.username, 'bc');
+  const prank = dispatchPrankHit(user.username, targetUser.username, 'bc', effectId);
   res.json({ success: true, user: charge.user, prank });
 });
 
 app.post('/api/prank/stripe-session', requireAuth, async (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
   const targetUsername = String(req.body?.targetUsername || '').trim();
+  const effectId = req.body?.effectId ? String(req.body.effectId).trim() : undefined;
   if (!targetUsername || targetUsername.toLowerCase() === user.username.toLowerCase()) {
     res.status(400).json({ error: 'Choose another online player to prank.' });
     return;
@@ -8951,12 +9092,13 @@ app.post('/api/prank/stripe-session', requireAuth, async (req, res) => {
       params.set('success_url', `${originUrl}/?prank_session_id={CHECKOUT_SESSION_ID}`);
       params.set('cancel_url', `${originUrl}/?prank_cancelled=1`);
       params.set('line_items[0][price_data][currency]', currency);
-      params.set('line_items[0][price_data][product_data][name]', `Prank ${targetUser.username} (Random Screen Mess)`);
+      params.set('line_items[0][price_data][product_data][name]', `Prank ${targetUser.username}`);
       params.set('line_items[0][price_data][unit_amount]', String(amountCents));
       params.set('line_items[0][quantity]', '1');
       params.set('client_reference_id', `prank:${user.username}:${targetUser.username}`);
       params.set('metadata[username]', user.username);
       params.set('metadata[targetUsername]', targetUser.username);
+      if (effectId) params.set('metadata[effectId]', effectId);
       const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
         method: 'POST',
         headers: {
@@ -8977,6 +9119,7 @@ app.post('/api/prank/stripe-session', requireAuth, async (req, res) => {
       pendingPrankSessions.set(stripeData.id, {
         username: user.username,
         targetUsername: targetUser.username,
+        effectId,
         isDemo: false,
         createdAt: Date.now(),
       });
@@ -8997,6 +9140,7 @@ app.post('/api/prank/stripe-session', requireAuth, async (req, res) => {
   pendingPrankSessions.set(demoSessionId, {
     username: user.username,
     targetUsername: targetUser.username,
+    effectId,
     isDemo: true,
     createdAt: Date.now(),
   });
@@ -9006,6 +9150,7 @@ app.post('/api/prank/stripe-session', requireAuth, async (req, res) => {
 app.post('/api/prank/verify-stripe', requireAuth, async (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
   const sessionId = String(req.body?.sessionId || '').trim();
+  const reqEffectId = req.body?.effectId ? String(req.body.effectId).trim() : undefined;
   if (!sessionId) {
     res.status(400).json({ error: 'Missing Stripe sessionId.' });
     return;
@@ -9016,6 +9161,7 @@ app.post('/api/prank/verify-stripe', requireAuth, async (req, res) => {
   }
   const pending = pendingPrankSessions.get(sessionId);
   let targetUsername = '';
+  let effectId = reqEffectId || pending?.effectId;
 
   if (pending?.isDemo) {
     if (pending.username.toLowerCase() !== user.username.toLowerCase()) {
@@ -9042,7 +9188,7 @@ app.post('/api/prank/verify-stripe', requireAuth, async (req, res) => {
       const stripeData = (await stripeRes.json().catch(() => ({}))) as {
         id?: string;
         payment_status?: string;
-        metadata?: { username?: string; targetUsername?: string };
+        metadata?: { username?: string; targetUsername?: string; effectId?: string };
         error?: { message?: string };
       };
       if (!stripeRes.ok || !stripeData.id) {
@@ -9059,6 +9205,7 @@ app.post('/api/prank/verify-stripe', requireAuth, async (req, res) => {
         return;
       }
       targetUsername = String(stripeData.metadata?.targetUsername || pending?.targetUsername || '').trim();
+      if (!effectId && stripeData.metadata?.effectId) effectId = String(stripeData.metadata.effectId).trim();
     } catch (err) {
       res.status(502).json({ error: err instanceof Error ? err.message : 'Stripe verification failed.' });
       return;
@@ -9070,7 +9217,7 @@ app.post('/api/prank/verify-stripe', requireAuth, async (req, res) => {
   }
   consumedStripeSessions.add(sessionId);
   pendingPrankSessions.delete(sessionId);
-  const prank = dispatchPrankHit(user.username, targetUsername, 'stripe');
+  const prank = dispatchPrankHit(user.username, targetUsername, 'stripe', effectId);
   res.json({ success: true, prank });
 });
 

@@ -7,6 +7,7 @@ import {
   Footprints,
   Gavel,
   Lock,
+  Radio,
   Shield,
   Store,
   Swords,
@@ -155,26 +156,50 @@ export function MultiplayerModal({
   const marketTotal = Object.values(counts.marketplace || {}).reduce((s, n) => s + (n || 0), 0) + (counts.bidding || 0);
   const worldTotal = Object.values(counts.world || {}).reduce((s, n) => s + (n || 0), 0);
   const miniTotal = Object.values(counts.minigame || {}).reduce((s, n) => s + (n || 0), 0);
+  const grandTotal = raceTotal + marketTotal + worldTotal + miniTotal;
+  const barDenom = Math.max(1, grandTotal);
+
+  const getActivityBadge = (count: number, cap?: number) => {
+    if (cap && count >= cap) return { label: 'FULL', cls: 'bg-rose-500/20 text-rose-300 border-rose-400/50' };
+    if (count >= 8) return { label: 'HOT', cls: 'bg-orange-500/20 text-amber-200 border-orange-400/50' };
+    if (count >= 3) return { label: 'LIVE', cls: 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50' };
+    if (count >= 1) return { label: 'ACTIVE', cls: 'bg-sky-500/20 text-sky-300 border-sky-400/45' };
+    return { label: 'OPEN', cls: 'bg-slate-800/80 text-slate-400 border-slate-700' };
+  };
 
   return (
     <div
-      className={`fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-4 select-none ${backdropClass}`}
+      className={`fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-4 select-none ${backdropClass}`}
       onClick={handleClose}
     >
       <div
-        className={`relative w-full max-w-5xl max-h-[90dvh] flex flex-col rounded-3xl bg-slate-900/95 border border-white/15 shadow-2xl text-white overflow-hidden ${panelClass}`}
+        className={`relative w-full max-w-5xl max-h-[90dvh] flex flex-col rounded-3xl bg-gradient-to-b from-slate-900/95 via-[#0b1222]/95 to-slate-950/95 border border-sky-400/25 shadow-[0_24px_80px_rgba(2,6,23,0.9),0_0_40px_rgba(56,189,248,0.12)] text-white overflow-hidden ${panelClass}`}
         onClick={e => e.stopPropagation()}
       >
-        {/* Compact Header */}
-        <div className="px-4 sm:px-5 py-3 bg-slate-950/80 border-b border-white/10 flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div>
-            <h2 className="font-display text-xl sm:text-3xl font-bold tracking-tight leading-none">
-              {selectedRoom ? `${selectedRoom.name} · Choose Mode` : 'Multiplayer Hub'}
-            </h2>
+        {/* Top Neon Accent Line */}
+        <div className="h-[2px] w-full bg-gradient-to-r from-sky-500 via-emerald-400 to-amber-400 shrink-0" />
+
+        {/* Modern Live Hub Header */}
+        <div className="px-4 sm:px-5 py-3 bg-slate-950/75 border-b border-white/10 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h2 className="font-display text-xl sm:text-3xl font-bold tracking-tight leading-none bg-gradient-to-r from-white via-sky-100 to-emerald-200 bg-clip-text text-transparent">
+                {selectedRoom ? `${selectedRoom.name} · Choose Mode` : 'Online Hub'}
+              </h2>
+              {!selectedRoom && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/45 text-emerald-300 font-num text-[11px] font-extrabold shadow-[0_0_16px_rgba(16,185,129,0.2)]">
+                  <span className="relative flex h-2 w-2">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-400" />
+                  </span>
+                  {grandTotal} LIVE
+                </span>
+              )}
+            </div>
             <p className="text-[11px] sm:text-xs text-slate-400 font-medium mt-1">
               {selectedRoom
                 ? `Pick Wager Match or Standard Championship Race in ${selectedRoom.name}`
-                : 'Jump into Race Lobbies, Marketplace Sectors, Live Bidding, 3D Hubs, or Mini-Games'}
+                : 'Real-time activity across Race Lobbies, Marketplace, Bidding, 3D Hubs & Mini-Games'}
             </p>
           </div>
           <button
@@ -188,11 +213,35 @@ export function MultiplayerModal({
           </button>
         </div>
 
+        {/* Live Population Distribution Pulse Bar */}
+        {!selectedRoom && (
+          <div className="px-4 sm:px-5 pt-2.5 pb-1 bg-slate-950/55 shrink-0 space-y-1.5">
+            <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-400">
+              <span className="inline-flex items-center gap-1.5">
+                <Radio className="w-3 h-3 text-emerald-400 animate-pulse" />
+                Live Network Pulse
+              </span>
+              <div className="flex items-center gap-3 font-num">
+                <span className="text-sky-300">Races {raceTotal}</span>
+                <span className="text-emerald-300">Market {marketTotal}</span>
+                <span className="text-cyan-300">3D {worldTotal}</span>
+                <span className="text-amber-300">Mini {miniTotal}</span>
+              </div>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-slate-800/90 overflow-hidden flex">
+              <div className="bg-sky-400 transition-all duration-500" style={{ width: `${(raceTotal / barDenom) * 100}%` }} />
+              <div className="bg-emerald-400 transition-all duration-500" style={{ width: `${(marketTotal / barDenom) * 100}%` }} />
+              <div className="bg-cyan-400 transition-all duration-500" style={{ width: `${(worldTotal / barDenom) * 100}%` }} />
+              <div className="bg-amber-400 transition-all duration-500" style={{ width: `${(miniTotal / barDenom) * 100}%` }} />
+            </div>
+          </div>
+        )}
+
         {/* Category Tabs (hidden when picking wager vs normal race inside selectedRoom) */}
         {!selectedRoom && (
           <div className="px-4 sm:px-5 py-2 bg-slate-950/50 border-b border-white/10 flex items-center gap-1.5 overflow-x-auto game-scroll shrink-0">
             {[
-              { id: 'all' as HubTab, label: 'All Rooms', count: raceTotal + marketTotal + worldTotal + miniTotal },
+              { id: 'all' as HubTab, label: 'All Rooms', count: grandTotal },
               { id: 'races' as HubTab, label: '🏃 Races & Crews', count: raceTotal },
               { id: 'market' as HubTab, label: '🏪 Market & Bidding', count: marketTotal },
               { id: 'world' as HubTab, label: '🏙️ 3D World Hubs', count: worldTotal },
@@ -207,8 +256,8 @@ export function MultiplayerModal({
                 }}
                 className={`px-3 py-1.5 rounded-xl font-display text-xs font-bold flex items-center gap-1.5 whitespace-nowrap border cursor-pointer transition ${
                   hubTab === t.id
-                    ? 'bg-sky-400 text-slate-950 border-sky-200 shadow'
-                    : 'bg-slate-800/80 text-slate-300 border-slate-700 hover:bg-slate-800'
+                    ? 'bg-gradient-to-r from-sky-400 to-cyan-300 text-slate-950 border-white/50 shadow-[0_0_16px_rgba(56,189,248,0.3)]'
+                    : 'bg-slate-800/70 text-slate-300 border-white/10 hover:bg-slate-800 hover:border-white/25'
                 }`}
               >
                 <span>{t.label}</span>
@@ -397,6 +446,7 @@ export function MultiplayerModal({
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                         {RUNNING_LOBBIES.map(lobby => {
                           const online = counts.race[lobby.id] || 0;
+                          const badge = getActivityBadge(online, 4);
                           const isFull = online >= 4;
                           const isLocked = lockedSet.has(lobby.id);
                           const bannedHere = isRoomBanned(lobby.id);
@@ -409,12 +459,15 @@ export function MultiplayerModal({
                                 sound.click();
                                 setSelectedRoom(lobby);
                               }}
-                              className={`arcade-btn px-3 py-2.5 rounded-2xl bg-slate-950/80 border border-white/10 flex items-center justify-between gap-2 shadow ${
-                                blocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-slate-800/80 hover:border-sky-400/50 cursor-pointer'
+                              className={`arcade-btn px-3 py-2.5 rounded-2xl bg-gradient-to-br from-slate-950/90 to-sky-950/25 border border-white/10 flex items-center justify-between gap-2 shadow transition ${
+                                blocked ? 'opacity-50 cursor-not-allowed' : 'hover:border-sky-400/60 hover:shadow-[0_0_20px_rgba(56,189,248,0.18)] cursor-pointer'
                               }`}
                             >
                               <div className="flex items-center gap-2 min-w-0">
-                                <Footprints className="w-4 h-4 text-sky-400 shrink-0" />
+                                <div className="relative shrink-0">
+                                  <Footprints className="w-4 h-4 text-sky-400" />
+                                  {online > 0 && <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-400" />}
+                                </div>
                                 <div className="text-left min-w-0">
                                   <div className="font-display text-sm font-bold text-white leading-tight flex items-center gap-1 flex-wrap">
                                     <span className="truncate">{lobby.name}</span>
@@ -423,6 +476,7 @@ export function MultiplayerModal({
                                         2x
                                       </span>
                                     )}
+                                    <span className={`px-1 py-0.2 rounded border text-[8px] font-extrabold ${badge.cls}`}>{badge.label}</span>
                                     {isLocked && <Lock className="w-3 h-3 text-rose-400" />}
                                     {bannedHere && <Ban className="w-3 h-3 text-red-400" />}
                                   </div>
@@ -454,6 +508,7 @@ export function MultiplayerModal({
                       <div className="space-y-1.5">
                         {MARKETPLACE_SECTORS.map(sec => {
                           const online = counts.marketplace[sec.id] || 0;
+                          const badge = getActivityBadge(online);
                           const isLocked = lockedSet.has(sec.id);
                           const bannedHere = isRoomBanned(sec.id);
                           const blocked = (isLocked || bannedHere) && !isStaffRank(userRank);
@@ -465,25 +520,29 @@ export function MultiplayerModal({
                                 sound.click();
                                 onJoinMarketplace(sec.id);
                               }}
-                              className={`arcade-btn w-full px-3 py-2 rounded-2xl bg-slate-950/80 border border-white/10 flex items-center justify-between gap-2 shadow ${
-                                blocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-slate-800/80 hover:border-emerald-400/50 cursor-pointer'
+                              className={`arcade-btn w-full px-3 py-2.5 rounded-2xl bg-gradient-to-r from-slate-950/90 to-emerald-950/25 border border-white/10 flex items-center justify-between gap-2 shadow transition ${
+                                blocked ? 'opacity-50 cursor-not-allowed' : 'hover:border-emerald-400/60 hover:shadow-[0_0_20px_rgba(16,185,129,0.18)] cursor-pointer'
                               }`}
                             >
                               <div className="flex items-center gap-2.5 text-left min-w-0">
-                                <div className="w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-400/40 flex items-center justify-center shrink-0">
+                                <div className="relative w-8 h-8 rounded-xl bg-emerald-500/15 border border-emerald-400/40 flex items-center justify-center shrink-0">
                                   <Store className="w-4 h-4 text-emerald-400" />
+                                  {online > 0 && (
+                                    <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-emerald-400 border border-slate-950" />
+                                  )}
                                 </div>
                                 <div className="min-w-0">
                                   <div className="font-display text-sm font-bold text-emerald-300 leading-tight flex items-center gap-1.5">
                                     <span>Marketplace · {sec.label}</span>
+                                    <span className={`px-1.5 py-0.2 rounded border text-[9px] font-extrabold ${badge.cls}`}>{badge.label}</span>
                                     {isLocked && <Lock className="w-3 h-3 text-rose-400" />}
                                     {bannedHere && <Ban className="w-3 h-3 text-red-400" />}
                                   </div>
                                   <div className="text-[10px] text-slate-400 truncate">{sec.desc}</div>
                                 </div>
                               </div>
-                              <span className="font-num text-[11px] font-extrabold px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 shrink-0">
-                                {online} online
+                              <span className="font-num text-[11px] font-extrabold px-2.5 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 shrink-0">
+                                {online} live
                               </span>
                             </button>
                           );
@@ -507,6 +566,7 @@ export function MultiplayerModal({
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                     {WORLD_ROOMS.map(wr => {
                       const online = counts.world?.[wr.id] || 0;
+                      const badge = getActivityBadge(online);
                       const isLocked = lockedSet.has(wr.id);
                       const bannedHere = isRoomBanned(wr.id);
                       const blocked = (isLocked || bannedHere) && !isStaffRank(userRank);
@@ -519,15 +579,18 @@ export function MultiplayerModal({
                             sound.click();
                             onJoinWorldRoom(wr.id);
                           }}
-                          className={`arcade-btn p-2.5 rounded-2xl bg-slate-950/80 border border-white/10 text-left flex flex-col justify-between gap-1.5 shadow ${
-                            blocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-slate-800/80 hover:border-sky-400/55 cursor-pointer'
+                          className={`arcade-btn p-2.5 rounded-2xl bg-gradient-to-br from-slate-950/90 to-cyan-950/20 border border-white/10 text-left flex flex-col justify-between gap-1.5 shadow transition ${
+                            blocked ? 'opacity-50 cursor-not-allowed' : 'hover:border-sky-400/60 hover:shadow-[0_0_20px_rgba(34,211,238,0.16)] cursor-pointer'
                           }`}
                         >
                           <div className="flex items-center justify-between gap-1">
                             <span className="text-base">{wr.icon}</span>
-                            <span className="font-num text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-sky-300">
-                              {online} online
-                            </span>
+                            <div className="flex items-center gap-1">
+                              <span className={`px-1 py-0.2 rounded border text-[8px] font-extrabold ${badge.cls}`}>{badge.label}</span>
+                              <span className="font-num text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-sky-300">
+                                {online}
+                              </span>
+                            </div>
                           </div>
                           <div>
                             <div className="font-display text-xs sm:text-sm font-bold text-sky-200 flex items-center gap-1 flex-wrap">
@@ -557,6 +620,7 @@ export function MultiplayerModal({
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
                     {MINIGAME_ROOMS.map(room => {
                       const online = counts.minigame?.[room.id] || 0;
+                      const badge = getActivityBadge(online);
                       const isLocked = lockedSet.has(room.lockId);
                       const bannedHere = isRoomBanned(room.lockId);
                       const blocked = (isLocked || bannedHere) && !isStaffRank(userRank);
@@ -568,15 +632,18 @@ export function MultiplayerModal({
                             sound.click();
                             onOpenMiniGames(room.id);
                           }}
-                          className={`arcade-btn p-2.5 rounded-2xl bg-slate-950/80 border border-white/10 text-left flex flex-col justify-between gap-1.5 shadow ${
-                            blocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-slate-800/80 hover:border-amber-400/55 cursor-pointer'
+                          className={`arcade-btn p-2.5 rounded-2xl bg-gradient-to-br from-slate-950/90 to-amber-950/20 border border-white/10 text-left flex flex-col justify-between gap-1.5 shadow transition ${
+                            blocked ? 'opacity-50 cursor-not-allowed' : 'hover:border-amber-400/60 hover:shadow-[0_0_20px_rgba(251,191,36,0.16)] cursor-pointer'
                           }`}
                         >
                           <div className="flex items-center justify-between gap-1">
                             <span className="text-lg">{room.icon}</span>
-                            <span className="font-num text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 text-amber-300">
-                              {online} online
-                            </span>
+                            <div className="flex items-center gap-1">
+                              <span className={`px-1 py-0.2 rounded border text-[8px] font-extrabold ${badge.cls}`}>{badge.label}</span>
+                              <span className="font-num text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 text-amber-300">
+                                {online}
+                              </span>
+                            </div>
                           </div>
                           <div>
                             <div className="font-display text-xs sm:text-sm font-bold text-amber-300 flex items-center gap-1 flex-wrap">
@@ -596,11 +663,14 @@ export function MultiplayerModal({
           )}
         </div>
 
-        <div className="px-4 sm:px-5 py-2.5 bg-slate-950/75 border-t border-white/10 flex items-center gap-2 text-[11px] text-slate-400 font-medium shrink-0">
-          <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]" />
-          <span>
-            Server online · Race (1st: 100🪙 · 2nd: 50🪙 · 3rd: 25🪙), trade in Marketplace, or duel in Mini-Games
-          </span>
+        <div className="px-4 sm:px-5 py-2.5 bg-slate-950/80 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 font-medium shrink-0">
+          <div className="flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399] animate-pulse" />
+            <span>
+              Live server · Race (1st: 100🪙 · 2nd: 50🪙 · 3rd: 25🪙), trade in Marketplace, or duel in Mini-Games
+            </span>
+          </div>
+          <span className="font-num font-bold text-emerald-300">{grandTotal} players active now</span>
         </div>
       </div>
     </div>

@@ -98,6 +98,29 @@ function getItemRarity(item: TradeItemRef): Rarity {
   return getItemDef(item.kind as OutfitCategory, item.id)?.rarity || 'normal';
 }
 
+function rarityToOfferCategory(rarity: Rarity): OfferCategory {
+  if (rarity === 'legendary' || rarity === 'ultra') return 'ultra';
+  if (rarity === 'event') return 'event';
+  if (rarity === 'rare') return 'rare';
+  if (rarity === 'epic' || rarity === 'premium') return 'prem';
+  return 'normal';
+}
+
+function getOfferMatchingCategories(o: MarketplaceOffer): OfferCategory[] {
+  const cats = new Set<OfferCategory>();
+  if (o.makerItem) {
+    cats.add(rarityToOfferCategory(getItemRarity(o.makerItem)));
+  }
+  if (o.category && ['normal', 'prem', 'rare', 'event', 'ultra', 'cash'].includes(String(o.category).toLowerCase())) {
+    cats.add(String(o.category).toLowerCase() as OfferCategory);
+  }
+  if ((o.makerGold || 0) > 0 || (o.makerBlue || 0) > 0) {
+    cats.add('cash');
+  }
+  if (cats.size === 0) cats.add('normal');
+  return [...cats];
+}
+
 function getRarityTileBorder(rarity: Rarity): string {
   const meta = getRarityMeta(rarity);
   return `${meta.borderClass} ${meta.bgClass} ${meta.glowClass} ${meta.shineClass}`;
@@ -352,10 +375,43 @@ export function MarketplaceView({
     () => offers.find(o => o.makerUsername === user.username) || null,
     [offers, user.username],
   );
-  const visibleOffers = useMemo(
-    () => offers.filter(o => enabledCats[o.category] !== false),
-    [offers, enabledCats],
+  const categoryCounts = useMemo(() => {
+    const counts: Record<OfferCategory, number> = {
+      normal: 0,
+      prem: 0,
+      rare: 0,
+      event: 0,
+      ultra: 0,
+      cash: 0,
+    };
+    for (const o of offers) {
+      for (const c of getOfferMatchingCategories(o)) {
+        counts[c] = (counts[c] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [offers]);
+  const allCatsEnabled = useMemo(
+    () => CATEGORIES.every(c => enabledCats[c.id]),
+    [enabledCats],
   );
+  const visibleOffers = useMemo(() => {
+    if (allCatsEnabled) return offers;
+    return offers.filter(o => {
+      const cats = getOfferMatchingCategories(o);
+      return cats.some(c => enabledCats[c]);
+    });
+  }, [offers, enabledCats, allCatsEnabled]);
+  const busyTraderSet = useMemo(() => {
+    const s = new Set<string>();
+    for (const o of offers) {
+      if (o.buyerUsername) {
+        s.add(o.makerUsername.toLowerCase());
+        s.add(o.buyerUsername.toLowerCase());
+      }
+    }
+    return s;
+  }, [offers]);
   const filteredTraders = useMemo(() => {
     const q = traderSearch.trim().toLowerCase();
     if (!q) return traders;
@@ -690,23 +746,53 @@ export function MarketplaceView({
                 </button>
               )}
 
-              <div className="flex items-center gap-2.5 sm:gap-4 bg-slate-900/80 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-xl border border-white/10 overflow-x-auto game-scroll min-w-0">
+              <div className="flex items-center gap-2 sm:gap-3 bg-slate-900/85 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-xl border border-white/10 overflow-x-auto game-scroll min-w-0">
+                {!allCatsEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sound.click();
+                      setEnabledCats({ normal: true, prem: true, rare: true, event: true, ultra: true, cash: true });
+                    }}
+                    className="shrink-0 px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-display font-bold text-white cursor-pointer"
+                  >
+                    All
+                  </button>
+                )}
                 {CATEGORIES.map(cat => {
                   const checked = enabledCats[cat.id];
+                  const cnt = categoryCounts[cat.id] || 0;
                   return (
                     <button
                       key={cat.id}
                       type="button"
                       onClick={() => {
                         sound.click();
-                        setEnabledCats(prev => ({ ...prev, [cat.id]: !prev[cat.id] }));
+                        setEnabledCats(prev => {
+                          const currentlyAll = CATEGORIES.every(c => prev[c.id]);
+                          if (currentlyAll) {
+                            // First click when all checked isolates this category for instant intuitive filtering!
+                            const onlyOne = { normal: false, prem: false, rare: false, event: false, ultra: false, cash: false };
+                            onlyOne[cat.id] = true;
+                            return onlyOne;
+                          }
+                          const next = { ...prev, [cat.id]: !prev[cat.id] };
+                          if (!CATEGORIES.some(c => next[c.id])) {
+                            return { normal: true, prem: true, rare: true, event: true, ultra: true, cash: true };
+                          }
+                          return next;
+                        });
                       }}
+                      title={`Filter ${cat.label} offers (${cnt})`}
                       className="flex flex-col items-center gap-0.5 sm:gap-1 cursor-pointer group shrink-0"
                     >
-                      <span className="text-[10px] sm:text-[11px] font-bold text-slate-200 leading-none">{cat.label}</span>
+                      <span className="text-[10px] sm:text-[11px] font-bold text-slate-200 leading-none flex items-center gap-0.5">
+                        <span>{cat.label}</span>
+                        {cnt > 0 && <span className="font-num text-[9px] text-amber-300">{cnt}</span>}
+                      </span>
                       <span
-                        className={`w-5 h-5 sm:w-6 sm:h-6 rounded-lg border-2 ${cat.boxBorder} flex items-center justify-center transition-colors ${
-                          checked ? cat.checkBg : 'bg-slate-950/80'
+                        className={`w-5 h-5 sm:w-6 sm:h-6 rounded-lg border-2 ${cat.boxBorder} flex items-center justify-center transition-all ${
+                          checked ? `${cat.checkBg} shadow-sm scale-100` : 'bg-slate-950/80 opacity-55 hover:opacity-90'
                         }`}
                       >
                         {checked && <Check className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-950 stroke-[3.5]" />}
@@ -718,13 +804,14 @@ export function MarketplaceView({
             </div>
           </div>
 
-          {/* RIGHT: ONLINE TRADERS (Dark Glass Header + Search + Full Skin Banners) */}
-          <div className="sm:col-span-4 lg:col-span-3 flex flex-col min-h-[120px] max-h-48 sm:max-h-none sm:min-h-0 rounded-2xl overflow-hidden border border-white/15 bg-slate-950/75 backdrop-blur-md shadow-2xl">
-            <div className="bg-slate-950/85 border-b border-white/10 px-3 py-1.5 [@media(max-height:540px)]:py-1 flex items-center justify-between shrink-0">
-              <span className="font-display text-xs sm:text-base font-extrabold tracking-wide text-white uppercase">
-                ONLINE TRADERS
+          {/* RIGHT: MODERN ONLINE TRADERS (Glass Header + Live Pulse + Search + Status Badges) */}
+          <div className="sm:col-span-4 lg:col-span-3 flex flex-col min-h-[120px] max-h-48 sm:max-h-none sm:min-h-0 rounded-2xl overflow-hidden border border-emerald-400/20 bg-slate-950/80 backdrop-blur-md shadow-2xl">
+            <div className="bg-gradient-to-r from-slate-950/95 via-emerald-950/35 to-slate-950/95 border-b border-white/10 px-3 py-1.5 [@media(max-height:540px)]:py-1 flex items-center justify-between shrink-0">
+              <span className="font-display text-xs sm:text-sm font-extrabold tracking-wide text-white uppercase flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shadow-[0_0_8px_#34d399]" />
+                <span>Traders Live</span>
               </span>
-              <span className="font-num text-xs font-bold text-emerald-400">
+              <span className="font-num text-[11px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-emerald-300">
                 {filteredTraders.length === traders.length ? traders.length : `${filteredTraders.length}/${traders.length}`}
               </span>
             </div>
@@ -763,12 +850,13 @@ export function MarketplaceView({
                   const skinDef = getSkinDef(tr.skin);
                   const skinTheme = getSkinCardTheme(tr.skin);
                   const marketBanner = skinDef?.marketImageUrl;
+                  const isBusy = busyTraderSet.has(tr.username.toLowerCase());
                   return (
                     <div
                       key={tr.socketId}
-                      className={`relative px-2.5 py-2 flex items-center justify-between gap-2 overflow-hidden ${
+                      className={`relative px-2.5 py-2 flex items-center justify-between gap-2 overflow-hidden transition-all hover:brightness-110 ${
                         marketBanner ? 'text-white' : `${skinTheme.cardClass} ${skinTheme.textPrimary}`
-                      } ${isMe ? 'ring-2 ring-inset ring-white/80' : ''}`}
+                      } ${isMe ? 'ring-2 ring-inset ring-amber-300/80' : ''}`}
                     >
                       {marketBanner && (
                         <>
@@ -778,7 +866,7 @@ export function MarketplaceView({
                             referrerPolicy="no-referrer"
                             className="absolute inset-0 w-full h-full object-cover pointer-events-none"
                           />
-                          <div className="absolute inset-0 bg-slate-950/50 pointer-events-none" />
+                          <div className="absolute inset-0 bg-gradient-to-r from-slate-950/80 via-slate-950/55 to-slate-950/70 pointer-events-none" />
                         </>
                       )}
 
@@ -788,31 +876,42 @@ export function MarketplaceView({
                           sound.click();
                           setInspectTarget(tr.username);
                         }}
-                        title={`Click to inspect ${tr.username}'s outfit & items`}
-                        className="relative z-10 flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer hover:opacity-90"
+                        title={`Tap to inspect ${tr.username}'s card`}
+                        className="relative z-10 flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer hover:opacity-95"
                       >
-                        <SkinThumb skinId={tr.skin} size={28} />
+                        <div className="relative shrink-0">
+                          <SkinThumb skinId={tr.skin} size={28} />
+                          <span
+                            className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-slate-950 ${
+                              isBusy ? 'bg-amber-400' : 'bg-emerald-400'
+                            }`}
+                          />
+                        </div>
                         <div className="min-w-0">
-                          <div className="font-display font-bold text-sm truncate leading-tight flex items-center gap-1">
+                          <div className="font-display font-bold text-xs sm:text-sm truncate leading-tight flex items-center gap-1">
                             <span className="truncate">{tr.username}</span>
                             {canViewPlayerIds && typeof tr.playerId === 'number' && (
-                              <span className="font-mono text-[10px] text-amber-300 shrink-0">
+                              <span className="font-mono text-[9px] text-amber-300 shrink-0">
                                 {formatPlayerId(tr.playerId)}
                               </span>
                             )}
-                            {tr.hideInventory && <Lock className="w-3 h-3 text-amber-300 shrink-0" />}
+                            {tr.hideInventory && <Lock className="w-2.5 h-2.5 text-amber-300 shrink-0" />}
                             {isMe && (
-                              <span className="text-[9px] px-1 rounded bg-black/45 text-amber-300 font-extrabold shrink-0">
+                              <span className="text-[8px] px-1 rounded bg-amber-400 text-slate-950 font-black shrink-0">
                                 YOU
                               </span>
                             )}
                           </div>
                           <div
-                            className={`text-[10px] font-bold truncate ${
+                            className={`text-[10px] font-bold truncate flex items-center gap-1 ${
                               marketBanner ? 'text-slate-200' : skinTheme.textMuted
                             }`}
                           >
-                            {skinDef?.name || tr.skin} · Lv.{tr.level}
+                            <span>Lv.{tr.level}</span>
+                            <span>·</span>
+                            <span className={isBusy ? 'text-amber-300' : 'text-emerald-300'}>
+                              {isBusy ? 'In Deal' : 'Browsing'}
+                            </span>
                           </div>
                         </div>
                       </button>
@@ -1102,6 +1201,7 @@ export function MarketplaceView({
                             sound.click();
                             setNewItem(it);
                             setNewQty(1);
+                            setNewCategory(rarityToOfferCategory(getItemRarity(it)));
                           }}
                           className={`relative w-12 h-12 rounded-2xl border-2 flex items-center justify-center shrink-0 transition-transform hover:scale-105 cursor-pointer ${getRarityTileBorder(rar)} ${
                             selected ? 'ring-2 ring-white scale-105' : ''

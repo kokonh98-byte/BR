@@ -1279,16 +1279,40 @@ export interface MiniGameBotEntryConfig {
   foldThresholdPct: number;
 }
 
+export type SmartBotPersonality = 'friendly' | 'haggler' | 'collector' | 'casual' | 'social';
+
+export interface SmartBotConfig {
+  id: string;
+  username: string;
+  skin: string;
+  enabled: boolean;
+  personality: SmartBotPersonality;
+  homeSector: MarketplaceSectorId;
+  currentSector: MarketplaceSectorId | 'plaza-coinflip' | 'plaza-rps' | 'plaza-tictactoe' | 'offline';
+  canPostOffers: boolean;
+  canJoinOffers: boolean;
+  canChat: boolean;
+  canRoam: boolean;
+  offerJoinChance: number; // 0-100
+  postOfferChance: number; // 0-100
+  chatChance: number; // 0-100
+  roamChance: number; // 0-100
+  greetingText?: string;
+}
+
 export interface BotsSystemConfig {
   market: MarketBotConfig;
   minigames: Record<MiniGameKind, MiniGameBotEntryConfig>;
+  smartFleetEnabled?: boolean;
+  smartMarketTargetA?: number;
+  smartBots?: SmartBotConfig[];
 }
 
 export interface BotStatusSnapshot {
   botId: string;
   name: string;
-  kind: 'marketplace' | MiniGameKind;
-  status: 'offline' | 'online' | 'in_offer' | 'in_table' | 'playing' | 'idle';
+  kind: 'marketplace' | 'smart' | MiniGameKind;
+  status: 'offline' | 'online' | 'in_offer' | 'in_table' | 'playing' | 'idle' | 'roaming';
   location: string;
   gold: number;
   blue: number;
@@ -1296,6 +1320,10 @@ export interface BotStatusSnapshot {
   inventory: Array<TradeItemRef & { qty: number }>;
   activeOfferId?: string | null;
   activeTableId?: string | null;
+  personality?: SmartBotPersonality;
+  enabled?: boolean;
+  homeSector?: MarketplaceSectorId;
+  currentSector?: string;
 }
 
 export interface BotLogEntry {
@@ -1580,7 +1608,19 @@ export interface CrewLeaderboardEntry {
 }
 
 // ---------- PRANKS ("ПАКОСТИ") ----------
-export type PrankEffectId = 'slime' | 'eggs' | 'paint' | 'mud' | 'confetti' | 'glitch' | 'pie';
+export type PrankEffectId =
+  | 'slime'
+  | 'eggs'
+  | 'paint'
+  | 'mud'
+  | 'confetti'
+  | 'glitch'
+  | 'pie'
+  | 'spider'
+  | 'snow'
+  | 'disco'
+  | 'popups'
+  | 'upsidedown';
 
 export interface PrankHitPayload {
   id: string;

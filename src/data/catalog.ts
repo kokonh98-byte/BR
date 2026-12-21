@@ -1480,5 +1480,10 @@ export const PRANK_EFFECTS: Array<{
   { id: 'confetti', name: 'Glitter Confetti Bomb', emoji: '🎉', color: '#a855f7', desc: 'Explosive glitter burst & fluttering chaos confetti!' },
   { id: 'glitch', name: 'Inverted Glitch Shake', emoji: '📺', color: '#38bdf8', desc: 'Screen shake, inverted RGB flash & TV static interference!' },
   { id: 'pie', name: 'Cream Pie to the Face', emoji: '🥧', color: '#fef3c7', desc: 'Splat! Whipped cream pie oozing down their viewport!' },
+  { id: 'spider', name: 'Spider Swarm', emoji: '🕷️', color: '#1f2937', desc: 'Creepy spiders scurrying across the screen — tap to squash!' },
+  { id: 'snow', name: 'Blizzard Freeze', emoji: '❄️', color: '#7dd3fc', desc: 'Freezing snowstorm & icy glass you must tap to thaw!' },
+  { id: 'disco', name: 'Disco Party Strobe', emoji: '🪩', color: '#f472b6', desc: 'Rainbow laser beams, disco ball & chaotic dance floor!' },
+  { id: 'popups', name: 'Retro Virus Popups', emoji: '⚠️', color: '#fbbf24', desc: 'Silly arcade spam popups bouncing everywhere — close them!' },
+  { id: 'upsidedown', name: 'Zero-G Tilt Flip', emoji: '🙃', color: '#34d399', desc: 'Floating bubbles & dizzying screen wobble until cleared!' },
 ];
 

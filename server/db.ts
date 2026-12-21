@@ -115,6 +115,8 @@ import {
   type MarketBotConfig,
   type MiniGameBotEntryConfig,
   type MiniGameKind,
+  type SmartBotConfig,
+  type SmartBotPersonality,
   type MysteryPackCategory,
   type MysteryPackDef,
   type MysteryPackPoolConfig,
@@ -325,7 +327,45 @@ export function createDefaultBotsConfig(): BotsSystemConfig {
         foldThresholdPct: 60,
       },
     },
+    smartFleetEnabled: true,
+    smartMarketTargetA: 10,
+    smartBots: createDefaultSmartBots(),
   };
+}
+
+export function createDefaultSmartBots(): SmartBotConfig[] {
+  const presets: Array<{
+    id: string;
+    username: string;
+    skin: string;
+    personality: SmartBotPersonality;
+    offerJoinChance: number;
+    postOfferChance: number;
+    chatChance: number;
+    roamChance: number;
+    greetingText: string;
+  }> = [
+    { id: 'sb-1', username: 'AlexRunner', skin: 'ember', personality: 'friendly', offerJoinChance: 28, postOfferChance: 22, chatChance: 45, roamChance: 22, greetingText: 'Hey! Always down for fair trades or a quick race!' },
+    { id: 'sb-2', username: 'MiaTrades', skin: 'sky', personality: 'collector', offerJoinChance: 35, postOfferChance: 32, chatChance: 40, roamChance: 15, greetingText: 'Collecting rare wings & hats — show me what you got!' },
+    { id: 'sb-3', username: 'TurboVik', skin: 'lime', personality: 'haggler', offerJoinChance: 30, postOfferChance: 25, chatChance: 38, roamChance: 28, greetingText: 'Looking for good deals! Make it fair and I lock fast.' },
+    { id: 'sb-4', username: 'ElenaVIP', skin: 'xmas18skin', personality: 'collector', offerJoinChance: 22, postOfferChance: 28, chatChance: 35, roamChance: 18, greetingText: 'Checking out prem & event items today.' },
+    { id: 'sb-5', username: 'KiroBeats', skin: 'classic', personality: 'social', offerJoinChance: 18, postOfferChance: 16, chatChance: 62, roamChance: 32, greetingText: 'Yo Sector A! Who wants to trade or chat?' },
+    { id: 'sb-6', username: 'NadiaStar', skin: 'sky', personality: 'friendly', offerJoinChance: 24, postOfferChance: 20, chatChance: 48, roamChance: 20, greetingText: 'Happy trading everyone! LF cute hats & pets.' },
+    { id: 'sb-7', username: 'LeoDrift', skin: 'ember', personality: 'casual', offerJoinChance: 16, postOfferChance: 14, chatChance: 30, roamChance: 35, greetingText: 'Just chilling between runs, browsing offers.' },
+    { id: 'sb-8', username: 'SoraMarket', skin: 'lime', personality: 'haggler', offerJoinChance: 34, postOfferChance: 30, chatChance: 42, roamChance: 16, greetingText: 'Buying bundles for gold or TC! Open my offer.' },
+    { id: 'sb-9', username: 'MaxDash', skin: 'classic', personality: 'casual', offerJoinChance: 15, postOfferChance: 15, chatChance: 34, roamChance: 30, greetingText: 'Sup guys, anyone selling cheap rare skins?' },
+    { id: 'sb-10', username: 'ZaraNeon', skin: 'xmas18skin', personality: 'social', offerJoinChance: 25, postOfferChance: 24, chatChance: 55, roamChance: 24, greetingText: 'Neon vibes in Sector A! Drop your best offer.' },
+  ];
+  return presets.map(p => ({
+    ...p,
+    enabled: true,
+    homeSector: 'sector-a',
+    currentSector: 'sector-a',
+    canPostOffers: true,
+    canJoinOffers: true,
+    canChat: true,
+    canRoam: true,
+  }));
 }
 
 function mergeBotsConfig(raw?: Partial<BotsSystemConfig> | null): BotsSystemConfig {
@@ -413,7 +453,49 @@ function mergeBotsConfig(raw?: Partial<BotsSystemConfig> | null): BotsSystemConf
       };
     }
   }
-  return { market, minigames };
+  const smartFleetEnabled = typeof raw.smartFleetEnabled === 'boolean' ? raw.smartFleetEnabled : true;
+  const smartMarketTargetA = Math.max(0, Math.min(25, Math.round(Number(raw.smartMarketTargetA ?? 10))));
+  const validPersonalities: SmartBotPersonality[] = ['friendly', 'haggler', 'collector', 'casual', 'social'];
+  const validSectors = ['sector-a', 'sector-b', 'sector-c', 'plaza-coinflip', 'plaza-rps', 'plaza-tictactoe', 'offline'];
+  const rawSmart = Array.isArray(raw.smartBots) && raw.smartBots.length > 0 ? raw.smartBots : createDefaultSmartBots();
+  const smartBots: SmartBotConfig[] = rawSmart
+    .map((b, idx): SmartBotConfig | null => {
+      if (!b || typeof b !== 'object') return null;
+      const username = String(b.username || `SmartBot${idx + 1}`).trim().slice(0, 24);
+      if (!username) return null;
+      const personality = validPersonalities.includes(b.personality as SmartBotPersonality)
+        ? (b.personality as SmartBotPersonality)
+        : 'friendly';
+      const homeSector = b.homeSector === 'sector-b' || b.homeSector === 'sector-c' ? b.homeSector : 'sector-a';
+      const currentSector = validSectors.includes(String(b.currentSector || ''))
+        ? (b.currentSector as SmartBotConfig['currentSector'])
+        : homeSector;
+      const clampPct = (v: unknown, fallback: number) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : fallback;
+      };
+      return {
+        id: String(b.id || `sb-${idx + 1}`).trim().slice(0, 32),
+        username,
+        skin: String(b.skin || 'classic'),
+        enabled: typeof b.enabled === 'boolean' ? b.enabled : true,
+        personality,
+        homeSector,
+        currentSector,
+        canPostOffers: typeof b.canPostOffers === 'boolean' ? b.canPostOffers : true,
+        canJoinOffers: typeof b.canJoinOffers === 'boolean' ? b.canJoinOffers : true,
+        canChat: typeof b.canChat === 'boolean' ? b.canChat : true,
+        canRoam: typeof b.canRoam === 'boolean' ? b.canRoam : true,
+        offerJoinChance: clampPct(b.offerJoinChance, 25),
+        postOfferChance: clampPct(b.postOfferChance, 20),
+        chatChance: clampPct(b.chatChance, 40),
+        roamChance: clampPct(b.roamChance, 20),
+        greetingText: String(b.greetingText || 'Hey! Down to trade or chat!').slice(0, 140),
+      };
+    })
+    .filter((x): x is SmartBotConfig => Boolean(x));
+
+  return { market, minigames, smartFleetEnabled, smartMarketTargetA, smartBots };
 }
 
 interface DatabaseSchema {
@@ -7784,6 +7866,60 @@ export const store = {
         },
       },
     });
+    save();
+    return db.botConfig;
+  },
+
+  updateSmartBotsConfig(patch: {
+    smartFleetEnabled?: boolean;
+    smartMarketTargetA?: number;
+    smartBots?: SmartBotConfig[];
+  }): BotsSystemConfig {
+    const cur = this.getBotsConfig();
+    db.botConfig = mergeBotsConfig({
+      ...cur,
+      ...(typeof patch.smartFleetEnabled === 'boolean' ? { smartFleetEnabled: patch.smartFleetEnabled } : {}),
+      ...(typeof patch.smartMarketTargetA === 'number' ? { smartMarketTargetA: patch.smartMarketTargetA } : {}),
+      ...(Array.isArray(patch.smartBots) ? { smartBots: patch.smartBots } : {}),
+    });
+    save();
+    return db.botConfig;
+  },
+
+  upsertSmartBot(bot: Partial<SmartBotConfig> & { username: string }): BotsSystemConfig {
+    const cur = this.getBotsConfig();
+    const list = Array.isArray(cur.smartBots) ? [...cur.smartBots] : createDefaultSmartBots();
+    const id = String(bot.id || `sb_${crypto.randomBytes(4).toString('hex')}`).trim();
+    const idx = list.findIndex(x => x.id === id);
+    const nextEntry: SmartBotConfig = {
+      id,
+      username: String(bot.username || 'SmartBot').trim().slice(0, 24),
+      skin: String(bot.skin || 'classic'),
+      enabled: typeof bot.enabled === 'boolean' ? bot.enabled : true,
+      personality: bot.personality || 'friendly',
+      homeSector: bot.homeSector || 'sector-a',
+      currentSector: bot.currentSector || bot.homeSector || 'sector-a',
+      canPostOffers: typeof bot.canPostOffers === 'boolean' ? bot.canPostOffers : true,
+      canJoinOffers: typeof bot.canJoinOffers === 'boolean' ? bot.canJoinOffers : true,
+      canChat: typeof bot.canChat === 'boolean' ? bot.canChat : true,
+      canRoam: typeof bot.canRoam === 'boolean' ? bot.canRoam : true,
+      offerJoinChance: typeof bot.offerJoinChance === 'number' ? bot.offerJoinChance : 25,
+      postOfferChance: typeof bot.postOfferChance === 'number' ? bot.postOfferChance : 20,
+      chatChance: typeof bot.chatChance === 'number' ? bot.chatChance : 40,
+      roamChance: typeof bot.roamChance === 'number' ? bot.roamChance : 20,
+      greetingText: String(bot.greetingText || 'Hey! Down to trade or chat!').slice(0, 140),
+    };
+    if (idx >= 0) list[idx] = { ...list[idx], ...nextEntry };
+    else list.push(nextEntry);
+    db.botConfig = mergeBotsConfig({ ...cur, smartBots: list });
+    save();
+    return db.botConfig;
+  },
+
+  deleteSmartBot(botId: string): BotsSystemConfig {
+    const cur = this.getBotsConfig();
+    const list = (cur.smartBots || []).filter(b => b.id !== botId);
+    db.botConfig = mergeBotsConfig({ ...cur, smartBots: list });
     save();
     return db.botConfig;
   },

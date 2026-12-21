@@ -361,6 +361,7 @@ export function GameCanvas({
   const [countdownNum, setCountdownNum] = useState(3);
   const [hud, setHud] = useState({ score: 0, coins: 0, gold: 0, blue: 0, speedPct: 12, jumps: 0, boxjumps: 0, combo: 0 });
   const [hudPop, setHudPop] = useState({ score: 0, coins: 0, blue: 0 });
+  const hudPopSeqRef = useRef(1);
   const [hudFloaters, setHudFloaters] = useState<
     Array<{ id: number; slot: 'score' | 'coins' | 'blue'; text: string; color: string }>
   >([]);
@@ -1797,7 +1798,7 @@ export function GameCanvas({
 
           if (curGold > prev.gold) {
             const diffG = curGold - prev.gold;
-            nextPop.coins = Date.now();
+            nextPop.coins = hudPopSeqRef.current++;
             addedParticles.push({
               id: hudFloaterSeqRef.current++,
               slot: 'coins',
@@ -1807,7 +1808,7 @@ export function GameCanvas({
           }
           if (curBlue > prev.blue) {
             const diffB = curBlue - prev.blue;
-            nextPop.blue = Date.now();
+            nextPop.blue = hudPopSeqRef.current++;
             addedParticles.push({
               id: hudFloaterSeqRef.current++,
               slot: 'blue',
@@ -1818,7 +1819,7 @@ export function GameCanvas({
           const milestone = Math.floor(curScore / 100);
           if (milestone > prev.scoreMilestone && curScore >= 100) {
             prev.scoreMilestone = milestone;
-            nextPop.score = Date.now();
+            nextPop.score = hudPopSeqRef.current++;
             addedParticles.push({
               id: hudFloaterSeqRef.current++,
               slot: 'score',
@@ -2211,8 +2212,13 @@ export function GameCanvas({
 
       {/* TOP-LEFT HUD (Clean floating arcade pills + Scale Pop & Floating Particles) */}
       <div className="absolute top-2.5 left-2.5 sm:top-3.5 sm:left-4 z-10 flex flex-wrap items-center gap-2 pointer-events-none max-w-[74vw]">
-        <div className="flex flex-wrap items-center gap-2.5 sm:gap-4 rounded-2xl bg-slate-950/70 backdrop-blur-md border border-white/15 px-3 py-1.5 shadow-lg">
-          <div className="relative font-display text-sm sm:text-lg font-bold text-white flex items-baseline gap-1">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3 rounded-2xl bg-slate-950/75 backdrop-blur-md border border-white/15 px-3 py-1.5 shadow-lg">
+          <div
+            key={`s-${hudPop.score}`}
+            className={`relative font-display text-sm sm:text-lg font-bold text-white flex items-baseline gap-1 px-1.5 py-0.5 rounded-lg ${
+              hudPop.score ? 'animate-hud-pill-bounce bg-lime-500/15' : ''
+            }`}
+          >
             <span className="text-slate-300 text-xs uppercase tracking-wider">Score</span>
             <span key={hudPop.score} className={`font-num text-white inline-block ${hudPop.score ? 'animate-hud-pop' : ''}`}>
               {hud.score}m
@@ -2230,8 +2236,13 @@ export function GameCanvas({
               ))}
           </div>
 
-          <div className="relative font-display text-sm sm:text-lg font-bold text-amber-300 flex items-baseline gap-1">
-            <span className="text-amber-200/75 text-xs uppercase tracking-wider">Coins</span>
+          <div
+            key={`c-${hudPop.coins}`}
+            className={`relative font-display text-sm sm:text-lg font-bold text-amber-300 flex items-baseline gap-1 px-1.5 py-0.5 rounded-lg ${
+              hudPop.coins ? 'animate-hud-pill-bounce bg-amber-400/20 shadow-[0_0_16px_rgba(251,191,36,0.45)]' : ''
+            }`}
+          >
+            <span className="text-amber-200/80 text-xs uppercase tracking-wider">🪙</span>
             <span key={hudPop.coins} className={`font-num inline-block ${hudPop.coins ? 'animate-hud-pop' : ''}`}>
               {hud.gold}
             </span>
@@ -2248,8 +2259,13 @@ export function GameCanvas({
               ))}
           </div>
 
-          <div className="relative font-display text-sm sm:text-lg font-bold text-sky-300 flex items-baseline gap-1">
-            <span className="text-sky-200/75 text-xs uppercase tracking-wider">TC</span>
+          <div
+            key={`b-${hudPop.blue}`}
+            className={`relative font-display text-sm sm:text-lg font-bold text-sky-300 flex items-baseline gap-1 px-1.5 py-0.5 rounded-lg ${
+              hudPop.blue ? 'animate-hud-pill-bounce bg-sky-400/20 shadow-[0_0_16px_rgba(56,189,248,0.45)]' : ''
+            }`}
+          >
+            <span className="text-sky-200/80 text-xs uppercase tracking-wider">💎</span>
             <span key={hudPop.blue} className={`font-num inline-block ${hudPop.blue ? 'animate-hud-pop' : ''}`}>
               {hud.blue}
             </span>

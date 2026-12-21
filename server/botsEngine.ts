@@ -28,6 +28,8 @@ import type {
   OutfitCategory,
   RpsBoardState,
   RpsChoice,
+  SmartBotConfig,
+  SmartBotPersonality,
   TicTacToeBoardState,
   TradeItemRef,
   UserProfile,
@@ -57,6 +59,12 @@ export interface BotsStoreAdapter {
   getBotsConfig(): BotsSystemConfig;
   updateMarketBotConfig(partial: Partial<BotsSystemConfig['market']>): BotsSystemConfig;
   updateMiniGameBotConfig(kind: MiniGameKind, partial: Partial<BotsSystemConfig['minigames'][MiniGameKind]>): BotsSystemConfig;
+  updateSmartBotsConfig?(patch: {
+    smartFleetEnabled?: boolean;
+    smartMarketTargetA?: number;
+    smartBots?: SmartBotConfig[];
+  }): BotsSystemConfig;
+  upsertSmartBot?(bot: Partial<SmartBotConfig> & { username: string }): BotsSystemConfig;
   addBotLog(entry: Omit<BotLogEntry, 'id' | 'ts'>): BotLogEntry;
   getBotLogs(limit?: number): BotLogEntry[];
   clearBotLogs(): { success: boolean };
@@ -136,6 +144,83 @@ export function marketBotSocketId(sectorId: MarketplaceSectorId): string {
 
 export function miniGameBotSocketId(kind: MiniGameKind): string {
   return `bot:mg:${kind}`;
+}
+
+export function smartBotSocketId(botId: string): string {
+  return `bot:smart:${botId}`;
+}
+
+export function deriveOfferCategory(item: TradeItemRef | undefined, gold: number, blue: number): OfferCategory {
+  if (item) {
+    const cat = buildCatalogSummaryList(25).find(c => c.kind === item.kind && c.id === item.id);
+    const rar = String(cat?.rarity || '').toLowerCase();
+    if (rar === 'ultra' || rar === 'legendary' || rar === 'mythic') return 'ultra';
+    if (rar === 'event' || rar === 'seasonal' || rar === 'holiday') return 'event';
+    if (rar === 'rare' || rar === 'epic') return 'rare';
+    if (rar === 'prem' || rar === 'premium' || rar === 'vip') return 'prem';
+    if (rar === 'normal' || rar === 'common') return 'normal';
+  }
+  if ((gold || 0) > 0 || (blue || 0) > 0) return 'cash';
+  return 'normal';
+}
+
+const SMART_ROAM_DESTINATIONS: Array<SmartBotConfig['currentSector']> = [
+  'sector-b',
+  'sector-c',
+  'plaza-coinflip',
+  'plaza-rps',
+  'plaza-tictactoe',
+];
+
+const SMART_SECTOR_CHAT_LINES: Record<SmartBotPersonality, string[]> = {
+  friendly: [
+    'Hey everyone! Anyone trading cool skins today? 😊',
+    'Yo! Just hanging around Market A, feel free to send an offer!',
+    'Good vibes in the market today, gl with trades!',
+    'Anybody got extra wings or scarfs? Paying fair gold!',
+  ],
+  haggler: [
+    'Looking for good deals — no overpay prices pls 😅',
+    'Buying rare items for clean gold, check my offer!',
+    'Can negotiate if you have bundles, DM in offer chat.',
+    'Fair prices only today, let\'s make a quick deal.',
+  ],
+  collector: [
+    'Hunting event & ultra items for my collection ✨',
+    'Collecting rare skins lately, show me what you got!',
+    'Any rare dogs or wings up for trade?',
+    'Always interested in unique backgrounds and hats!',
+  ],
+  casual: [
+    'Just chilling here for a bit while taking a break from running.',
+    'Anyone up for a quick CoinFlip later?',
+    'Market looks lively today!',
+    'Might roam to Sector B in a minute if it\'s quiet.',
+  ],
+  social: [
+    'Sup squad! Who just won a race? 🔥',
+    'Anyone wanna hit RPS or Tic-Tac-Toe plaza?',
+    'Shoutout to everyone grinding leaderboards today!',
+    'What\'s everyone chasing this week?',
+  ],
+};
+
+function pickRandom<T>(arr: T[]): T {
+  return arr[Math.floor(Math.random() * arr.length)];
+}
+
+function smartSectorToPlazaKind(sec: SmartBotConfig['currentSector']): MiniGameKind | null {
+  if (sec === 'plaza-coinflip') return 'coinflip';
+  if (sec === 'plaza-rps') return 'rps';
+  if (sec === 'plaza-tictactoe') return 'tictactoe';
+  return null;
+}
+
+function smartSectorLabel(sec: SmartBotConfig['currentSector'], marketMap: Record<MarketplaceSectorId, string>, mgMap: Record<MiniGameKind, string>): string {
+  if (sec === 'offline') return 'Offline';
+  const mg = smartSectorToPlazaKind(sec);
+  if (mg) return `${mgMap[mg]} Plaza`;
+  return marketMap[sec as MarketplaceSectorId] || sec;
 }
 
 export function buildCatalogSummaryList(blueToGoldRate: number): BotCatalogItemSummary[] {
@@ -235,11 +320,16 @@ export function createBotsEngine(deps: BotsEngineDeps) {
   } = deps;
 
   const marketSectorChatCooldown = new Map<MarketplaceSectorId, number>();
+  const smartBotChatCooldown = new Map<string, number>();
+  const smartBotActionCooldown = new Map<string, number>();
+  const smartBotRoamCooldown = new Map<string, number>();
+  const smartBotRuntimeLoc = new Map<string, SmartBotConfig['currentSector']>();
   const pendingTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const lastBotStatusMemo = new Map<string, string>();
   const suppressAutoHostUntil = new Map<MiniGameKind, number>();
   let mainLoopTimer: ReturnType<typeof setInterval> | null = null;
   let lastAutoPostAt = 0;
+  let lastSmartGlobalChatAt = 0;
 
   function scheduleTask(key: string, delayMs: number, fn: () => void) {
     const existing = pendingTimers.get(key);
@@ -352,11 +442,35 @@ export function createBotsEngine(deps: BotsEngineDeps) {
   function findActiveMarketBotOffer(): ServerMarketOfferLike | null {
     const botNameLow = store.getBotsConfig().market.botUsername.toLowerCase();
     for (const offer of marketOffers.values()) {
+      const mIsMain = offer.makerSocketId.startsWith('bot:market:') || offer.makerUsername.toLowerCase() === botNameLow;
+      const bIsMain = Boolean(offer.buyerSocketId?.startsWith('bot:market:')) || offer.buyerUsername?.toLowerCase() === botNameLow;
+      if (mIsMain || bIsMain) {
+        return offer;
+      }
+    }
+    return null;
+  }
+
+  function getSmartBotsList(): SmartBotConfig[] {
+    const cfg = store.getBotsConfig();
+    return Array.isArray(cfg.smartBots) ? cfg.smartBots : [];
+  }
+
+  function getSmartBotBySocketId(sid: string | null | undefined): SmartBotConfig | null {
+    if (!sid || !sid.startsWith('bot:smart:')) return null;
+    const id = sid.slice('bot:smart:'.length);
+    return getSmartBotsList().find(b => b.id === id) || null;
+  }
+
+  function findActiveSmartBotOffer(bot: SmartBotConfig): ServerMarketOfferLike | null {
+    const sid = smartBotSocketId(bot.id);
+    const low = bot.username.toLowerCase();
+    for (const offer of marketOffers.values()) {
       if (
-        isBotSocketId(offer.makerSocketId) ||
-        isBotSocketId(offer.buyerSocketId) ||
-        offer.makerUsername.toLowerCase() === botNameLow ||
-        offer.buyerUsername?.toLowerCase() === botNameLow
+        offer.makerSocketId === sid ||
+        offer.buyerSocketId === sid ||
+        offer.makerUsername.toLowerCase() === low ||
+        offer.buyerUsername?.toLowerCase() === low
       ) {
         return offer;
       }
@@ -719,7 +833,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     const offer: ServerMarketOfferLike = {
       offerId,
       sectorId,
-      category: 'rare' as OfferCategory,
+      category: deriveOfferCategory(chosen, check.gold || 0, check.blue || 0),
       note,
       makerSocketId: marketBotSocketId(sectorId),
       makerUsername: botUser.username,
@@ -806,27 +920,600 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     return { error: 'Bot is not participating in that offer.' };
   }
 
+  // ---------- SMART BOT FLEET ENGINE (10+ HUMAN-LIKE ROAMING BOTS) ----------
+  function pushSmartOfferChat(offer: ServerMarketOfferLike, botName: string, text: string, isSystem = false) {
+    const msg: OfferChatMessage = {
+      id: crypto.randomBytes(5).toString('hex'),
+      username: isSystem ? 'SYSTEM' : botName,
+      text: text.slice(0, 180),
+      isSystem,
+      ts: Date.now(),
+    };
+    offer.chat.push(msg);
+    if (offer.chat.length > 50) offer.chat.shift();
+    emitOfferSync(offer);
+  }
+
+  function pushSmartSectorChat(bot: SmartBotConfig, sectorId: MarketplaceSectorId, text: string) {
+    const msg: MarketplaceChatMessage = {
+      id: crypto.randomBytes(6).toString('hex'),
+      username: bot.username,
+      rank: 'player',
+      text: text.slice(0, 160),
+      ts: Date.now(),
+    };
+    const arr = marketChatHistory.get(sectorId) || [];
+    arr.push(msg);
+    if (arr.length > 60) arr.shift();
+    marketChatHistory.set(sectorId, arr);
+    io.to(`market:${sectorId}`).emit('market:chat', msg);
+    logBot(bot.id, bot.username, 'marketplace', 'online', 'chat message', MARKET_SECTOR_DISPLAY[sectorId], `"${msg.text}"`);
+  }
+
+  function removeSmartBotPresence(botId: string) {
+    const sid = smartBotSocketId(botId);
+    const touchedMarket = new Set<MarketplaceSectorId>();
+    const touchedPlaza = new Set<MiniGameKind>();
+
+    const mt = marketTraders.get(sid);
+    if (mt) {
+      marketTraders.delete(sid);
+      touchedMarket.add(mt.sectorId);
+    }
+    const mp = miniGamePlazaPlayers.get(sid);
+    if (mp) {
+      miniGamePlazaPlayers.delete(sid);
+      touchedPlaza.add(mp.gameKind);
+    }
+    smartBotRuntimeLoc.delete(botId);
+
+    for (const [offerId, offer] of marketOffers.entries()) {
+      if (offer.makerSocketId === sid) {
+        if (offer.buyerSocketId && !isBotSocketId(offer.buyerSocketId)) {
+          io.to(offer.buyerSocketId).emit('market:offer_kicked', { offerId, reason: `${offer.makerUsername} went offline.` });
+        }
+        marketOffers.delete(offerId);
+        touchedMarket.add(offer.sectorId);
+      } else if (offer.buyerSocketId === sid) {
+        offer.buyerSocketId = null;
+        offer.buyerUsername = null;
+        offer.buyerSkin = null;
+        offer.buyerItems = [];
+        offer.buyerGold = 0;
+        offer.buyerBlue = 0;
+        offer.buyerLocked = false;
+        emitOfferSync(offer);
+        touchedMarket.add(offer.sectorId);
+      }
+    }
+
+    for (const s of touchedMarket) broadcastMarketSector(s);
+    for (const k of touchedPlaza) broadcastMiniGamePlaza(k);
+    if (touchedMarket.size > 0 || touchedPlaza.size > 0) broadcastRoomCounts();
+  }
+
+  function moveSmartBotTo(bot: SmartBotConfig, dest: SmartBotConfig['currentSector'], persist = true): { ok?: boolean; error?: string } {
+    const sid = smartBotSocketId(bot.id);
+    const prevLoc = smartBotRuntimeLoc.get(bot.id) || bot.currentSector;
+    if (prevLoc === dest && (marketTraders.has(sid) || miniGamePlazaPlayers.has(sid) || dest === 'offline')) {
+      return { ok: true };
+    }
+
+    // Remove from old location
+    const touchedMarket = new Set<MarketplaceSectorId>();
+    const touchedPlaza = new Set<MiniGameKind>();
+    const oldMt = marketTraders.get(sid);
+    if (oldMt) {
+      marketTraders.delete(sid);
+      touchedMarket.add(oldMt.sectorId);
+    }
+    const oldMp = miniGamePlazaPlayers.get(sid);
+    if (oldMp) {
+      miniGamePlazaPlayers.delete(sid);
+      touchedPlaza.add(oldMp.gameKind);
+    }
+
+    smartBotRuntimeLoc.set(bot.id, dest);
+    if (persist && store.upsertSmartBot) {
+      store.upsertSmartBot({ ...bot, currentSector: dest });
+    }
+
+    if (dest !== 'offline' && bot.enabled && store.getBotsConfig().smartFleetEnabled !== false) {
+      const botUser = store.ensureBotAccount(bot.username, bot.skin, 4200, 90);
+      ensureBotStarterStock(botUser.username, 3);
+      const fresh = store.userByUsername(botUser.username);
+      const plazaKind = smartSectorToPlazaKind(dest);
+      if (plazaKind) {
+        miniGamePlazaPlayers.set(sid, {
+          socketId: sid,
+          playerId: fresh?.playerId ?? botUser.playerId,
+          username: botUser.username,
+          rank: 'player',
+          skin: fresh?.skin || bot.skin,
+          equipped: fresh?.equipped || botUser.equipped,
+          dog: fresh?.dog?.equipped || 'none',
+          gameKind: plazaKind,
+          x: 160 + Math.round(Math.random() * 580),
+          y: 0,
+          vy: 0,
+          dir: Math.random() < 0.5 ? 1 : -1,
+          jumping: false,
+          flying: false,
+        });
+        touchedPlaza.add(plazaKind);
+      } else {
+        const secId = (MARKET_SECTORS.includes(dest as MarketplaceSectorId) ? dest : 'sector-a') as MarketplaceSectorId;
+        marketTraders.set(sid, {
+          socketId: sid,
+          playerId: fresh?.playerId ?? botUser.playerId,
+          username: botUser.username,
+          skin: fresh?.skin || bot.skin,
+          equipped: fresh?.equipped || botUser.equipped,
+          dog: fresh?.dog?.equipped || 'none',
+          rank: 'player',
+          level: fresh?.level || 4,
+          sectorId: secId,
+          hideInventory: false,
+        });
+        touchedMarket.add(secId);
+      }
+      logBot(
+        bot.id,
+        bot.username,
+        'marketplace',
+        dest === bot.homeSector ? 'online' : 'roaming',
+        'moved room',
+        smartSectorLabel(dest, MARKET_SECTOR_DISPLAY, MINIGAME_DISPLAY),
+        `Moved from ${smartSectorLabel(prevLoc, MARKET_SECTOR_DISPLAY, MINIGAME_DISPLAY)} → ${smartSectorLabel(dest, MARKET_SECTOR_DISPLAY, MINIGAME_DISPLAY)}`,
+      );
+    }
+
+    for (const s of touchedMarket) broadcastMarketSector(s);
+    for (const k of touchedPlaza) broadcastMiniGamePlaza(k);
+    if (touchedMarket.size > 0 || touchedPlaza.size > 0) broadcastRoomCounts();
+    return { ok: true };
+  }
+
+  function syncSmartBotsPresence() {
+    const cfg = store.getBotsConfig();
+    const fleetEnabled = cfg.smartFleetEnabled !== false;
+    const list = getSmartBotsList();
+    const activeIds = new Set(list.map(b => b.id));
+    const touchedMarket = new Set<MarketplaceSectorId>();
+    const touchedPlaza = new Set<MiniGameKind>();
+
+    // Cleanup deleted smart bots
+    for (const [sid, mt] of marketTraders.entries()) {
+      if (sid.startsWith('bot:smart:') && !activeIds.has(sid.slice('bot:smart:'.length))) {
+        marketTraders.delete(sid);
+        touchedMarket.add(mt.sectorId);
+      }
+    }
+    for (const [sid, mp] of miniGamePlazaPlayers.entries()) {
+      if (sid.startsWith('bot:smart:') && !activeIds.has(sid.slice('bot:smart:'.length))) {
+        miniGamePlazaPlayers.delete(sid);
+        touchedPlaza.add(mp.gameKind);
+      }
+    }
+
+    for (const bot of list) {
+      const sid = smartBotSocketId(bot.id);
+      if (!fleetEnabled || !bot.enabled || bot.currentSector === 'offline') {
+        if (marketTraders.has(sid) || miniGamePlazaPlayers.has(sid)) {
+          removeSmartBotPresence(bot.id);
+        }
+        continue;
+      }
+
+      const targetLoc = smartBotRuntimeLoc.get(bot.id) || bot.currentSector || bot.homeSector || 'sector-a';
+      smartBotRuntimeLoc.set(bot.id, targetLoc);
+      const botUser = store.ensureBotAccount(bot.username, bot.skin, 4200, 90);
+      ensureBotStarterStock(botUser.username, 3);
+      const fresh = store.userByUsername(botUser.username);
+      const plazaKind = smartSectorToPlazaKind(targetLoc);
+
+      if (plazaKind) {
+        const oldMt = marketTraders.get(sid);
+        if (oldMt) {
+          marketTraders.delete(sid);
+          touchedMarket.add(oldMt.sectorId);
+        }
+        const curMp = miniGamePlazaPlayers.get(sid);
+        if (!curMp || curMp.gameKind !== plazaKind || curMp.username !== botUser.username || curMp.skin !== (fresh?.skin || bot.skin)) {
+          if (curMp && curMp.gameKind !== plazaKind) touchedPlaza.add(curMp.gameKind);
+          miniGamePlazaPlayers.set(sid, {
+            socketId: sid,
+            playerId: fresh?.playerId ?? botUser.playerId,
+            username: botUser.username,
+            rank: 'player',
+            skin: fresh?.skin || bot.skin,
+            equipped: fresh?.equipped || botUser.equipped,
+            dog: fresh?.dog?.equipped || 'none',
+            gameKind: plazaKind,
+            x: curMp?.x ?? (180 + Math.round(Math.random() * 540)),
+            y: 0,
+            vy: 0,
+            dir: curMp?.dir ?? 1,
+            jumping: false,
+            flying: false,
+          });
+          touchedPlaza.add(plazaKind);
+        }
+      } else {
+        const secId = (MARKET_SECTORS.includes(targetLoc as MarketplaceSectorId) ? targetLoc : 'sector-a') as MarketplaceSectorId;
+        const oldMp = miniGamePlazaPlayers.get(sid);
+        if (oldMp) {
+          miniGamePlazaPlayers.delete(sid);
+          touchedPlaza.add(oldMp.gameKind);
+        }
+        const curMt = marketTraders.get(sid);
+        if (!curMt || curMt.sectorId !== secId || curMt.username !== botUser.username || curMt.skin !== (fresh?.skin || bot.skin)) {
+          if (curMt && curMt.sectorId !== secId) touchedMarket.add(curMt.sectorId);
+          marketTraders.set(sid, {
+            socketId: sid,
+            playerId: fresh?.playerId ?? botUser.playerId,
+            username: botUser.username,
+            skin: fresh?.skin || bot.skin,
+            equipped: fresh?.equipped || botUser.equipped,
+            dog: fresh?.dog?.equipped || 'none',
+            rank: 'player',
+            level: fresh?.level || 4,
+            sectorId: secId,
+            hideInventory: false,
+          });
+          touchedMarket.add(secId);
+        }
+      }
+    }
+
+    for (const s of touchedMarket) broadcastMarketSector(s);
+    for (const k of touchedPlaza) broadcastMiniGamePlaza(k);
+    if (touchedMarket.size > 0 || touchedPlaza.size > 0) broadcastRoomCounts();
+  }
+
+  function executeSmartBotAccept(offer: ServerMarketOfferLike, bot: SmartBotConfig): { ok?: boolean; error?: string } {
+    const cfg = store.getBotsConfig().market;
+    if (!offer.buyerSocketId || !offer.buyerUsername || !offer.buyerLocked) {
+      return { error: 'Buyer must lock their offer first.' };
+    }
+    const makerList = offer.makerItems && offer.makerItems.length > 0 ? offer.makerItems : [offer.makerItem];
+    const req = computeItemsGoldRequirement(makerList);
+    if (req.blocked.length > 0) {
+      offer.buyerLocked = false;
+      pushSmartOfferChat(offer, bot.username, `⛔ Sorry, Admin paused trading for: ${req.blocked.join(', ')}.`);
+      broadcastMarketSector(offer.sectorId);
+      return { error: 'Blocked by Admin rules.' };
+    }
+
+    const offerVal = computePlayerOfferValue(offer.buyerItems, offer.buyerGold, offer.buyerBlue);
+    const botOutExtraGold = offer.makerGold + offer.makerBlue * cfg.blueToGoldRate;
+    const personalityFactor = bot.personality === 'haggler' ? 1.04 : bot.personality === 'friendly' ? 0.94 : 1.0;
+    const totalNeeded = Math.max(1, Math.round((req.minRequired + botOutExtraGold) * personalityFactor));
+
+    if (offerVal.blockedItems.length > 0) {
+      offer.buyerLocked = false;
+      pushSmartOfferChat(offer, bot.username, `Can't take blocked items (${offerVal.blockedItems.join(', ')}), try gold or another item!`);
+      broadcastMarketSector(offer.sectorId);
+      return { error: 'Blocked items.' };
+    }
+
+    if (offerVal.totalGoldValue < totalNeeded) {
+      offer.buyerLocked = false;
+      const line =
+        bot.personality === 'haggler'
+          ? `Close, but I need around ${totalNeeded}🪙 value (yours is ${offerVal.totalGoldValue}🪙). Toss a bit more in!`
+          : `Hey! Looking for at least ${totalNeeded}🪙 value (currently ${offerVal.totalGoldValue}🪙). Add a little more & lock!`;
+      pushSmartOfferChat(offer, bot.username, line);
+      broadcastMarketSector(offer.sectorId);
+      return { error: 'Below min price.' };
+    }
+
+    const result = store.executeAtomicTrade(
+      {
+        username: offer.makerUsername,
+        items: makerList,
+        gold: offer.makerGold,
+        blue: offer.makerBlue,
+        locked: true,
+        accepted: true,
+      },
+      {
+        username: offer.buyerUsername,
+        items: offer.buyerItems,
+        gold: offer.buyerGold,
+        blue: offer.buyerBlue,
+        locked: true,
+        accepted: true,
+      },
+      'marketplace',
+      offer.sectorId,
+    );
+
+    if ('error' in result && result.error) {
+      offer.buyerLocked = false;
+      pushSmartOfferChat(offer, bot.username, `Oops, trade failed: ${result.error}`);
+      broadcastMarketSector(offer.sectorId);
+      return { error: result.error };
+    }
+
+    marketOffers.delete(offer.offerId);
+    if (result.userA) {
+      pushUpdatedUserToSockets(result.userA.username, result.userA);
+      syncUserIntoLiveWorld(result.userA.username);
+    }
+    if (result.userB) {
+      pushUpdatedUserToSockets(result.userB.username, result.userB);
+      syncUserIntoLiveWorld(result.userB.username);
+    }
+    if (!isBotSocketId(offer.buyerSocketId)) {
+      io.to(offer.buyerSocketId).emit('market:offer_completed', {
+        offerId: offer.offerId,
+        withUsername: offer.makerUsername,
+        itemName: offer.makerItem.name,
+      });
+    }
+    io.to(`spectate:${offer.offerId}`).emit('market:offer_completed', {
+      offerId: offer.offerId,
+      withUsername: `${offer.makerUsername} ↔ ${offer.buyerUsername}`,
+      itemName: offer.makerItem.name,
+    });
+    broadcastMarketSector(offer.sectorId);
+    logBot(
+      bot.id,
+      bot.username,
+      'marketplace',
+      'online',
+      'completed trade',
+      MARKET_SECTOR_DISPLAY[offer.sectorId],
+      `Traded ${makerList.map(i => i.name).join(', ')} with ${offer.buyerUsername}`,
+    );
+    return { ok: true };
+  }
+
+  function postSmartBotOffer(
+    bot: SmartBotConfig,
+    opts?: { sectorId?: MarketplaceSectorId; note?: string; manual?: boolean },
+  ): { ok?: boolean; offerId?: string; error?: string } {
+    if (!bot.enabled && !opts?.manual) return { error: `${bot.username} is disabled.` };
+    if (findActiveSmartBotOffer(bot)) return { error: `${bot.username} already has an active offer.` };
+
+    const loc = smartBotRuntimeLoc.get(bot.id) || bot.currentSector;
+    const targetSector: MarketplaceSectorId =
+      opts?.sectorId && MARKET_SECTORS.includes(opts.sectorId)
+        ? opts.sectorId
+        : MARKET_SECTORS.includes(loc as MarketplaceSectorId)
+          ? (loc as MarketplaceSectorId)
+          : bot.homeSector || 'sector-a';
+
+    if (loc !== targetSector) moveSmartBotTo(bot, targetSector, false);
+
+    const botUser = store.ensureBotAccount(bot.username, bot.skin, 4200, 90);
+    ensureBotStarterStock(botUser.username, 3);
+    const inv = store.getBotInventorySummary(botUser.username);
+    const allowedPool = inv.tradeable.filter(x => isItemAllowedForBot(x.kind, x.id).allowed);
+    if (allowedPool.length === 0) return { error: `${bot.username} has no tradeable items.` };
+
+    const chosen = pickRandom(allowedPool);
+    const offerGold = Math.random() < 0.22 && (store.userByUsername(botUser.username)?.gold ?? 0) > 250 ? 150 : 0;
+    const check = store.validateUserItemForOffer(botUser.username, [chosen], offerGold, 0);
+    if ('error' in check && check.error) return { error: check.error };
+
+    const req = computeItemsGoldRequirement([chosen]);
+    const note =
+      String(opts?.note || '').trim().slice(0, 72) ||
+      pickRandom([
+        `LF ~${req.minRequired}-${req.maxExpected}g or fair swaps`,
+        `Open to offers! (${chosen.name})`,
+        `Clean deal ~${req.minRequired}g+`,
+        bot.greetingText || 'Come offer!',
+      ]);
+
+    const offerId = `off_${crypto.randomBytes(5).toString('hex')}`;
+    const sid = smartBotSocketId(bot.id);
+    const offer: ServerMarketOfferLike = {
+      offerId,
+      sectorId: targetSector,
+      category: deriveOfferCategory(chosen, check.gold || 0, check.blue || 0),
+      note,
+      makerSocketId: sid,
+      makerUsername: botUser.username,
+      makerSkin: botUser.skin,
+      makerRank: 'player',
+      makerItem: chosen,
+      makerItems: [chosen],
+      makerGold: check.gold || 0,
+      makerBlue: check.blue || 0,
+      buyerSocketId: null,
+      buyerUsername: null,
+      buyerSkin: null,
+      buyerItems: [],
+      buyerGold: 0,
+      buyerBlue: 0,
+      buyerLocked: false,
+      chat: [
+        {
+          id: crypto.randomBytes(5).toString('hex'),
+          username: 'SYSTEM',
+          text: `${botUser.username} posted "${chosen.name}" for trade.`,
+          isSystem: true,
+          ts: Date.now(),
+        },
+        {
+          id: crypto.randomBytes(5).toString('hex'),
+          username: botUser.username,
+          text: bot.greetingText || `Trading ${chosen.name}, looking for ~${req.minRequired}🪙+!`,
+          ts: Date.now(),
+        },
+      ],
+      createdAt: Date.now(),
+    };
+    marketOffers.set(offerId, offer);
+    broadcastMarketSector(targetSector);
+    logBot(bot.id, bot.username, 'marketplace', 'in_offer', 'created offer', MARKET_SECTOR_DISPLAY[targetSector], `Listed "${chosen.name}" (${offer.category})`);
+    return { ok: true, offerId };
+  }
+
+  function makeSmartBotJoinOffer(bot: SmartBotConfig, offerId: string, manual = false): { ok?: boolean; error?: string } {
+    if (!bot.enabled && !manual) return { error: `${bot.username} is offline.` };
+    const offer = marketOffers.get(offerId);
+    if (!offer) return { error: 'Offer not found.' };
+    const sid = smartBotSocketId(bot.id);
+    if (offer.makerSocketId === sid || offer.makerUsername.toLowerCase() === bot.username.toLowerCase()) {
+      return { error: `${bot.username} owns this offer.` };
+    }
+    if (offer.buyerSocketId) {
+      return { error: `${offer.buyerUsername || 'Someone'} is already inside.` };
+    }
+    if (findActiveSmartBotOffer(bot) && !manual) {
+      return { error: `${bot.username} is busy in another offer.` };
+    }
+    if (smartBotRuntimeLoc.get(bot.id) !== offer.sectorId) {
+      if (!manual) return { error: 'Bot is in a different sector.' };
+      moveSmartBotTo(bot, offer.sectorId, false);
+    }
+
+    const makerList = offer.makerItems && offer.makerItems.length > 0 ? offer.makerItems : [offer.makerItem];
+    const req = computeItemsGoldRequirement(makerList);
+    if (req.blocked.length > 0) return { error: 'Blocked item/category.' };
+
+    const botUser = store.ensureBotAccount(bot.username, bot.skin, 4200, 90);
+    const botGoldAvail = store.userByUsername(botUser.username)?.gold ?? 0;
+    const pct = bot.personality === 'haggler' ? 0.35 : bot.personality === 'collector' ? 0.65 : 0.5;
+    const targetBid = Math.round(req.minRequired + (req.maxExpected - req.minRequired) * pct);
+    const bidGold = Math.max(0, Math.min(botGoldAvail, targetBid, req.maxExpected));
+
+    offer.buyerSocketId = sid;
+    offer.buyerUsername = botUser.username;
+    offer.buyerSkin = botUser.skin;
+    offer.buyerItems = [];
+    offer.buyerGold = bidGold;
+    offer.buyerBlue = 0;
+    offer.buyerLocked = bidGold > 0;
+    offer.chat.push({
+      id: crypto.randomBytes(5).toString('hex'),
+      username: 'SYSTEM',
+      text: `🤝 ${botUser.username} entered the offer.`,
+      isSystem: true,
+      ts: Date.now(),
+    });
+    offer.chat.push({
+      id: crypto.randomBytes(5).toString('hex'),
+      username: botUser.username,
+      text:
+        bidGold > 0
+          ? pickRandom([
+              `Hey! I can do ${bidGold}🪙 for ${makerList[0].name} 🙂`,
+              `Yo nice item! Offering ${bidGold}🪙 right now.`,
+              `${bot.greetingText || 'Hi!'} Would you take ${bidGold}🪙?`,
+            ])
+          : 'Just checking this offer out! Low on coins atm.',
+      ts: Date.now(),
+    });
+    if (offer.chat.length > 50) offer.chat.splice(0, offer.chat.length - 50);
+
+    emitOfferSync(offer);
+    broadcastMarketSector(offer.sectorId);
+    logBot(bot.id, bot.username, 'marketplace', 'in_offer', 'joined offer', MARKET_SECTOR_DISPLAY[offer.sectorId], `Entered ${offer.makerUsername}'s offer, bid ${bidGold}g`);
+    return { ok: true };
+  }
+
+  function leaveSmartBotOffer(bot: SmartBotConfig, offerId?: string): { ok?: boolean; error?: string } {
+    const offer = offerId ? marketOffers.get(offerId) : findActiveSmartBotOffer(bot);
+    if (!offer) return { error: `${bot.username} is not in any offer.` };
+    const sid = smartBotSocketId(bot.id);
+    if (offer.makerSocketId === sid) {
+      if (offer.buyerSocketId && !isBotSocketId(offer.buyerSocketId)) {
+        io.to(offer.buyerSocketId).emit('market:offer_kicked', { offerId: offer.offerId, reason: `${bot.username} closed the offer.` });
+      }
+      marketOffers.delete(offer.offerId);
+      broadcastMarketSector(offer.sectorId);
+      logBot(bot.id, bot.username, 'marketplace', 'online', 'closed offer', MARKET_SECTOR_DISPLAY[offer.sectorId], `Closed offer ${offer.offerId}`);
+      return { ok: true };
+    }
+    if (offer.buyerSocketId === sid) {
+      offer.buyerSocketId = null;
+      offer.buyerUsername = null;
+      offer.buyerSkin = null;
+      offer.buyerItems = [];
+      offer.buyerGold = 0;
+      offer.buyerBlue = 0;
+      offer.buyerLocked = false;
+      pushSmartOfferChat(offer, bot.username, `🚪 ${bot.username} left the offer.`, true);
+      broadcastMarketSector(offer.sectorId);
+      logBot(bot.id, bot.username, 'marketplace', 'online', 'left offer', MARKET_SECTOR_DISPLAY[offer.sectorId], `Left ${offer.makerUsername}'s offer`);
+      return { ok: true };
+    }
+    return { error: `${bot.username} is not in that offer.` };
+  }
+
   // Hooks called by server.ts for Marketplace events
   function onMarketOfferCreated(offerId: string) {
-    const cfg = store.getBotsConfig().market;
-    if (!cfg.enabled || !cfg.autoRespondOffers) return;
     const offer = marketOffers.get(offerId);
     if (!offer || isBotSocketId(offer.makerSocketId)) return;
-    if (!cfg.sectors.includes(offer.sectorId)) return;
-    if (findActiveMarketBotOffer()) return;
 
-    scheduleTask(`market:autojoin:${offerId}`, 1600, () => {
+    const cfg = store.getBotsConfig().market;
+    // Main MarketBot gets first consideration only if enabled & autoRespondOffers & idle
+    if (cfg.enabled && cfg.autoRespondOffers && cfg.sectors.includes(offer.sectorId) && !findActiveMarketBotOffer()) {
+      scheduleTask(`market:autojoin:${offerId}`, 1600, () => {
+        const fresh = marketOffers.get(offerId);
+        if (!fresh || fresh.buyerSocketId || findActiveMarketBotOffer()) return;
+        makeMarketBotJoinOffer(offerId, false);
+      });
+      return;
+    }
+
+    // Smart Fleet: only SOME offers get joined (human-like selectivity!)
+    if (store.getBotsConfig().smartFleetEnabled === false) return;
+    const now = Date.now();
+    const candidates = getSmartBotsList().filter(b => {
+      if (!b.enabled || !b.canJoinOffers) return false;
+      const loc = smartBotRuntimeLoc.get(b.id) || b.currentSector;
+      if (loc !== offer.sectorId) return false;
+      if (findActiveSmartBotOffer(b)) return false;
+      if ((smartBotActionCooldown.get(b.id) || 0) > now) return false;
+      return true;
+    });
+    if (candidates.length === 0) return;
+
+    const chosen = pickRandom(candidates);
+    const roll = Math.random() * 100;
+    const joinChance = Math.max(0, Math.min(100, Number(chosen.offerJoinChance) || 20));
+    if (roll > joinChance) return; // Intentionally skips offer so bots don't jump on everything!
+
+    smartBotActionCooldown.set(chosen.id, now + 18_000 + Math.round(Math.random() * 18_000));
+    const delayMs = 2400 + Math.round(Math.random() * 5200);
+    scheduleTask(`smart:autojoin:${offerId}`, delayMs, () => {
       const fresh = marketOffers.get(offerId);
-      if (!fresh || fresh.buyerSocketId || findActiveMarketBotOffer()) return;
-      makeMarketBotJoinOffer(offerId, false);
+      if (!fresh || fresh.buyerSocketId || findActiveSmartBotOffer(chosen)) return;
+      makeSmartBotJoinOffer(chosen, offerId, false);
     });
   }
 
   function onMarketOfferUpdated(offerId: string) {
     const offer = marketOffers.get(offerId);
     if (!offer) return;
-    const cfg = store.getBotsConfig().market;
-    if (isBotSocketId(offer.makerSocketId)) {
+
+    const smartMaker = getSmartBotBySocketId(offer.makerSocketId);
+    if (smartMaker) {
+      if (offer.buyerUsername && offer.buyerLocked) {
+        scheduleTask(`smart:eval:${offerId}`, 1100 + Math.round(Math.random() * 900), () => {
+          const cur = marketOffers.get(offerId);
+          if (!cur || !cur.buyerLocked) return;
+          executeSmartBotAccept(cur, smartMaker);
+        });
+      } else if (offer.buyerUsername && offer.chat.length <= 3) {
+        const makerList = offer.makerItems && offer.makerItems.length > 0 ? offer.makerItems : [offer.makerItem];
+        const req = computeItemsGoldRequirement(makerList);
+        scheduleTask(`smart:greet:${offerId}`, 900, () => {
+          const cur = marketOffers.get(offerId);
+          if (!cur || !cur.buyerUsername) return;
+          pushSmartOfferChat(cur, smartMaker.username, `Hey ${cur.buyerUsername}! Hoping for around ${req.minRequired}–${req.maxExpected}🪙 value.`);
+        });
+      }
+      return;
+    }
+
+    if (offer.makerSocketId.startsWith('bot:market:')) {
       if (offer.buyerUsername && offer.buyerLocked) {
         scheduleTask(`market:eval:${offerId}`, 800, () => {
           const cur = marketOffers.get(offerId);
@@ -843,32 +1530,84 @@ export function createBotsEngine(deps: BotsEngineDeps) {
         });
       }
     }
-    // If bot is buyer and trade just got updated or buyer locked
-    void cfg;
   }
 
   function onMarketSectorChat(sectorId: MarketplaceSectorId, senderName: string, text: string) {
     const cfg = store.getBotsConfig().market;
-    if (!cfg.enabled || !cfg.sectors.includes(sectorId)) return;
-    if (senderName.toLowerCase() === cfg.botUsername.toLowerCase()) return;
+    const senderLow = senderName.toLowerCase();
+    const isAnyBotSender =
+      senderLow === cfg.botUsername.toLowerCase() ||
+      getSmartBotsList().some(b => b.username.toLowerCase() === senderLow);
+    if (isAnyBotSender) return;
 
     const low = text.toLowerCase();
     const botLow = cfg.botUsername.toLowerCase();
-    const mentioned = low.includes(botLow) || low.includes('bot') || low.includes('trade') || low.includes('buy') || low.includes('sell') || low.includes('цена') || low.includes('бот');
-    if (!mentioned) return;
-
     const now = Date.now();
-    const last = marketSectorChatCooldown.get(sectorId) || 0;
-    if (now - last < 5000) return;
-    marketSectorChatCooldown.set(sectorId, now);
 
-    scheduleTask(`market:chat:${sectorId}`, 900, () => {
-      if (low.includes('price') || low.includes('цена') || low.includes('how much') || low.includes('колко')) {
-        pushSectorChat(sectorId, `📊 @${senderName} Post an offer or enter mine — I price items fairly within Admin category bounds!`);
-      } else if (low.includes('hi') || low.includes('hello') || low.includes('zdr') || low.includes('здравей')) {
-        pushSectorChat(sectorId, `👋 @${senderName} ${cfg.greetingText}`);
+    // Check if a specific smart bot was mentioned
+    const mentionedSmart = getSmartBotsList().find(
+      b =>
+        b.enabled &&
+        b.canChat &&
+        (smartBotRuntimeLoc.get(b.id) || b.currentSector) === sectorId &&
+        low.includes(b.username.toLowerCase()),
+    );
+    if (mentionedSmart && (smartBotChatCooldown.get(mentionedSmart.id) || 0) < now) {
+      smartBotChatCooldown.set(mentionedSmart.id, now + 6000);
+      scheduleTask(`smart:chat:${mentionedSmart.id}`, 1100 + Math.round(Math.random() * 1400), () => {
+        if (low.includes('hi') || low.includes('hello') || low.includes('hey') || low.includes('zdr') || low.includes('здравей')) {
+          pushSmartSectorChat(mentionedSmart, sectorId, `Hey @${senderName}! ${mentionedSmart.greetingText || 'How are your trades going?'}`);
+        } else if (low.includes('price') || low.includes('цена') || low.includes('how much') || low.includes('колко')) {
+          pushSmartSectorChat(mentionedSmart, sectorId, `@${senderName} Send an offer anytime and we can work out a fair price!`);
+        } else {
+          pushSmartSectorChat(mentionedSmart, sectorId, `@${senderName} ${pickRandom(SMART_SECTOR_CHAT_LINES[mentionedSmart.personality])}`);
+        }
+      });
+      return;
+    }
+
+    // Main MarketBot mention handling
+    const mentionedMain = low.includes(botLow) || low.includes('bot') || low.includes('бот');
+    if (cfg.enabled && cfg.sectors.includes(sectorId) && mentionedMain) {
+      const last = marketSectorChatCooldown.get(sectorId) || 0;
+      if (now - last >= 5000) {
+        marketSectorChatCooldown.set(sectorId, now);
+        scheduleTask(`market:chat:${sectorId}`, 900, () => {
+          pushSectorChat(sectorId, `🤝 @${senderName} Ready to trade in ${MARKET_SECTOR_DISPLAY[sectorId]}! Open an offer or join mine.`);
+        });
+      }
+      return;
+    }
+
+    // Natural chance for ONE smart bot in the sector to reply to casual chat
+    if (store.getBotsConfig().smartFleetEnabled === false) return;
+    const lastGlobal = marketSectorChatCooldown.get(sectorId) || 0;
+    if (now - lastGlobal < 7500) return;
+
+    const smartCandidates = getSmartBotsList().filter(
+      b =>
+        b.enabled &&
+        b.canChat &&
+        (smartBotRuntimeLoc.get(b.id) || b.currentSector) === sectorId &&
+        (smartBotChatCooldown.get(b.id) || 0) < now,
+    );
+    if (smartCandidates.length === 0) return;
+
+    const responder = pickRandom(smartCandidates);
+    const triggerWords = ['hi', 'hello', 'hey', 'zdr', 'здравей', 'trade', 'buy', 'sell', 'offer', 'цена', 'купувам', 'продавам', 'anyone', 'anybody'];
+    const isConversational = triggerWords.some(w => low.includes(w));
+    const chance = isConversational ? Math.min(85, responder.chatChance + 25) : responder.chatChance * 0.45;
+    if (Math.random() * 100 > chance) return;
+
+    marketSectorChatCooldown.set(sectorId, now);
+    smartBotChatCooldown.set(responder.id, now + 15_000);
+    scheduleTask(`smart:reply:${sectorId}`, 1300 + Math.round(Math.random() * 2000), () => {
+      if (low.includes('hi') || low.includes('hello') || low.includes('hey') || low.includes('zdr') || low.includes('здравей')) {
+        pushSmartSectorChat(responder, sectorId, `Yo @${senderName}! Welcome to ${MARKET_SECTOR_DISPLAY[sectorId]}!`);
+      } else if (low.includes('buy') || low.includes('sell') || low.includes('trade') || low.includes('купувам') || low.includes('продавам')) {
+        pushSmartSectorChat(responder, sectorId, `@${senderName} Toss an offer up — I might grab it if the price is clean.`);
       } else {
-        pushSectorChat(sectorId, `🤝 @${senderName} Ready to trade in ${MARKET_SECTOR_DISPLAY[sectorId]}! Open an offer or join mine.`);
+        pushSmartSectorChat(responder, sectorId, `@${senderName} ${pickRandom(SMART_SECTOR_CHAT_LINES[responder.personality])}`);
       }
     });
   }
@@ -876,15 +1615,62 @@ export function createBotsEngine(deps: BotsEngineDeps) {
   function onMarketOfferChat(offerId: string, senderName: string, text: string) {
     const offer = marketOffers.get(offerId);
     if (!offer) return;
-    const cfg = store.getBotsConfig().market;
-    if (senderName.toLowerCase() === cfg.botUsername.toLowerCase()) return;
-    if (!isBotSocketId(offer.makerSocketId) && !isBotSocketId(offer.buyerSocketId)) return;
-
+    const senderLow = senderName.toLowerCase();
     const low = text.toLowerCase();
+
+    const smartMaker = getSmartBotBySocketId(offer.makerSocketId);
+    const smartBuyer = getSmartBotBySocketId(offer.buyerSocketId);
+    if (smartMaker && senderLow !== smartMaker.username.toLowerCase()) {
+      scheduleTask(`smart:offerchat:${offerId}`, 1000 + Math.round(Math.random() * 900), () => {
+        const cur = marketOffers.get(offerId);
+        if (!cur) return;
+        const makerList = cur.makerItems && cur.makerItems.length > 0 ? cur.makerItems : [cur.makerItem];
+        const req = computeItemsGoldRequirement(makerList);
+        if (low.includes('price') || low.includes('how much') || low.includes('колко') || low.includes('цена')) {
+          pushSmartOfferChat(cur, smartMaker.username, `I'd do around ${req.minRequired}–${req.maxExpected}🪙 value for ${makerList[0].name}.`);
+        } else if (low.includes('hi') || low.includes('hello') || low.includes('zdr')) {
+          pushSmartOfferChat(cur, smartMaker.username, `Hey! ${smartMaker.greetingText || 'Feel free to offer & lock when ready.'}`);
+        } else {
+          pushSmartOfferChat(cur, smartMaker.username, `Sounds good, hit Lock when you want me to check it (aim ~${req.minRequired}🪙+).`);
+        }
+      });
+      return;
+    }
+
+    if (smartBuyer && senderLow !== smartBuyer.username.toLowerCase()) {
+      scheduleTask(`smart:offerchat:${offerId}`, 1100 + Math.round(Math.random() * 900), () => {
+        const cur = marketOffers.get(offerId);
+        if (!cur) return;
+        const makerList = cur.makerItems && cur.makerItems.length > 0 ? cur.makerItems : [cur.makerItem];
+        const req = computeItemsGoldRequirement(makerList);
+        const botGoldAvail = store.userByUsername(smartBuyer.username)?.gold ?? 0;
+        const maxPossible = Math.min(botGoldAvail, req.maxExpected);
+
+        if (low.includes('more') || low.includes('add') || low.includes('up') || low.includes('higher') || low.includes('още')) {
+          if (cur.buyerGold < maxPossible) {
+            const bumped = Math.min(maxPossible, Math.max(cur.buyerGold + 15, Math.round(cur.buyerGold * 1.12)));
+            cur.buyerGold = bumped;
+            cur.buyerLocked = bumped > 0;
+            pushSmartOfferChat(cur, smartBuyer.username, `Alright, bumped it to ${bumped}🪙! Deal?`);
+            broadcastMarketSector(cur.sectorId);
+          } else {
+            pushSmartOfferChat(cur, smartBuyer.username, `${cur.buyerGold}🪙 is my top offer for this one tbh.`);
+          }
+        } else {
+          pushSmartOfferChat(cur, smartBuyer.username, `Offering ${cur.buyerGold}🪙 — let me know if you want to take it!`);
+        }
+      });
+      return;
+    }
+
+    const cfg = store.getBotsConfig().market;
+    if (senderLow === cfg.botUsername.toLowerCase()) return;
+    if (!offer.makerSocketId.startsWith('bot:market:') && !offer.buyerSocketId?.startsWith('bot:market:')) return;
+
     scheduleTask(`market:offerchat:${offerId}`, 750, () => {
       const cur = marketOffers.get(offerId);
       if (!cur) return;
-      if (isBotSocketId(cur.makerSocketId)) {
+      if (cur.makerSocketId.startsWith('bot:market:')) {
         const makerList = cur.makerItems && cur.makerItems.length > 0 ? cur.makerItems : [cur.makerItem];
         const req = computeItemsGoldRequirement(makerList);
         if (low.includes('price') || low.includes('how much') || low.includes('колко') || low.includes('цена')) {
@@ -894,7 +1680,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
         } else {
           pushOfferChat(cur, `🤝 Minimum is ${req.minRequired}🪙. Lock your proposal when ready to trade!`);
         }
-      } else if (isBotSocketId(cur.buyerSocketId)) {
+      } else if (cur.buyerSocketId?.startsWith('bot:market:')) {
         const makerList = cur.makerItems && cur.makerItems.length > 0 ? cur.makerItems : [cur.makerItem];
         const req = computeItemsGoldRequirement(makerList);
         const botGoldAvail = store.userByUsername(cfg.botUsername)?.gold ?? 0;
@@ -2493,6 +3279,32 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       });
     }
 
+    // 3. Smart Bot Fleet (10+ human-like roaming bots)
+    const fleetEnabled = cfg.smartFleetEnabled !== false;
+    for (const sb of getSmartBotsList()) {
+      const inv = store.getBotInventorySummary(sb.username);
+      const actOffer = findActiveSmartBotOffer(sb);
+      const curLoc = smartBotRuntimeLoc.get(sb.id) || sb.currentSector || sb.homeSector || 'sector-a';
+      const isOnline = fleetEnabled && sb.enabled && curLoc !== 'offline';
+      const isRoaming = isOnline && curLoc !== sb.homeSector;
+      out.push({
+        botId: sb.id,
+        name: sb.username,
+        kind: 'smart',
+        status: !isOnline ? 'offline' : actOffer ? 'in_offer' : isRoaming ? 'roaming' : 'online',
+        location: isOnline ? smartSectorLabel(curLoc, MARKET_SECTOR_DISPLAY, MINIGAME_DISPLAY) : 'Offline',
+        gold: inv.gold,
+        blue: inv.blue,
+        itemCount: inv.itemCount,
+        inventory: inv.inventory,
+        activeOfferId: actOffer?.offerId || null,
+        personality: sb.personality,
+        enabled: sb.enabled,
+        homeSector: sb.homeSector,
+        currentSector: curLoc,
+      });
+    }
+
     return out;
   }
 
@@ -2520,13 +3332,15 @@ export function createBotsEngine(deps: BotsEngineDeps) {
   function start() {
     syncMarketBotPresence();
     syncMiniGameBotsPresence();
+    syncSmartBotsPresence();
 
     if (mainLoopTimer) clearInterval(mainLoopTimer);
     mainLoopTimer = setInterval(() => {
       syncMarketBotPresence();
       syncMiniGameBotsPresence();
+      syncSmartBotsPresence();
 
-      // Gentle plaza patrol animation for active MiniGames bots
+      // Gentle plaza patrol animation for active MiniGames & plaza-roaming Smart bots
       for (const kind of MINIGAME_KINDS) {
         const sid = miniGameBotSocketId(kind);
         const mp = miniGamePlazaPlayers.get(sid);
@@ -2539,13 +3353,84 @@ export function createBotsEngine(deps: BotsEngineDeps) {
         }
       }
 
+      for (const [sid, mp] of miniGamePlazaPlayers.entries()) {
+        if (sid.startsWith('bot:smart:') && Math.random() < 0.5) {
+          const delta = Math.round((Math.random() - 0.5) * 110);
+          mp.dir = delta < 0 ? -1 : 1;
+          mp.x = Math.max(80, Math.min(820, mp.x + delta));
+          miniGamePlazaPlayers.set(sid, mp);
+          broadcastMiniGamePlaza(mp.gameKind);
+        }
+      }
+
       // Optional Auto-Post Offer by MarketBot
-      const mCfg = store.getBotsConfig().market;
+      const allCfg = store.getBotsConfig();
+      const mCfg = allCfg.market;
       const now = Date.now();
       if (mCfg.enabled && mCfg.autoPostOffers && !findActiveMarketBotOffer() && now - lastAutoPostAt > 25000) {
         lastAutoPostAt = now;
         const sectorId = mCfg.sectors[Math.floor(Math.random() * mCfg.sectors.length)] || 'sector-a';
         postMarketBotOffer({ sectorId });
+      }
+
+      // Autonomous Smart Fleet behavior (subtle, human-like pacing)
+      if (allCfg.smartFleetEnabled !== false) {
+        const fleet = getSmartBotsList().filter(b => b.enabled);
+        const targetA = Math.max(0, Math.min(30, Number(allCfg.smartMarketTargetA ?? 10)));
+        const countInA = fleet.filter(b => (smartBotRuntimeLoc.get(b.id) || b.currentSector) === 'sector-a').length;
+
+        // 1. Occasionally roam to other servers (especially where real players are!) or return home
+        if (fleet.length > 0 && Math.random() < 0.14) {
+          const candidate = pickRandom(fleet);
+          const curLoc = smartBotRuntimeLoc.get(candidate.id) || candidate.currentSector;
+          if (candidate.canRoam && !findActiveSmartBotOffer(candidate) && (smartBotRoamCooldown.get(candidate.id) || 0) < now) {
+            if (curLoc !== candidate.homeSector) {
+              // Return home if sector-a is below target or after roaming awhile
+              if (countInA < targetA || Math.random() < 0.55) {
+                moveSmartBotTo(candidate, candidate.homeSector, false);
+                smartBotRoamCooldown.set(candidate.id, now + 55_000);
+              }
+            } else if (countInA > Math.max(3, targetA - 2) && Math.random() * 100 < candidate.roamChance) {
+              // Prefer destinations where real human players are hanging out
+              const populated: Array<SmartBotConfig['currentSector']> = [];
+              for (const mt of marketTraders.values()) {
+                if (!isBotSocketId(mt.socketId) && mt.sectorId !== 'sector-a') populated.push(mt.sectorId);
+              }
+              for (const mp of miniGamePlazaPlayers.values()) {
+                if (!isBotSocketId(mp.socketId)) {
+                  const key = `plaza-${mp.gameKind}` as SmartBotConfig['currentSector'];
+                  if (SMART_ROAM_DESTINATIONS.includes(key)) populated.push(key);
+                }
+              }
+              const dest = populated.length > 0 && Math.random() < 0.7 ? pickRandom(populated) : pickRandom(SMART_ROAM_DESTINATIONS);
+              moveSmartBotTo(candidate, dest, false);
+              smartBotRoamCooldown.set(candidate.id, now + 45_000 + Math.round(Math.random() * 45_000));
+            }
+          }
+        }
+
+        // 2. Low-rate autonomous offer posting (keeps Marketplace alive without flooding)
+        const sectorABots = fleet.filter(b => b.canPostOffers && (smartBotRuntimeLoc.get(b.id) || b.currentSector) === 'sector-a' && !findActiveSmartBotOffer(b));
+        const activeSmartOffers = [...marketOffers.values()].filter(o => o.makerSocketId.startsWith('bot:smart:')).length;
+        if (sectorABots.length > 0 && activeSmartOffers < 5 && Math.random() < 0.08) {
+          const poster = pickRandom(sectorABots);
+          if ((smartBotActionCooldown.get(poster.id) || 0) < now && Math.random() * 100 < poster.postOfferChance + 15) {
+            smartBotActionCooldown.set(poster.id, now + 40_000);
+            postSmartBotOffer(poster, { sectorId: 'sector-a' });
+          }
+        }
+
+        // 3. Occasional organic sector chat
+        const chatters = fleet.filter(b => b.canChat && MARKET_SECTORS.includes((smartBotRuntimeLoc.get(b.id) || b.currentSector) as MarketplaceSectorId));
+        if (chatters.length > 0 && now - lastSmartGlobalChatAt > 38_000 && Math.random() < 0.16) {
+          const speaker = pickRandom(chatters);
+          if ((smartBotChatCooldown.get(speaker.id) || 0) < now && Math.random() * 100 < speaker.chatChance + 20) {
+            lastSmartGlobalChatAt = now;
+            smartBotChatCooldown.set(speaker.id, now + 50_000);
+            const sec = (smartBotRuntimeLoc.get(speaker.id) || speaker.currentSector) as MarketplaceSectorId;
+            pushSmartSectorChat(speaker, sec, pickRandom(SMART_SECTOR_CHAT_LINES[speaker.personality]));
+          }
+        }
       }
     }, 3500);
   }
@@ -2554,9 +3439,11 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     start,
     getAdminBotsPayload,
     emitAdminState,
+    removeSmartBotPresence,
     syncAllPresence: () => {
       syncMarketBotPresence();
       syncMiniGameBotsPresence();
+      syncSmartBotsPresence();
       emitAdminState();
     },
     onMarketOfferCreated,
@@ -2669,6 +3556,100 @@ export function createBotsEngine(deps: BotsEngineDeps) {
         return { error: 'Unknown minigame bot command.' };
       }
       return { error: 'Invalid command scope.' };
+    },
+    executeSmartFleetCommand: (cmd: {
+      action: string;
+      botId?: string;
+      sectorId?: SmartBotConfig['currentSector'];
+      offerId?: string;
+      text?: string;
+      note?: string;
+    }) => {
+      const fleet = getSmartBotsList();
+      if (cmd.action === 'bring_all_a') {
+        for (const b of fleet) {
+          if (b.enabled) moveSmartBotTo(b, 'sector-a', true);
+        }
+        emitAdminState();
+        return { ok: true };
+      }
+      if (cmd.action === 'random_roam') {
+        for (const b of fleet) {
+          if (b.enabled && b.canRoam && !findActiveSmartBotOffer(b)) {
+            const dest = Math.random() < 0.6 ? 'sector-a' : pickRandom(SMART_ROAM_DESTINATIONS);
+            moveSmartBotTo(b, dest, false);
+          }
+        }
+        emitAdminState();
+        return { ok: true };
+      }
+
+      const bot = fleet.find(b => b.id === cmd.botId);
+      if (!bot) return { error: 'Smart bot not found.' };
+
+      if (cmd.action === 'toggle_enabled') {
+        const nextEnabled = !bot.enabled;
+        if (store.upsertSmartBot) {
+          store.upsertSmartBot({ ...bot, enabled: nextEnabled });
+        }
+        if (!nextEnabled) removeSmartBotPresence(bot.id);
+        else syncSmartBotsPresence();
+        emitAdminState();
+        return { ok: true };
+      }
+      if (cmd.action === 'move_sector') {
+        const dest = cmd.sectorId || 'sector-a';
+        const res = moveSmartBotTo(bot, dest, true);
+        emitAdminState();
+        return res;
+      }
+      if (cmd.action === 'post_offer') {
+        const sec = MARKET_SECTORS.includes(cmd.sectorId as MarketplaceSectorId)
+          ? (cmd.sectorId as MarketplaceSectorId)
+          : undefined;
+        const res = postSmartBotOffer(bot, { sectorId: sec, note: cmd.note, manual: true });
+        emitAdminState();
+        return res;
+      }
+      if (cmd.action === 'enter_offer') {
+        const targetOfferId =
+          String(cmd.offerId || '').trim() ||
+          [...marketOffers.values()].find(o => !o.buyerSocketId && !isBotSocketId(o.makerSocketId))?.offerId;
+        if (!targetOfferId) return { error: 'No open player offer found.' };
+        const res = makeSmartBotJoinOffer(bot, targetOfferId, true);
+        emitAdminState();
+        return res;
+      }
+      if (cmd.action === 'leave_offer') {
+        const res = leaveSmartBotOffer(bot, cmd.offerId);
+        emitAdminState();
+        return res;
+      }
+      if (cmd.action === 'accept_offer') {
+        const offer = cmd.offerId ? marketOffers.get(cmd.offerId) : findActiveSmartBotOffer(bot);
+        if (!offer || offer.makerSocketId !== smartBotSocketId(bot.id)) {
+          return { error: `${bot.username} is not the maker of an active offer.` };
+        }
+        const res = executeSmartBotAccept(offer, bot);
+        emitAdminState();
+        return res;
+      }
+      if (cmd.action === 'send_chat') {
+        const clean = String(cmd.text || '').trim();
+        if (!clean) return { error: 'Chat text required.' };
+        if (cmd.offerId) {
+          const offer = marketOffers.get(cmd.offerId);
+          if (!offer) return { error: 'Offer not found.' };
+          pushSmartOfferChat(offer, bot.username, clean);
+        } else {
+          const loc = smartBotRuntimeLoc.get(bot.id) || bot.currentSector;
+          const sec = (MARKET_SECTORS.includes(loc as MarketplaceSectorId) ? loc : bot.homeSector || 'sector-a') as MarketplaceSectorId;
+          pushSmartSectorChat(bot, sec, clean);
+        }
+        emitAdminState();
+        return { ok: true };
+      }
+      return { error: 'Unknown smart fleet command.' };
     },
   };
 }

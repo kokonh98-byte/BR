@@ -2962,7 +2962,7 @@ app.post('/api/admin/bots/minigames/config', requireAdmin, requireAdminPerm('tab
   res.json(botsEngine.getAdminBotsPayload());
 });
 
-app.post('/api/admin/bots/inventory', requireAdmin, requireAnyAdminPerm(['tab_market_bot', 'tab_minigame_bots']), async (req, res) => {
+app.post('/api/admin/bots/inventory', requireAdmin, requireAnyAdminPerm(['tab_bot_monitor', 'tab_market_bot', 'tab_minigame_bots']), async (req, res) => {
   const username = String(req.body?.username || '').trim();
   const action = String(req.body?.action || '').trim();
   const target = store.userByUsername(username);
@@ -4953,6 +4953,10 @@ function removeFromRaceLobby(socketId: string) {
     }
   }
 
+  if (lobby.players.size > 0 && [...lobby.players.values()].every(x => isBotSocketId(x.id))) {
+    lobby.players.clear();
+  }
+
   if (lobby.players.size === 0) {
     lobby.phase = 'lobby';
     lobby.round = 1;
@@ -5457,6 +5461,50 @@ function startRaceCountdown(lobbyId: RaceLobbyId) {
     if (lobby.phase !== 'countdown') return;
     lobby.phase = 'running';
     broadcastRaceState(lobbyId);
+    // Simulate any Smart Bot runners seated in this race lobby
+    const botRunners = [...lobby.players.values()].filter(p => isBotSocketId(p.id));
+    if (botRunners.length > 0) {
+      const botEndTimes = new Map<string, number>();
+      const startAt = Date.now();
+      for (const b of botRunners) {
+        botEndTimes.set(b.id, startAt + 11_000 + Math.round(Math.random() * 16_000));
+      }
+      const simTimer = setInterval(() => {
+        const cur = raceLobbies.get(lobbyId);
+        if (!cur || cur.phase !== 'running') {
+          clearInterval(simTimer);
+          return;
+        }
+        const nowTs = Date.now();
+        let anyBotAlive = false;
+        let changed = false;
+        for (const b of botRunners) {
+          const p = cur.players.get(b.id);
+          if (!p || !p.alive) continue;
+          anyBotAlive = true;
+          changed = true;
+          p.score = Math.round(((nowTs - startAt) / 1000) * (13 + Math.random() * 3));
+          p.frame = (p.frame + 1) % 60;
+          if (Math.random() < 0.14) {
+            p.y = -48;
+            p.vy = -6;
+          } else {
+            p.y = 0;
+            p.vy = 0;
+          }
+          if (nowTs >= (botEndTimes.get(b.id) || 0)) {
+            p.alive = false;
+          }
+        }
+        if (changed) {
+          io.to(`race:${lobbyId}`).emit('race:positions', [...cur.players.values()]);
+          checkAndFinalizeRaceRound(lobbyId);
+        }
+        if (!anyBotAlive) {
+          clearInterval(simTimer);
+        }
+      }, 280);
+    }
     checkAndFinalizeRaceRound(lobbyId);
   }, 2850);
 }
@@ -6930,8 +6978,11 @@ io.on('connection', socket => {
       return;
     }
 
+    const smartBotTarget = (store.getBotsConfig().smartBots || []).find(
+      b => b.enabled && b.username.toLowerCase() === targetUser.username.toLowerCase(),
+    );
     const targetSockets = findSocketsByUsername(targetUser.username);
-    if (targetSockets.length === 0) {
+    if (targetSockets.length === 0 && !smartBotTarget) {
       socket.emit('race:error', { message: `${targetUser.username} is currently offline.` });
       return;
     }
@@ -6982,6 +7033,53 @@ io.on('connection', socket => {
     if (!lobby.invitedUsernames) lobby.invitedUsernames = new Set([uname.toLowerCase()]);
     lobby.invitedUsernames.add(targetUser.username.toLowerCase());
     pushRaceSystemChat(roomId, `📩 ${uname} invited ${targetUser.username} to the private race.`);
+
+    if (smartBotTarget) {
+      const botSid = `bot:smart:${smartBotTarget.id}`;
+      const botAcc = store.ensureBotAccount(smartBotTarget.username, smartBotTarget.skin, 4200, 90);
+      lobby.players.set(botSid, {
+        id: botSid,
+        username: botAcc.username,
+        playerId: botAcc.playerId,
+        rank: 'player',
+        skin: botAcc.skin,
+        equipped: botAcc.equipped,
+        dog: botAcc.dog?.equipped || 'none',
+        ready: true,
+        alive: true,
+        score: 0,
+        roundScores: [],
+        totalScore: 0,
+        roundPlacements: [],
+        roundPoints: [],
+        totalPoints: 0,
+        y: 0,
+        vy: 0,
+        frame: 0,
+        flipAngle: 0,
+        pxOffset: 0,
+        sliding: false,
+      });
+      lobby.chat.push({
+        id: crypto.randomBytes(6).toString('hex'),
+        username: botAcc.username,
+        rank: 'player',
+        text: `Hey ${uname}! I'm in & ready — let's race! 🔥`,
+        ts: Date.now(),
+      });
+      store.addBotLog({
+        botId: smartBotTarget.id,
+        botName: smartBotTarget.username,
+        botType: 'marketplace',
+        status: 'playing',
+        action: 'accepted race',
+        location: 'Private Race Lobby',
+        details: `Accepted 1v1 race invite from ${uname} in ${roomId}`,
+      });
+      broadcastRaceState(roomId);
+      socket.emit('race:invite_accepted', { byUsername: smartBotTarget.username, roomId });
+      return;
+    }
 
     const inviteId = crypto.randomBytes(6).toString('hex');
     for (const tSid of targetSockets) {
@@ -7482,13 +7580,21 @@ io.on('connection', socket => {
     if (botInvite.handled) {
       if (botInvite.error) {
         socket.emit('minigame:error', { message: botInvite.error });
-      } else if (botInvite.message) {
-        socket.emit('minigame:public_chat', {
-          id: crypto.randomBytes(5).toString('hex'),
-          username: 'SYSTEM',
-          text: botInvite.message,
-          isSystem: true,
-          ts: Date.now(),
+      } else {
+        if (botInvite.message) {
+          socket.emit('minigame:public_chat', {
+            id: crypto.randomBytes(5).toString('hex'),
+            username: 'SYSTEM',
+            text: botInvite.message,
+            isSystem: true,
+            ts: Date.now(),
+          });
+        }
+        // Auto-enter the inviter into the mini-game room & bot's table!
+        socket.emit('minigame:invite_accepted', {
+          byUsername: targetName,
+          gameKind,
+          tableId: botInvite.tableId,
         });
       }
       return;
@@ -7781,6 +7887,7 @@ io.on('connection', socket => {
       isAdmin: msg.isAdmin,
     });
     io.to(`minigame:room:${gameKind}`).emit('minigame:public_chat', msg);
+    botsEngine.onMiniGameRoomChat(gameKind, msg.username, msg.text);
   });
 
   socket.on('minigame:table_chat', (payload: { tableId?: string; text?: string }) => {

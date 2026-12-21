@@ -123,6 +123,7 @@ import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankB
 import {
   type AdminBotsStatePayload,
   BotMonitoringTab,
+  BotTelemetryStreamTab,
   MarketBotTab,
   MiniGameBotsTab,
 } from './AdminBotsTabs';
@@ -341,6 +342,7 @@ export function AdminPanel({
     | 'crews'
     | 'bidding'
     | 'bot-monitor'
+    | 'bot-telemetry'
     | 'market-bot'
     | 'minigame-bots'
     | 'auto-giveaway'
@@ -768,6 +770,9 @@ export function AdminPanel({
     if (t.tabId === 'world' && (hasAdminPerm('tab_world') || hasAdminPerm('tab_settings'))) {
       visibleTabs.push({ tabId: 'auto-giveaway', label: '🎁 Auto-Giveaway' });
       visibleTabs.push({ tabId: 'chat-logs', label: '💬 Chat Log' });
+    }
+    if (t.tabId === 'bot-monitor' && (hasAdminPerm('tab_bot_monitor') || hasAdminPerm('tab_market_bot') || hasAdminPerm('tab_minigame_bots'))) {
+      visibleTabs.push({ tabId: 'bot-telemetry', label: '📡 Bot Telemetry' });
     }
   }
   const hasConsoleCommands =
@@ -7156,6 +7161,16 @@ export function AdminPanel({
             adminToken={adminToken}
             botsState={botsState}
             onStateChange={setBotsState}
+            onFlash={flash}
+          />
+        )}
+
+        {/* TAB: REAL-TIME BOT TELEMETRY STREAM */}
+        {tab === 'bot-telemetry' && (hasAdminPerm('tab_bot_monitor') || hasAdminPerm('tab_market_bot') || hasAdminPerm('tab_minigame_bots')) && adminToken && (
+          <BotTelemetryStreamTab
+            adminToken={adminToken}
+            botsState={botsState}
+            onClearLogs={() => setBotsState(prev => (prev ? { ...prev, logs: [] } : prev))}
             onFlash={flash}
           />
         )}

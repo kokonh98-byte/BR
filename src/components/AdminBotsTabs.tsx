@@ -542,9 +542,12 @@ function SmartFleetManager({
         <BotInspectorModal
           bot={inspectingBot}
           status={botsState?.statuses.find(s => s.botId === inspectingBot.id)}
+          catalogItems={botsState?.catalogItems || []}
           adminToken={adminToken}
           onClose={() => setInspectingBot(null)}
           onRunCmd={runFleetCmd}
+          onStateChange={onStateChange}
+          onFlash={onFlash}
           busy={busy}
         />
       )}
@@ -595,24 +598,49 @@ interface BotDetailedLogsPayload {
 function BotInspectorModal({
   bot,
   status,
+  catalogItems,
   adminToken,
   onClose,
   onRunCmd,
+  onStateChange,
+  onFlash,
   busy,
 }: {
   bot: SmartBotConfig;
   status?: BotStatusSnapshot;
+  catalogItems: BotCatalogItemSummary[];
   adminToken: string;
   onClose: () => void;
   onRunCmd: (body: Record<string, unknown>, label: string) => Promise<void>;
+  onStateChange: (next: AdminBotsStatePayload) => void;
+  onFlash: (msg: string) => void;
   busy: boolean;
 }) {
   const [tab, setTab] = useState<'overview' | 'trades' | 'chat' | 'activity'>('overview');
   const [data, setData] = useState<BotDetailedLogsPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [invBusy, setInvBusy] = useState(false);
   const [err, setErr] = useState('');
   const [inviteTarget, setInviteTarget] = useState('');
   const [chatMsg, setChatMsg] = useState('');
+  const [goldDraft, setGoldDraft] = useState<number>(status?.gold ?? 0);
+  const [blueDraft, setBlueDraft] = useState<number>(status?.blue ?? 0);
+  const [itemSearch, setItemSearch] = useState('');
+  const [selectedItemKey, setSelectedItemKey] = useState<string>('');
+
+  const filteredCatalog = useMemo(() => {
+    const q = itemSearch.trim().toLowerCase();
+    const list = q
+      ? catalogItems.filter(it => it.name.toLowerCase().includes(q) || it.id.toLowerCase().includes(q) || it.kind.toLowerCase().includes(q))
+      : catalogItems;
+    return list.slice(0, 80);
+  }, [catalogItems, itemSearch]);
+
+  useEffect(() => {
+    if (!selectedItemKey && filteredCatalog.length > 0) {
+      setSelectedItemKey(filteredCatalog[0].key);
+    }
+  }, [filteredCatalog, selectedItemKey]);
 
   async function loadLogs() {
     setLoading(true);
@@ -623,6 +651,10 @@ function BotInspectorModal({
         { token: adminToken },
       );
       setData(res);
+      if (res.profile) {
+        setGoldDraft(res.profile.gold);
+        setBlueDraft(res.profile.blue);
+      }
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Failed to load bot logs');
     } finally {
@@ -828,15 +860,144 @@ function BotInspectorModal({
                 </div>
               </div>
 
-              <div className="rounded-xl bg-white/5 border border-white/15 p-3 space-y-2">
-                <div className="font-display font-bold text-sm text-sky-300">Inventory ({p?.itemCount ?? 0} items)</div>
+              <div className="rounded-xl bg-white/5 border border-white/15 p-3 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-display font-bold text-sm text-sky-300">
+                    Inventory &amp; Balance Editor ({p?.itemCount ?? 0} items)
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <label className="flex items-center gap-1 bg-slate-900 border border-white/15 rounded-lg px-2 py-1">
+                      <span className="text-amber-300 font-bold">Gold</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={goldDraft}
+                        onChange={e => setGoldDraft(Math.max(0, Number(e.target.value) || 0))}
+                        className="w-20 bg-transparent text-white font-num font-bold outline-none"
+                      />
+                    </label>
+                    <label className="flex items-center gap-1 bg-slate-900 border border-white/15 rounded-lg px-2 py-1">
+                      <span className="text-sky-300 font-bold">TC</span>
+                      <input
+                        type="number"
+                        min={0}
+                        value={blueDraft}
+                        onChange={e => setBlueDraft(Math.max(0, Number(e.target.value) || 0))}
+                        className="w-16 bg-transparent text-white font-num font-bold outline-none"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      disabled={invBusy}
+                      onClick={async () => {
+                        setInvBusy(true);
+                        try {
+                          const next = await apiFetch<AdminBotsStatePayload>('/api/admin/bots/inventory', {
+                            method: 'POST',
+                            token: adminToken,
+                            body: { username: bot.username, action: 'set_balance', gold: goldDraft, blue: blueDraft },
+                          });
+                          onStateChange(next);
+                          onFlash(`Updated ${bot.username}'s balance (${goldDraft}g / ${blueDraft} TC)`);
+                          await loadLogs();
+                        } catch (e) {
+                          setErr(e instanceof Error ? e.message : 'Failed to update balance');
+                        } finally {
+                          setInvBusy(false);
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      Save Balance
+                    </button>
+                  </div>
+                </div>
+
+                {/* Grant Item Bar */}
+                <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/10">
+                  <input
+                    type="text"
+                    value={itemSearch}
+                    onChange={e => setItemSearch(e.target.value)}
+                    placeholder="Filter catalog items..."
+                    className="w-40 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white text-[11px]"
+                  />
+                  <select
+                    value={selectedItemKey}
+                    onChange={e => setSelectedItemKey(e.target.value)}
+                    className="flex-1 min-w-[180px] px-2 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white text-[11px]"
+                  >
+                    {filteredCatalog.map(it => (
+                      <option key={it.key} value={it.key}>
+                        [{it.kind}] {it.name} ({it.rarity || 'normal'})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={invBusy || !selectedItemKey}
+                    onClick={async () => {
+                      const chosen = catalogItems.find(it => it.key === selectedItemKey);
+                      if (!chosen) return;
+                      setInvBusy(true);
+                      try {
+                        const next = await apiFetch<AdminBotsStatePayload>('/api/admin/bots/inventory', {
+                          method: 'POST',
+                          token: adminToken,
+                          body: { username: bot.username, action: 'grant_item', kind: chosen.kind, itemId: chosen.id },
+                        });
+                        onStateChange(next);
+                        onFlash(`Added "${chosen.name}" to ${bot.username}`);
+                        await loadLogs();
+                      } catch (e) {
+                        setErr(e instanceof Error ? e.message : 'Failed to grant item');
+                      } finally {
+                        setInvBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                  >
+                    <PackagePlus className="w-3.5 h-3.5" /> Add Item
+                  </button>
+                </div>
+
+                {/* Current Inventory with 1-click Remove */}
                 {(!p?.inventory || p.inventory.length === 0) ? (
                   <div className="text-white/55">No items in inventory.</div>
                 ) : (
                   <div className="flex flex-wrap gap-1.5">
                     {p.inventory.map(it => (
-                      <span key={`${it.kind}:${it.id}`} className="px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-[11px] font-bold">
-                        {it.name} <span className="text-amber-300">×{it.qty}</span>
+                      <span
+                        key={`${it.kind}:${it.id}`}
+                        className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-slate-900 border border-white/15 text-[11px] font-bold"
+                      >
+                        <span>{it.name}</span>
+                        <span className="text-amber-300">×{it.qty}</span>
+                        <button
+                          type="button"
+                          disabled={invBusy}
+                          title={`Remove 1× ${it.name}`}
+                          onClick={async () => {
+                            setInvBusy(true);
+                            try {
+                              const next = await apiFetch<AdminBotsStatePayload>('/api/admin/bots/inventory', {
+                                method: 'POST',
+                                token: adminToken,
+                                body: { username: bot.username, action: 'revoke_item', kind: it.kind, itemId: it.id },
+                              });
+                              onStateChange(next);
+                              onFlash(`Removed "${it.name}" from ${bot.username}`);
+                              await loadLogs();
+                            } catch (e) {
+                              setErr(e instanceof Error ? e.message : 'Failed to remove item');
+                            } finally {
+                              setInvBusy(false);
+                            }
+                          }}
+                          className="ml-0.5 text-rose-400 hover:text-rose-200 cursor-pointer disabled:opacity-40"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
                       </span>
                     ))}
                   </div>
@@ -2504,6 +2665,253 @@ export function MiniGameBotsTab({
         <span>
           MiniGames Bots strictly stay inside their assigned game rooms and never enter Marketplace or Race lobbies. MarketBot strictly stays inside Marketplace sectors.
         </span>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================
+// TAB: DEDICATED REAL-TIME TELEMETRY STREAM (TRADES, CHAT, MOVES)
+// ============================================================
+type TelemetryCategory = 'all' | 'trade' | 'chat' | 'move' | 'game' | 'invite';
+
+function classifyBotTelemetry(entry: BotLogEntry): Exclude<TelemetryCategory, 'all'> {
+  const act = (entry.action || '').toLowerCase();
+  if (act.includes('chat') || act.includes('say') || act.includes('reply') || act.includes('banter')) return 'chat';
+  if (act.includes('moved') || act.includes('roam') || act.includes('room')) return 'move';
+  if (act.includes('invite')) return 'invite';
+  if (act.includes('offer') || act.includes('trade') || act.includes('deal') || act.includes('accept') || act.includes('wager') || act.includes('fold')) return 'trade';
+  return 'game';
+}
+
+export function BotTelemetryStreamTab({
+  adminToken,
+  botsState,
+  onClearLogs,
+  onFlash,
+}: {
+  adminToken: string;
+  botsState: AdminBotsStatePayload | null;
+  onClearLogs: () => void;
+  onFlash: (msg: string) => void;
+}) {
+  const [category, setCategory] = useState<TelemetryCategory>('all');
+  const [botFilter, setBotFilter] = useState<string>('all');
+  const [search, setSearch] = useState('');
+  const [paused, setPaused] = useState(false);
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [snapshotLogs, setSnapshotLogs] = useState<BotLogEntry[]>([]);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  const liveLogs = botsState?.logs || [];
+  const activeLogs = paused ? snapshotLogs : liveLogs;
+
+  const counts = useMemo(() => {
+    const out = { all: activeLogs.length, trade: 0, chat: 0, move: 0, game: 0, invite: 0 };
+    for (const l of activeLogs) {
+      out[classifyBotTelemetry(l)]++;
+    }
+    return out;
+  }, [activeLogs]);
+
+  const botNames = useMemo(() => {
+    const s = new Set<string>();
+    for (const b of botsState?.config.smartBots || []) s.add(b.username);
+    for (const l of activeLogs) if (l.botName) s.add(l.botName);
+    return [...s].sort((a, b) => a.localeCompare(b));
+  }, [botsState?.config.smartBots, activeLogs]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return activeLogs.filter(entry => {
+      if (category !== 'all' && classifyBotTelemetry(entry) !== category) return false;
+      if (botFilter !== 'all' && entry.botName !== botFilter) return false;
+      if (q) {
+        const hay = `${entry.botName} ${entry.action} ${entry.location} ${entry.details}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [activeLogs, category, botFilter, search]);
+
+  useEffect(() => {
+    if (!paused && autoScroll && scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+  }, [liveLogs.length, paused, autoScroll]);
+
+  const badgeStyle = (cat: Exclude<TelemetryCategory, 'all'>) => {
+    switch (cat) {
+      case 'trade':
+        return 'bg-amber-500/20 border-amber-400/50 text-amber-200';
+      case 'chat':
+        return 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200';
+      case 'move':
+        return 'bg-sky-500/20 border-sky-400/50 text-sky-200';
+      case 'invite':
+        return 'bg-rose-500/20 border-rose-400/50 text-rose-200';
+      default:
+        return 'bg-purple-500/20 border-purple-400/50 text-purple-200';
+    }
+  };
+
+  return (
+    <div className="space-y-3.5 text-white">
+      {/* Header Controls */}
+      <div className="rounded-2xl bg-slate-950/80 border border-sky-400/40 p-4 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-lg font-extrabold text-sky-300 flex items-center gap-2">
+            <Activity className="w-5 h-5 text-emerald-400" />
+            <span>Real-Time Bot Telemetry Stream</span>
+            <span
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase border ${
+                paused
+                  ? 'bg-amber-500/20 border-amber-400 text-amber-200'
+                  : 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+              }`}
+            >
+              <span className={`w-2 h-2 rounded-full ${paused ? 'bg-amber-400' : 'bg-emerald-400 animate-pulse'}`} />
+              {paused ? 'Paused' : 'Streaming Live'}
+            </span>
+          </h2>
+          <p className="text-[11px] text-white/65">
+            Live Socket.io feed of bot trading actions, sector/plaza chat lines, room transitions, games, and invites.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+          <button
+            type="button"
+            onClick={() => {
+              if (!paused) setSnapshotLogs(liveLogs);
+              setPaused(v => !v);
+            }}
+            className={`px-3 py-1.5 rounded-xl cursor-pointer ${
+              paused ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400' : 'bg-amber-400 text-slate-950 hover:bg-amber-300'
+            }`}
+          >
+            {paused ? 'Resume Stream' : 'Pause Stream'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setAutoScroll(v => !v)}
+            className={`px-3 py-1.5 rounded-xl border cursor-pointer ${
+              autoScroll ? 'bg-sky-500/25 border-sky-400 text-sky-200' : 'bg-white/5 border-white/15 text-white/65'
+            }`}
+          >
+            Auto-Pin Top: {autoScroll ? 'ON' : 'OFF'}
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                await apiFetch('/api/admin/bots/logs/clear', { method: 'POST', token: adminToken });
+                onClearLogs();
+                setSnapshotLogs([]);
+                onFlash('Cleared bot telemetry stream.');
+              } catch (e) {
+                onFlash(e instanceof Error ? e.message : 'Failed to clear logs');
+              }
+            }}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-600/85 hover:bg-rose-500 text-white cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> Clear
+          </button>
+        </div>
+      </div>
+
+      {/* Live Summary Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+        {(
+          [
+            { key: 'all', label: 'All Events', cls: 'border-white/20 text-white' },
+            { key: 'trade', label: 'Trades & Offers', cls: 'border-amber-400/40 text-amber-300' },
+            { key: 'chat', label: 'Chat & Replies', cls: 'border-emerald-400/40 text-emerald-300' },
+            { key: 'move', label: 'Room Moves', cls: 'border-sky-400/40 text-sky-300' },
+            { key: 'invite', label: 'Invites', cls: 'border-rose-400/40 text-rose-300' },
+            { key: 'game', label: 'Games & Runs', cls: 'border-purple-400/40 text-purple-300' },
+          ] as Array<{ key: TelemetryCategory; label: string; cls: string }>
+        ).map(card => (
+          <button
+            key={card.key}
+            type="button"
+            onClick={() => setCategory(card.key)}
+            className={`rounded-xl border p-2.5 text-left transition-all cursor-pointer ${card.cls} ${
+              category === card.key ? 'bg-white/15 ring-2 ring-sky-400/70' : 'bg-slate-950/65 hover:bg-white/10'
+            }`}
+          >
+            <div className="text-[10px] uppercase tracking-wider opacity-75 font-bold">{card.label}</div>
+            <div className="font-num text-xl font-extrabold mt-0.5">{counts[card.key]}</div>
+          </button>
+        ))}
+      </div>
+
+      {/* Filters Bar */}
+      <div className="flex flex-wrap items-center gap-2 rounded-xl bg-black/30 border border-white/15 p-2.5 text-xs">
+        <div className="relative flex-1 min-w-[200px]">
+          <Search className="w-3.5 h-3.5 text-white/50 absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+            placeholder="Search bot name, action, room, or message..."
+            className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white"
+          />
+        </div>
+        <select
+          value={botFilter}
+          onChange={e => setBotFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-white font-bold"
+        >
+          <option value="all">All Bots ({botNames.length})</option>
+          {botNames.map(name => (
+            <option key={name} value={name}>{name}</option>
+          ))}
+        </select>
+        <span className="text-[11px] text-white/60 font-num px-2">
+          Showing {filtered.length} / {activeLogs.length}
+        </span>
+      </div>
+
+      {/* Live Stream Console */}
+      <div
+        ref={scrollRef}
+        className="rounded-2xl bg-slate-950/90 border border-white/15 p-3 h-[520px] overflow-y-auto space-y-1.5 font-mono text-[11px]"
+      >
+        {filtered.length === 0 ? (
+          <div className="h-full flex items-center justify-center text-white/45 text-xs">
+            Waiting for matching bot telemetry events...
+          </div>
+        ) : (
+          filtered.map(entry => {
+            const cat = classifyBotTelemetry(entry);
+            return (
+              <div
+                key={entry.id}
+                className="flex flex-wrap sm:flex-nowrap items-start gap-2 rounded-lg bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.07] px-2.5 py-1.5 transition-colors"
+              >
+                <span className="text-white/45 font-num shrink-0 w-[68px]">
+                  {new Date(entry.ts).toLocaleTimeString()}
+                </span>
+                <span className={`px-1.5 py-0.5 rounded border text-[9px] font-extrabold uppercase shrink-0 w-[56px] text-center ${badgeStyle(cat)}`}>
+                  {cat}
+                </span>
+                <span className="text-sky-300 font-bold shrink-0 min-w-[96px] truncate">
+                  {entry.botName}
+                </span>
+                <span className="text-amber-300 font-semibold shrink-0">
+                  [{entry.action}]
+                </span>
+                <span className="text-white/55 shrink-0">
+                  @{entry.location}
+                </span>
+                <span className="text-white/90 break-words min-w-0 flex-1">
+                  {entry.details}
+                </span>
+              </div>
+            );
+          })
+        )}
       </div>
     </div>
   );

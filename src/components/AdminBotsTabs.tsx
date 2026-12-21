@@ -21,6 +21,16 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  Legend,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { getEffectiveSkins } from '../data/catalog';
 import type {
   BotCatalogItemSummary,
@@ -1319,6 +1329,88 @@ export function MarketBotTab({
   const [cmdOfferNote, setCmdOfferNote] = useState('');
   const [busy, setBusy] = useState(false);
 
+  // All-Bots Control Switcher state ('market' = main MarketBot, otherwise smart bot id)
+  const [selectedBotKey, setSelectedBotKey] = useState<string>('market');
+  const [fleetMoveDest, setFleetMoveDest] = useState<SmartBotConfig['currentSector']>('sector-a');
+  const [fleetChatInput, setFleetChatInput] = useState('');
+  const [fleetTargetPlayer, setFleetTargetPlayer] = useState('');
+  const [fleetGameKind, setFleetGameKind] = useState<MiniGameKind>('coinflip');
+  const [fleetGold, setFleetGold] = useState(4200);
+  const [fleetBlue, setFleetBlue] = useState(90);
+  const [fleetInvSearch, setFleetInvSearch] = useState('');
+  const [fleetAddKey, setFleetAddKey] = useState('');
+  const [fleetBusy, setFleetBusy] = useState(false);
+
+  const smartBotsList = botsState?.config.smartBots || [];
+  const selectedSmartBot = selectedBotKey !== 'market' ? smartBotsList.find(b => b.id === selectedBotKey) || null : null;
+  const selectedSmartStatus = selectedSmartBot
+    ? botsState?.statuses.find(s => s.botId === selectedSmartBot.id) || null
+    : null;
+
+  useEffect(() => {
+    if (selectedSmartStatus) {
+      setFleetGold(selectedSmartStatus.gold);
+      setFleetBlue(selectedSmartStatus.blue);
+      setFleetMoveDest((selectedSmartStatus.currentSector || selectedSmartBot?.currentSector || 'sector-a') as SmartBotConfig['currentSector']);
+    }
+  }, [selectedSmartStatus?.botId, selectedSmartStatus?.gold, selectedSmartStatus?.blue]);
+
+  const fleetCatalogOptions = useMemo(() => {
+    const q = fleetInvSearch.trim().toLowerCase();
+    const list = botsState?.catalogItems || [];
+    if (!q) return list.slice(0, 120);
+    return list.filter(it => it.name.toLowerCase().includes(q) || it.id.toLowerCase().includes(q) || it.kind.toLowerCase().includes(q)).slice(0, 120);
+  }, [botsState?.catalogItems, fleetInvSearch]);
+
+  useEffect(() => {
+    if (fleetCatalogOptions.length > 0 && !fleetCatalogOptions.some(x => x.key === fleetAddKey)) {
+      setFleetAddKey(fleetCatalogOptions[0].key);
+    }
+  }, [fleetCatalogOptions, fleetAddKey]);
+
+  async function runSmartCmd(botId: string, action: string, extra?: Record<string, unknown>) {
+    setFleetBusy(true);
+    try {
+      const res = await apiFetch<{ state?: AdminBotsStatePayload }>('/api/admin/bots/fleet/command', {
+        method: 'POST',
+        token: adminToken,
+        body: { action, botId, ...extra },
+      });
+      if (res.state) onStateChange(res.state);
+      onFlash(`Bot command executed: ${action}`);
+    } catch (err) {
+      onFlash(err instanceof Error ? err.message : 'Bot command failed');
+    } finally {
+      setFleetBusy(false);
+    }
+  }
+
+  async function runSmartInv(
+    username: string,
+    payload: { action: 'set_balance'; gold: number; blue: number } | { action: 'grant_item' | 'revoke_item'; kind: string; itemId: string },
+  ) {
+    setFleetBusy(true);
+    try {
+      const next = await apiFetch<AdminBotsStatePayload>('/api/admin/bots/inventory', {
+        method: 'POST',
+        token: adminToken,
+        body: { username, ...payload },
+      });
+      onStateChange(next);
+      onFlash(
+        payload.action === 'set_balance'
+          ? `Updated ${username} balance (${payload.gold}g / ${payload.blue} TC)`
+          : payload.action === 'grant_item'
+            ? `Added ${payload.kind}:${payload.itemId} to ${username}`
+            : `Removed ${payload.kind}:${payload.itemId} from ${username}`,
+      );
+    } catch (err) {
+      onFlash(err instanceof Error ? err.message : 'Inventory update failed');
+    } finally {
+      setFleetBusy(false);
+    }
+  }
+
   useEffect(() => {
     if (serverCfg && !isDirtyRef.current) {
       const parsed = JSON.parse(JSON.stringify(serverCfg)) as MarketBotConfig;
@@ -1490,6 +1582,325 @@ export function MarketBotTab({
 
   return (
     <div className="space-y-4">
+      {/* 0. ALL BOTS FLEET COMMAND & INVENTORY SWITCHER */}
+      <div className="bg-slate-950/75 backdrop-blur-sm border border-sky-400/40 rounded-2xl p-4 space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Bot className="w-5 h-5 text-sky-300" />
+            <div>
+              <h3 className="font-display text-base font-extrabold text-sky-300">
+                All Bots Command Center ({1 + smartBotsList.length} Bots)
+              </h3>
+              <p className="text-[11px] text-white/65">
+                Pick any bot below (MarketBot or any Smart Bot) to command it, move rooms, edit Gold/TC, or add/remove items.
+              </p>
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 font-bold text-[11px]">
+            {botsState?.statuses.filter(s => s.status !== 'offline').length || 0} Online Now
+          </span>
+        </div>
+
+        {/* Selectable Bot Roster Pills */}
+        <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto game-scroll p-1.5 rounded-xl bg-black/35 border border-white/10">
+          <button
+            type="button"
+            onClick={() => setSelectedBotKey('market')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl font-bold border transition-all cursor-pointer ${
+              selectedBotKey === 'market'
+                ? 'bg-amber-400 text-slate-950 border-white shadow'
+                : 'bg-white/5 text-white/85 border-white/15 hover:bg-white/10'
+            }`}
+          >
+            <span className={`w-2 h-2 rounded-full ${draft.enabled ? 'bg-emerald-400' : 'bg-rose-400'}`} />
+            <span>⭐ {draft.botUsername}</span>
+            <span className="opacity-70 text-[10px]">({botStatus?.gold ?? 0}g)</span>
+          </button>
+
+          {smartBotsList.map(sb => {
+            const st = botsState?.statuses.find(s => s.botId === sb.id);
+            const active = selectedBotKey === sb.id;
+            const online = st && st.status !== 'offline';
+            return (
+              <button
+                key={sb.id}
+                type="button"
+                onClick={() => setSelectedBotKey(sb.id)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl font-bold border transition-all cursor-pointer ${
+                  active
+                    ? 'bg-sky-400 text-slate-950 border-white shadow'
+                    : 'bg-white/5 text-white/85 border-white/15 hover:bg-white/10'
+                }`}
+              >
+                <span className={`w-2 h-2 rounded-full ${online ? 'bg-emerald-400' : 'bg-rose-400'}`} />
+                <span>{sb.username}</span>
+                <span className="opacity-70 text-[10px]">
+                  {st ? `${st.gold}g · ${st.itemCount}📦` : sb.currentSector}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Selected SMART BOT live controls & inventory editor */}
+        {selectedSmartBot ? (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-1">
+            {/* Commands */}
+            <div className="lg:col-span-6 rounded-xl bg-black/35 border border-white/15 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="font-display font-extrabold text-sm text-sky-300">{selectedSmartBot.username}</span>
+                  {selectedSmartStatus && <StatusBadge status={selectedSmartStatus.status} />}
+                  <span className="text-[11px] text-white/60">@{selectedSmartStatus?.location || selectedSmartBot.currentSector}</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={fleetBusy}
+                  onClick={() => runSmartCmd(selectedSmartBot.id, 'toggle_enabled')}
+                  className={`px-2.5 py-1 rounded-lg font-bold text-[11px] cursor-pointer ${
+                    selectedSmartBot.enabled ? 'bg-rose-600/80 hover:bg-rose-500 text-white' : 'bg-emerald-500 text-slate-950'
+                  }`}
+                >
+                  {selectedSmartBot.enabled ? 'Set Offline' : 'Set Online'}
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  value={fleetMoveDest}
+                  onChange={e => setFleetMoveDest(e.target.value as SmartBotConfig['currentSector'])}
+                  className="px-2 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white font-bold"
+                >
+                  <option value="sector-a">Market A</option>
+                  <option value="sector-b">Market B</option>
+                  <option value="sector-c">Market C</option>
+                  <option value="plaza-coinflip">CoinFlip Plaza</option>
+                  <option value="plaza-rps">RPS Plaza</option>
+                  <option value="plaza-tictactoe">Tic-Tac-Toe Plaza</option>
+                </select>
+                <button
+                  type="button"
+                  disabled={fleetBusy}
+                  onClick={() => runSmartCmd(selectedSmartBot.id, 'move_sector', { sectorId: fleetMoveDest })}
+                  className="px-2.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold cursor-pointer"
+                >
+                  Move
+                </button>
+                <button
+                  type="button"
+                  disabled={fleetBusy}
+                  onClick={() => runSmartCmd(selectedSmartBot.id, 'post_offer', { sectorId: fleetMoveDest })}
+                  className="px-2.5 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold cursor-pointer"
+                >
+                  Post Offer
+                </button>
+                <button
+                  type="button"
+                  disabled={fleetBusy}
+                  onClick={() => runSmartCmd(selectedSmartBot.id, 'enter_offer')}
+                  className="px-2.5 py-1.5 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold cursor-pointer"
+                >
+                  Join Player Offer
+                </button>
+                <button
+                  type="button"
+                  disabled={fleetBusy}
+                  onClick={() => runSmartCmd(selectedSmartBot.id, 'leave_offer')}
+                  className="px-2.5 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white font-bold cursor-pointer"
+                >
+                  Leave Offer
+                </button>
+                <button
+                  type="button"
+                  disabled={fleetBusy}
+                  onClick={() => runSmartCmd(selectedSmartBot.id, 'accept_offer')}
+                  className="px-2.5 py-1.5 rounded-lg bg-teal-400 hover:bg-teal-300 text-slate-950 font-bold cursor-pointer"
+                >
+                  Accept Trade
+                </button>
+                <button
+                  type="button"
+                  disabled={fleetBusy}
+                  onClick={() => runSmartCmd(selectedSmartBot.id, 'run_singleplayer')}
+                  className="px-2.5 py-1.5 rounded-lg bg-purple-500 hover:bg-purple-400 text-white font-bold cursor-pointer"
+                >
+                  Simulate SP Run
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <input
+                  type="text"
+                  value={fleetTargetPlayer}
+                  onChange={e => setFleetTargetPlayer(e.target.value)}
+                  placeholder="Player to invite (blank = first online)"
+                  className="flex-1 min-w-[140px] px-2 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white"
+                />
+                <select
+                  value={fleetGameKind}
+                  onChange={e => setFleetGameKind(e.target.value as MiniGameKind)}
+                  className="px-2 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white font-bold"
+                >
+                  {MINIGAME_META.map(m => (
+                    <option key={m.kind} value={m.kind}>{m.icon} {m.label}</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={fleetBusy}
+                  onClick={() => runSmartCmd(selectedSmartBot.id, 'open_minigame_table', { gameKind: fleetGameKind })}
+                  className="px-2.5 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 text-white font-bold cursor-pointer"
+                >
+                  Open Table
+                </button>
+                <button
+                  type="button"
+                  disabled={fleetBusy}
+                  onClick={() => runSmartCmd(selectedSmartBot.id, 'invite_race', { targetUsername: fleetTargetPlayer })}
+                  className="px-2.5 py-1.5 rounded-lg bg-rose-500 hover:bg-rose-400 text-white font-bold cursor-pointer"
+                >
+                  Invite Race
+                </button>
+                <button
+                  type="button"
+                  disabled={fleetBusy}
+                  onClick={() => runSmartCmd(selectedSmartBot.id, 'invite_minigame', { targetUsername: fleetTargetPlayer, gameKind: fleetGameKind })}
+                  className="px-2.5 py-1.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-white font-bold cursor-pointer"
+                >
+                  Invite MG
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={fleetChatInput}
+                  onChange={e => setFleetChatInput(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' && fleetChatInput.trim()) {
+                      runSmartCmd(selectedSmartBot.id, 'send_chat', { text: fleetChatInput.trim() });
+                      setFleetChatInput('');
+                    }
+                  }}
+                  placeholder={`Make ${selectedSmartBot.username} say something in chat...`}
+                  className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white"
+                />
+                <button
+                  type="button"
+                  disabled={fleetBusy || !fleetChatInput.trim()}
+                  onClick={() => {
+                    runSmartCmd(selectedSmartBot.id, 'send_chat', { text: fleetChatInput.trim() });
+                    setFleetChatInput('');
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+                >
+                  <Send className="w-3.5 h-3.5" /> Say
+                </button>
+              </div>
+            </div>
+
+            {/* Balance & Inventory Editor */}
+            <div className="lg:col-span-6 rounded-xl bg-black/35 border border-white/15 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-amber-300 flex items-center gap-1.5">
+                  <Coins className="w-4 h-4" /> Balance & Inventory ({selectedSmartStatus?.itemCount ?? 0} items)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={0}
+                    value={fleetGold}
+                    onChange={e => setFleetGold(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-20 px-2 py-1 rounded-lg bg-slate-900 border border-amber-400/40 text-amber-300 font-num font-bold text-center"
+                    title="Gold"
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    value={fleetBlue}
+                    onChange={e => setFleetBlue(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-16 px-2 py-1 rounded-lg bg-slate-900 border border-sky-400/40 text-sky-300 font-num font-bold text-center"
+                    title="Blue TC"
+                  />
+                  <button
+                    type="button"
+                    disabled={fleetBusy}
+                    onClick={() => runSmartInv(selectedSmartBot.username, { action: 'set_balance', gold: fleetGold, blue: fleetBlue })}
+                    className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold cursor-pointer"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="text"
+                  value={fleetInvSearch}
+                  onChange={e => setFleetInvSearch(e.target.value)}
+                  placeholder="Search item to add..."
+                  className="w-36 px-2 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white"
+                />
+                <select
+                  value={fleetAddKey}
+                  onChange={e => setFleetAddKey(e.target.value)}
+                  className="flex-1 min-w-[140px] px-2 py-1.5 rounded-lg bg-slate-900 border border-white/20 text-white"
+                >
+                  {fleetCatalogOptions.map(it => (
+                    <option key={it.key} value={it.key}>
+                      {it.name} [{it.kind}] ({it.baseGoldValue}g)
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={fleetBusy || !fleetAddKey}
+                  onClick={() => {
+                    const item = fleetCatalogOptions.find(x => x.key === fleetAddKey);
+                    if (!item) return;
+                    runSmartInv(selectedSmartBot.username, { action: 'grant_item', kind: item.kind, itemId: item.id });
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold cursor-pointer disabled:opacity-50"
+                >
+                  <PackagePlus className="w-3.5 h-3.5" /> Add
+                </button>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto game-scroll pt-0.5">
+                {(selectedSmartStatus?.inventory || []).length === 0 ? (
+                  <span className="text-white/45 italic text-[11px]">No items in inventory yet.</span>
+                ) : (
+                  (selectedSmartStatus?.inventory || []).map(it => (
+                    <span
+                      key={`${it.kind}:${it.id}`}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white/10 border border-white/15 text-[11px]"
+                    >
+                      <span className="text-white/90 font-semibold">{it.name}</span>
+                      <span className="text-white/45 text-[9px] uppercase">{it.kind}</span>
+                      <button
+                        type="button"
+                        disabled={fleetBusy}
+                        onClick={() => runSmartInv(selectedSmartBot.username, { action: 'revoke_item', kind: it.kind, itemId: it.id })}
+                        className="text-rose-300 hover:text-rose-100 cursor-pointer ml-0.5"
+                        title={`Remove ${it.name}`}
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-400/30 px-3 py-2 text-[11px] text-amber-100 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Viewing main <strong className="text-amber-300">{draft.botUsername}</strong>. Configure its global pricing, blacklist, sectors &amp; wallet below — or click any Smart Bot pill above to command it directly.
+            </span>
+          </div>
+        )}
+      </div>
+
       {/* 1. PROFILE, PRESENCE & BEHAVIOR */}
       <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-2xl p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2755,6 +3166,52 @@ export function BotTelemetryStreamTab({
     }
   };
 
+  // 60-minute rolling bucketed telemetry for Recharts visualization
+  const [chartNowTick, setChartNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setChartNowTick(Date.now()), 30_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const hourlyChartData = useMemo(() => {
+    const bucketMs = 60_000;
+    const nowMinute = Math.floor(chartNowTick / bucketMs) * bucketMs;
+    const startMinute = nowMinute - 59 * bucketMs;
+    const buckets: Array<{ ts: number; time: string; trades: number; moves: number; chats: number }> = [];
+    const indexByMinute = new Map<number, number>();
+    for (let i = 0; i < 60; i++) {
+      const t = startMinute + i * bucketMs;
+      const d = new Date(t);
+      const label = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      indexByMinute.set(t, i);
+      buckets.push({ ts: t, time: label, trades: 0, moves: 0, chats: 0 });
+    }
+    for (const l of activeLogs) {
+      const m = Math.floor(l.ts / bucketMs) * bucketMs;
+      const idx = indexByMinute.get(m);
+      if (idx === undefined) continue;
+      const cat = classifyBotTelemetry(l);
+      if (cat === 'trade') buckets[idx].trades++;
+      else if (cat === 'move') buckets[idx].moves++;
+      else if (cat === 'chat') buckets[idx].chats++;
+    }
+    return buckets;
+  }, [activeLogs, chartNowTick]);
+
+  const hourlyPeaks = useMemo(() => {
+    let maxTrades = 0;
+    let maxMoves = 0;
+    let totalTrades = 0;
+    let totalMoves = 0;
+    for (const pt of hourlyChartData) {
+      if (pt.trades > maxTrades) maxTrades = pt.trades;
+      if (pt.moves > maxMoves) maxMoves = pt.moves;
+      totalTrades += pt.trades;
+      totalMoves += pt.moves;
+    }
+    return { maxTrades, maxMoves, totalTrades, totalMoves };
+  }, [hourlyChartData]);
+
   return (
     <div className="space-y-3.5 text-white">
       {/* Header Controls */}
@@ -2844,6 +3301,97 @@ export function BotTelemetryStreamTab({
             <div className="font-num text-xl font-extrabold mt-0.5">{counts[card.key]}</div>
           </button>
         ))}
+      </div>
+
+      {/* Last-Hour Recharts Visualization */}
+      <div className="rounded-2xl bg-slate-950/85 border border-sky-400/30 p-3.5 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-display text-sm font-extrabold text-sky-200">
+              Last 60 Minutes: Trade Frequency &amp; Room Transition Spikes
+            </h3>
+            <p className="text-[10px] text-white/55">
+              1-minute rolling buckets tracking bot trades/offers, room transitions, and chat activity in real time.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
+            <span className="px-2 py-0.5 rounded-lg bg-amber-500/20 border border-amber-400/40 text-amber-200 font-num">
+              Trades: {hourlyPeaks.totalTrades} (peak {hourlyPeaks.maxTrades}/m)
+            </span>
+            <span className="px-2 py-0.5 rounded-lg bg-sky-500/20 border border-sky-400/40 text-sky-200 font-num">
+              Moves: {hourlyPeaks.totalMoves} (peak {hourlyPeaks.maxMoves}/m)
+            </span>
+          </div>
+        </div>
+        <div className="w-full h-[220px]">
+          <ResponsiveContainer width="100%" height="100%">
+            <AreaChart data={hourlyChartData} margin={{ top: 8, right: 12, left: -20, bottom: 0 }}>
+              <defs>
+                <linearGradient id="telTradeGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#fbbf24" stopOpacity={0.5} />
+                  <stop offset="95%" stopColor="#fbbf24" stopOpacity={0.02} />
+                </linearGradient>
+                <linearGradient id="telMoveGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#38bdf8" stopOpacity={0.48} />
+                  <stop offset="95%" stopColor="#38bdf8" stopOpacity={0.02} />
+                </linearGradient>
+                <linearGradient id="telChatGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#34d399" stopOpacity={0.35} />
+                  <stop offset="95%" stopColor="#34d399" stopOpacity={0.02} />
+                </linearGradient>
+              </defs>
+              <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
+              <XAxis
+                dataKey="time"
+                stroke="rgba(255,255,255,0.45)"
+                tick={{ fontSize: 10, fill: 'rgba(255,255,255,0.55)' }}
+                interval={9}
+              />
+              <YAxis
+                allowDecimals={false}
+                stroke="rgba(255,255,255,0.45)"
+                tick={{ fontSize: 10, fill: 'rgba(255,255,255,0.55)' }}
+              />
+              <Tooltip
+                contentStyle={{
+                  backgroundColor: 'rgba(2, 6, 23, 0.94)',
+                  border: '1px solid rgba(56, 189, 248, 0.45)',
+                  borderRadius: '10px',
+                  fontSize: '11px',
+                  color: '#fff',
+                }}
+              />
+              <Legend wrapperStyle={{ fontSize: '11px', paddingTop: '4px' }} />
+              <Area
+                type="monotone"
+                dataKey="trades"
+                name="Trades & Offers"
+                stroke="#fbbf24"
+                strokeWidth={2}
+                fillOpacity={1}
+                fill="url(#telTradeGrad)"
+              />
+              <Area
+                type="monotone"
+                dataKey="moves"
+                name="Room Transitions"
+                stroke="#38bdf8"
+                strokeWidth={2}
+                fillOpacity={1}
+                fill="url(#telMoveGrad)"
+              />
+              <Area
+                type="monotone"
+                dataKey="chats"
+                name="Chat Lines"
+                stroke="#34d399"
+                strokeWidth={1.5}
+                fillOpacity={1}
+                fill="url(#telChatGrad)"
+              />
+            </AreaChart>
+          </ResponsiveContainer>
+        </div>
       </div>
 
       {/* Filters Bar */}

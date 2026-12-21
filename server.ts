@@ -4564,10 +4564,20 @@ function removeFromMiniGameTable(socketId: string) {
     table.hostUsername = table.heads.username || table.hostUsername;
   }
 
-  if (!table.heads.socketId && !table.tails.socketId) {
-    if (table.flipTimer) clearTimeout(table.flipTimer);
+  const headsIsSmartBot = Boolean(table.heads.socketId && table.heads.socketId.startsWith('bot:smart:'));
+  const tailsIsSmartBot = Boolean(table.tails.socketId && table.tails.socketId.startsWith('bot:smart:'));
+  const onlySmartBotsLeft =
+    (table.heads.socketId && headsIsSmartBot && !table.tails.socketId) ||
+    (table.tails.socketId && tailsIsSmartBot && !table.heads.socketId) ||
+    (headsIsSmartBot && tailsIsSmartBot);
+
+  if ((!table.heads.socketId && !table.tails.socketId) || onlySmartBotsLeft) {
+    if (table.flipTimer) {
+      clearTimeout(table.flipTimer);
+      table.flipTimer = null;
+    }
     io.to(`minigame:table:${table.tableId}`).emit('minigame:table_closed', {
-      reason: 'Table closed because all players left.',
+      reason: leftUser ? `${leftUser} left the table — duel closed.` : 'Table closed because all players left.',
     });
     for (const [sid, entry] of socketMiniGameTable.entries()) {
       if (entry.tableId === table.tableId) {
@@ -4577,6 +4587,9 @@ function removeFromMiniGameTable(socketId: string) {
     }
     miniGameTables.delete(table.tableId);
     broadcastMiniGameTables(table.gameKind);
+    if (botsEngine) {
+      botsEngine.emitAdminState?.();
+    }
     return;
   }
 
@@ -4590,6 +4603,7 @@ function removeFromMiniGameTable(socketId: string) {
   table.dabBoard = null;
   table.millsBoard = null;
   table.rpsBoard = null;
+  table.postMatchSummary = null;
   table.heads.accepted = false;
   table.tails.accepted = false;
   table.playAgainPrompt = false;
@@ -4702,6 +4716,52 @@ function findSocketsByUsername(username: string): string[] {
 function lookupLiveUserLocation(username: string): { online: boolean; location: string; roomId?: string } {
   const sids = findSocketsByUsername(username);
   if (sids.length === 0) {
+    const target = (username || '').toLowerCase();
+    if (!target) return { online: false, location: 'Offline' };
+
+    for (const tr of marketTraders.values()) {
+      if (tr.username.toLowerCase() === target) {
+        return { online: true, location: MARKET_SECTOR_DISPLAY[tr.sectorId] || tr.sectorId, roomId: tr.sectorId };
+      }
+    }
+    for (const mp of miniGamePlazaPlayers.values()) {
+      if (mp.username.toLowerCase() === target) {
+        return { online: true, location: MINIGAME_DISPLAY[mp.gameKind] || mp.gameKind, roomId: `minigame:${mp.gameKind}` };
+      }
+    }
+    for (const [rId, lobby] of raceLobbies.entries()) {
+      for (const p of lobby.players.values()) {
+        if (p.username.toLowerCase() === target) {
+          return { online: true, location: `Race: ${getRaceLobbyDisplay(rId, lobby)}`, roomId: rId };
+        }
+      }
+    }
+
+    const botsCfg = store.getBotsConfig();
+    if (botsCfg.smartFleetEnabled !== false) {
+      const smart = (botsCfg.smartBots || []).find(
+        b => b.enabled && b.currentSector !== 'offline' && b.username.toLowerCase() === target,
+      );
+      if (smart) {
+        const sec = smart.currentSector;
+        if (sec.startsWith('plaza-')) {
+          const gKind = sec.slice('plaza-'.length) as MiniGameKind;
+          return { online: true, location: `${MINIGAME_DISPLAY[gKind] || gKind} Plaza`, roomId: `minigame:${gKind}` };
+        }
+        return { online: true, location: MARKET_SECTOR_DISPLAY[sec as MarketplaceSectorId] || 'Marketplace', roomId: sec };
+      }
+    }
+    if (botsCfg.market.enabled && botsCfg.market.botUsername.toLowerCase() === target) {
+      const sec = botsCfg.market.sectors[0] || 'sector-a';
+      return { online: true, location: MARKET_SECTOR_DISPLAY[sec] || sec, roomId: sec };
+    }
+    for (const kind of MINIGAME_KINDS) {
+      const mg = botsCfg.minigames[kind];
+      if (mg && mg.enabled && mg.botUsername.toLowerCase() === target) {
+        return { online: true, location: MINIGAME_DISPLAY[kind] || kind, roomId: `minigame:${kind}` };
+      }
+    }
+
     return { online: false, location: 'Offline' };
   }
   for (const sid of sids) {

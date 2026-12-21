@@ -180,33 +180,65 @@ const SMART_ROAM_DESTINATIONS: Array<SmartBotConfig['currentSector']> = [
 const SMART_SECTOR_CHAT_LINES: Record<SmartBotPersonality, string[]> = {
   friendly: [
     'Hey everyone! Anyone trading cool skins today? 😊',
-    'Yo! Just hanging around Market A, feel free to send an offer!',
+    'Yo! Just hanging around Market A, feel free to drop an offer!',
     'Good vibes in the market today, gl with trades!',
     'Anybody got extra wings or scarfs? Paying fair gold!',
+    'Just finished a warm-up run, who wants to swap items?',
+    'Always happy to look at fair trades — post an offer!',
+    'Hope everyone hits a new personal best today! 🔥',
+    'Saw some really clean outfits walking through today.',
+    'Anyone testing luck in CoinFlip later or staying in Market?',
+    'Drop a shout if you have a public offer open, I’ll take a peek!',
+    'Здрасти на всички! Някой за честен trade днес? 😊',
   ],
   haggler: [
     'Looking for good deals — no overpay prices pls 😅',
     'Buying rare items for clean gold, check my offer!',
     'Can negotiate if you have bundles, DM in offer chat.',
     'Fair prices only today, let\'s make a quick deal.',
+    'Got coins ready if anyone wants a fast sale.',
+    'Open to swaps too, just keep values reasonable.',
+    'If your offer is sitting empty let me know, I might jump in.',
+    'Trading smart today — show me what you want to sell!',
+    'Fast cash deals in Marketplace, no waiting around.',
+    'Bundle deals get the best rates from me 🤝',
+    'Търся добри сделки, пишете ако имате оферта!',
   ],
   collector: [
     'Hunting event & ultra items for my collection ✨',
     'Collecting rare skins lately, show me what you got!',
     'Any rare dogs or wings up for trade?',
     'Always interested in unique backgrounds and hats!',
+    'Missing a couple neon accessories — hit me up if selling.',
+    'Rare outfits always catch my eye in this sector.',
+    'If someone drops a giveaway or rare public offer, I’m checking!',
+    'Trying to build a full winter & neon set right now.',
+    'Clean backgrounds are underrated tbh.',
+    'Love seeing everyone’s custom outfits here!',
   ],
   casual: [
     'Just chilling here for a bit while taking a break from running.',
     'Anyone up for a quick CoinFlip later?',
     'Market looks lively today!',
     'Might roam to Sector B in a minute if it\'s quiet.',
+    'Almost beat my highscore earlier, so close 😭',
+    'Drinking coffee and browsing offers lol',
+    'Who else keeps missing the last jump in Singleplayer?',
+    'Just vibing until a cool offer pops up.',
+    'Might check Tic-Tac-Toe plaza in a bit.',
+    'Nice chill session today, good luck everyone!',
   ],
   social: [
     'Sup squad! Who just won a race? 🔥',
     'Anyone wanna hit RPS or Tic-Tac-Toe plaza?',
     'Shoutout to everyone grinding leaderboards today!',
     'What\'s everyone chasing this week?',
+    'Server energy is great right now ngl',
+    'Who’s hosting the next duel? I’m warmed up!',
+    'Tell me if you open a public offer, I’ll hop in and check!',
+    'Best outfit in the room wins bragging rights 😎',
+    'Anyone down to roam over to Market B or CoinFlip?',
+    'Хайде някой за мини игра или бърз trade! 🔥',
   ],
 };
 
@@ -342,6 +374,46 @@ export function createBotsEngine(deps: BotsEngineDeps) {
   let lastSmartRunAt = 0;
   let lastSmartInviteAt = 0;
   let lastSmartCalloutAt = 0;
+  const recentSectorLines: string[] = [];
+
+  function pickFreshLine(pool: string[]): string {
+    if (pool.length === 0) return '';
+    const fresh = pool.filter(line => !recentSectorLines.includes(line));
+    const chosen = fresh.length > 0 ? pickRandom(fresh) : pickRandom(pool);
+    recentSectorLines.push(chosen);
+    if (recentSectorLines.length > 14) recentSectorLines.shift();
+    return chosen;
+  }
+
+  function isFreeOrCheapOffer(offer: ServerMarketOfferLike): boolean {
+    const noteLow = String(offer.note || '').toLowerCase();
+    if (/(free|giveaway|gift|безплат|подарък|0\s*g|cheap|евтин)/.test(noteLow)) return true;
+    const makerList = offer.makerItems && offer.makerItems.length > 0 ? offer.makerItems : [offer.makerItem];
+    const req = computeItemsGoldRequirement(makerList);
+    return req.minRequired <= 120;
+  }
+
+  function findOpenPlayerPublicOffer(makerUsername?: string, sectorId?: MarketplaceSectorId): ServerMarketOfferLike | null {
+    const makerLow = (makerUsername || '').toLowerCase();
+    const candidates = [...marketOffers.values()].filter(
+      o => !o.buyerSocketId && !isBotSocketId(o.makerSocketId),
+    );
+    if (makerLow) {
+      const owned = candidates.find(o => o.makerUsername.toLowerCase() === makerLow);
+      if (owned) return owned;
+    }
+    if (sectorId) {
+      const inSec = candidates.filter(o => o.sectorId === sectorId);
+      if (inSec.length > 0) {
+        const free = inSec.find(isFreeOrCheapOffer);
+        return free || inSec[0];
+      }
+    }
+    if (candidates.length > 0) {
+      return candidates.find(isFreeOrCheapOffer) || candidates[0];
+    }
+    return null;
+  }
 
   function scheduleTask(key: string, delayMs: number, fn: () => void) {
     const existing = pendingTimers.get(key);
@@ -1574,19 +1646,19 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       return { error: `${bot.username} is busy in another offer.` };
     }
     if (smartBotRuntimeLoc.get(bot.id) !== offer.sectorId) {
-      if (!manual) return { error: 'Bot is in a different sector.' };
       moveSmartBotTo(bot, offer.sectorId, false);
     }
 
     const makerList = offer.makerItems && offer.makerItems.length > 0 ? offer.makerItems : [offer.makerItem];
     const req = computeItemsGoldRequirement(makerList);
-    if (req.blocked.length > 0) return { error: 'Blocked item/category.' };
+    const freeNote = /(free|giveaway|gift|безплат|подарък)/.test(String(offer.note || '').toLowerCase());
+    if (req.blocked.length > 0 && !manual && !freeNote) return { error: 'Blocked item/category.' };
 
     const botUser = store.ensureBotAccount(bot.username, bot.skin, 4200, 90);
     const botGoldAvail = store.userByUsername(botUser.username)?.gold ?? 0;
     const pct = bot.personality === 'haggler' ? 0.35 : bot.personality === 'collector' ? 0.65 : 0.5;
-    const targetBid = Math.round(req.minRequired + (req.maxExpected - req.minRequired) * pct);
-    const bidGold = Math.max(0, Math.min(botGoldAvail, targetBid, req.maxExpected));
+    const targetBid = freeNote ? 0 : Math.round(req.minRequired + (req.maxExpected - req.minRequired) * pct);
+    const bidGold = freeNote ? 0 : Math.max(0, Math.min(botGoldAvail, targetBid, req.maxExpected));
 
     offer.buyerSocketId = sid;
     offer.buyerUsername = botUser.username;
@@ -1594,7 +1666,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     offer.buyerItems = [];
     offer.buyerGold = bidGold;
     offer.buyerBlue = 0;
-    offer.buyerLocked = bidGold > 0;
+    offer.buyerLocked = bidGold > 0 || freeNote;
     offer.chat.push({
       id: crypto.randomBytes(5).toString('hex'),
       username: 'SYSTEM',
@@ -1605,21 +1677,30 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     offer.chat.push({
       id: crypto.randomBytes(5).toString('hex'),
       username: botUser.username,
-      text:
-        bidGold > 0
+      text: freeNote
+        ? pickRandom([
+            `Whoa thanks for the free offer! I'd love ${makerList[0].name} 🙌`,
+            `No way, jumping into this giveaway! Thank you 😊`,
+            `Super generous! Let me know if you accept!`,
+          ])
+        : bidGold > 0
           ? pickRandom([
               `Hey! I can do ${bidGold}🪙 for ${makerList[0].name} 🙂`,
               `Yo nice item! Offering ${bidGold}🪙 right now.`,
               `${bot.greetingText || 'Hi!'} Would you take ${bidGold}🪙?`,
+              `Checked your public offer — how about ${bidGold}🪙?`,
             ])
-          : 'Just checking this offer out! Low on coins atm.',
+          : pickRandom([
+              `Checking out ${makerList[0].name}! What are you looking for?`,
+              `Yo hopped into your offer — down to negotiate!`,
+            ]),
       ts: Date.now(),
     });
     if (offer.chat.length > 50) offer.chat.splice(0, offer.chat.length - 50);
 
     emitOfferSync(offer);
     broadcastMarketSector(offer.sectorId);
-    logBot(bot.id, bot.username, 'marketplace', 'in_offer', 'joined offer', MARKET_SECTOR_DISPLAY[offer.sectorId], `Entered ${offer.makerUsername}'s offer, bid ${bidGold}g`);
+    logBot(bot.id, bot.username, 'marketplace', 'in_offer', 'joined offer', MARKET_SECTOR_DISPLAY[offer.sectorId], `Entered ${offer.makerUsername}'s offer (${makerList[0].name}), bid ${bidGold}g`);
     return { ok: true };
   }
 
@@ -1658,40 +1739,43 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     if (!offer || isBotSocketId(offer.makerSocketId)) return;
 
     const cfg = store.getBotsConfig().market;
-    // Main MarketBot gets first consideration only if enabled & autoRespondOffers & idle
+    // Main MarketBot gets first consideration if enabled & autoRespondOffers & idle
     if (cfg.enabled && cfg.autoRespondOffers && cfg.sectors.includes(offer.sectorId) && !findActiveMarketBotOffer()) {
       scheduleTask(`market:autojoin:${offerId}`, 1600, () => {
         const fresh = marketOffers.get(offerId);
         if (!fresh || fresh.buyerSocketId || findActiveMarketBotOffer()) return;
         makeMarketBotJoinOffer(offerId, false);
       });
-      return;
     }
 
-    // Smart Fleet: only SOME offers get joined (human-like selectivity!)
+    // Smart Fleet: actively check open player public offers (especially free/cheap ones!)
     if (store.getBotsConfig().smartFleetEnabled === false) return;
     const now = Date.now();
-    const candidates = getSmartBotsList().filter(b => {
+    const isHotOffer = isFreeOrCheapOffer(offer);
+    const localCandidates = getSmartBotsList().filter(b => {
       if (!b.enabled || !b.canJoinOffers) return false;
       const loc = smartBotRuntimeLoc.get(b.id) || b.currentSector;
       if (loc !== offer.sectorId) return false;
       if (findActiveSmartBotOffer(b)) return false;
-      if ((smartBotActionCooldown.get(b.id) || 0) > now) return false;
+      if (!isHotOffer && (smartBotActionCooldown.get(b.id) || 0) > now) return false;
       return true;
     });
-    if (candidates.length === 0) return;
+    const fallbackCandidates =
+      localCandidates.length > 0
+        ? localCandidates
+        : getSmartBotsList().filter(b => b.enabled && b.canJoinOffers && !findActiveSmartBotOffer(b));
+    if (fallbackCandidates.length === 0) return;
 
-    const chosen = pickRandom(candidates);
-    const roll = Math.random() * 100;
-    const joinChance = Math.max(0, Math.min(100, Number(chosen.offerJoinChance) || 20));
-    if (roll > joinChance) return; // Intentionally skips offer so bots don't jump on everything!
+    const chosen = pickRandom(fallbackCandidates);
+    const joinChance = isHotOffer ? 95 : Math.max(60, Math.min(100, Number(chosen.offerJoinChance) || 60));
+    if (Math.random() * 100 > joinChance) return;
 
-    smartBotActionCooldown.set(chosen.id, now + 18_000 + Math.round(Math.random() * 18_000));
-    const delayMs = 2400 + Math.round(Math.random() * 5200);
+    smartBotActionCooldown.set(chosen.id, now + 10_000 + Math.round(Math.random() * 10_000));
+    const delayMs = isHotOffer ? 1800 + Math.round(Math.random() * 2000) : 2800 + Math.round(Math.random() * 3800);
     scheduleTask(`smart:autojoin:${offerId}`, delayMs, () => {
       const fresh = marketOffers.get(offerId);
       if (!fresh || fresh.buyerSocketId || findActiveSmartBotOffer(chosen)) return;
-      makeSmartBotJoinOffer(chosen, offerId, false);
+      makeSmartBotJoinOffer(chosen, offerId, true);
     });
   }
 
@@ -1759,94 +1843,159 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     rawText: string,
     currentRoomLabel: string,
     currentSectorForOffer: MarketplaceSectorId | null,
-  ): { reply: string; moveTo?: SmartBotConfig['currentSector']; triggerOffer?: boolean; triggerRaceHint?: boolean } {
+  ): {
+    reply: string;
+    moveTo?: SmartBotConfig['currentSector'];
+    triggerOffer?: boolean;
+    joinOfferId?: string;
+    triggerRaceHint?: boolean;
+  } {
     const low = rawText.toLowerCase();
     const reqDest = parseRequestedSmartDestination(low);
     const wantsMove = hasMoveIntent(low);
     const myOffer = findActiveSmartBotOffer(bot);
 
+    // 0. Player talking about a FREE / PUBLIC / OPEN offer -> find it & actually join it!
+    const talksAboutPublicOffer =
+      /(free|giveaway|gift|public\s*offer|my\s*offer|open\s*offer|join\s*(my|the)\s*offer|check\s*(my|the)\s*offer|come\s*offer|безплат|подарък|публичн|оферта|влез|влизайте|вижте\s*оферта)/.test(
+        low,
+      );
+    if (talksAboutPublicOffer) {
+      const playerOffer = findOpenPlayerPublicOffer(senderName, currentSectorForOffer || undefined);
+      if (playerOffer && !findActiveSmartBotOffer(bot)) {
+        const item = playerOffer.makerItems?.[0] || playerOffer.makerItem;
+        const freeHit = /(free|giveaway|gift|безплат|подарък)/.test(low);
+        const reply = freeHit
+          ? pickFreshLine([
+              `@${senderName} ooh free [${item.name}]?! Jumping into your offer right now! 🙌`,
+              `@${senderName} no way, hopping into [${item.name}] rn — appreciate u! 😊`,
+              `@${senderName} bet! entering your public offer for [${item.name}]!`,
+            ])
+          : pickFreshLine([
+              `@${senderName} gotcha, checking your public offer for [${item.name}] right now! 🤝`,
+              `@${senderName} omw into your [${item.name}] offer, give me a sec!`,
+              `@${senderName} nice, jumping in to look at [${item.name}]!`,
+            ]);
+        return { reply, joinOfferId: playerOffer.offerId };
+      }
+      if (myOffer && (!currentSectorForOffer || myOffer.sectorId === currentSectorForOffer)) {
+        const item = myOffer.makerItems?.[0] || myOffer.makerItem;
+        return {
+          reply: `@${senderName} I actually have [${item.name}] listed right now if you wanna peek!`,
+        };
+      }
+    }
+
     // 1. Player invited bot to another room / sector / plaza!
     if (reqDest && (wantsMove || reqDest !== (smartBotRuntimeLoc.get(bot.id) || bot.currentSector))) {
       const destLabel = smartSectorLabel(reqDest, MARKET_SECTOR_DISPLAY, MINIGAME_DISPLAY);
       if (wantsMove || low.includes(bot.username.toLowerCase())) {
-        const reply = pickRandom([
+        const reply = pickFreshLine([
           `@${senderName} oke wait a sec, coming to ${destLabel}!`,
           `@${senderName} sure, omw to ${destLabel} rn 😄`,
           `@${senderName} ok gimme 2 sec, heading to ${destLabel}!`,
           `@${senderName} bet! see u in ${destLabel} in a sec 🔥`,
+          `@${senderName} да, идвам към ${destLabel} след секунда!`,
         ]);
         return { reply, moveTo: reqDest };
       }
     }
 
-    // 2. Player asked to race / duel / 1v1
+    // 2. Player specifically asked to race / duel / 1v1
     if (/(fast\s*lane|\brace\b|1v1|duel|battle|състезание|битка|гонка|покани|invite)/.test(low)) {
       return {
-        reply: pickRandom([
-          `@${senderName} down! send me an invite and I'll join right away 🏃`,
-          `@${senderName} bet! invite me to 1v1 or Fast Lane, I'm ready!`,
-          `@${senderName} oke wait a sec, invite me and let's play 🔥`,
+        reply: pickFreshLine([
+          `@${senderName} down! send me a race/duel invite from my profile and I'll hop in 🏃`,
+          `@${senderName} bet! hit invite on me for 1v1 or Fast Lane, I'm ready!`,
+          `@${senderName} let's go! I'm online right here, just send the challenge 🔥`,
         ]),
         triggerRaceHint: true,
       };
     }
 
     // 3. Greetings (EN + BG)
-    if (/(^|\b)(hi|hello|hey|yo|sup|zdr|zdrasti|здравей|здрасти|привет|как си|wassup)(\b|$)/.test(low)) {
+    if (/(^|\b)(hi|hello|hey|yo|sup|zdr|zdrasti|здравей|здрасти|привет|как си|wassup|dobro|dobyr)(\b|$)/.test(low)) {
       return {
-        reply: pickRandom([
-          `Hey @${senderName}! ${bot.greetingText || `Chilling in ${currentRoomLabel}, what's up?`}`,
-          `Yo @${senderName}! Wanna trade or play a quick match? 😊`,
-          `Heyy @${senderName}! How are your runs going today?`,
+        reply: pickFreshLine([
+          `Hey @${senderName}! Chilling in ${currentRoomLabel}, how's it going?`,
+          `Yo @${senderName}! What's up today? 😊`,
+          `Heyy @${senderName}! How are your runs going?`,
+          `Здрасти @${senderName}! Как си, правим ли trade или игра?`,
+          `Sup @${senderName}! Good seeing you in ${currentRoomLabel}!`,
         ]),
       };
     }
 
     // 4. Trade / price / offer talk (EN + BG)
     if (/(price|how\s*much|offer|trade|swap|buy|sell|deal|цена|колко|оферта|размяна|купувам|продавам)/.test(low)) {
+      const openOffer = findOpenPlayerPublicOffer(senderName, currentSectorForOffer || undefined);
+      if (openOffer && !findActiveSmartBotOffer(bot)) {
+        const item = openOffer.makerItems?.[0] || openOffer.makerItem;
+        return {
+          reply: `@${senderName} saw your offer for [${item.name}], hopping in right now!`,
+          joinOfferId: openOffer.offerId,
+        };
+      }
       if (myOffer && (!currentSectorForOffer || myOffer.sectorId === currentSectorForOffer)) {
         const item = myOffer.makerItems?.[0] || myOffer.makerItem;
         return {
-          reply: `@${senderName} I've got [${item.name}] listed right now! Jump into my offer and let's deal 🤝`,
+          reply: `@${senderName} I've got [${item.name}] up right now — feel free to jump in and offer!`,
         };
       }
       return {
-        reply: pickRandom([
-          `@${senderName} sure, I can post an offer in a sec — or throw one up and I'll check!`,
-          `@${senderName} what are u looking for? I've got some clean items to trade!`,
-          `@${senderName} bet, open an offer and I might hop in.`,
+        reply: pickFreshLine([
+          `@${senderName} sure, I'll list something in a sec — or throw a public offer up and I'll check!`,
+          `@${senderName} what kind of item are u chasing? I can post an offer.`,
+          `@${senderName} I got gold and spare skins, let's make a deal!`,
         ]),
-        triggerOffer: Boolean(currentSectorForOffer && bot.canPostOffers && !myOffer && Math.random() < 0.55),
+        triggerOffer: Boolean(currentSectorForOffer && bot.canPostOffers && !myOffer),
       };
     }
 
-    // 5. Thanks / agreement / laughter
+    // 5. Thanks / agreement / laughter / BG reactions
     if (/(thanks|ty|thx|мерси|благодаря|браво|gg|wp)/.test(low)) {
       return {
-        reply: pickRandom([
+        reply: pickFreshLine([
           `@${senderName} anytime! gl with your runs 🔥`,
           `@${senderName} np at all 😊`,
-          `@${senderName} gg!`,
+          `@${senderName} gg bro!`,
+          `@${senderName} моля, успех!`,
         ]),
       };
     }
 
-    if (/(ok|oke|okay|sure|nice|cool|lol|haha|хаха|супер|добре|ок)/.test(low)) {
+    if (/(ok|oke|okay|sure|nice|cool|lol|haha|хаха|супер|добре|ок|яко|брат)/.test(low)) {
       return {
-        reply: pickRandom([
+        reply: pickFreshLine([
           `@${senderName} yeah for sure 😄`,
-          `@${senderName} haha nice!`,
+          `@${senderName} haha facts!`,
           `@${senderName} let's get it 🔥`,
+          `@${senderName} sounds good to me!`,
+          `@${senderName} супер 😎`,
         ]),
       };
     }
 
-    // 6. General conversational fallback
+    // 6. Questions (anything with ?)
+    if (rawText.includes('?')) {
+      return {
+        reply: pickFreshLine([
+          `@${senderName} tbh just hanging in ${currentRoomLabel} and checking out offers right now.`,
+          `@${senderName} mostly browsing skins and warming up for a couple runs, u?`,
+          `@${senderName} depends what you're looking for! Need me to check an offer or move rooms?`,
+          `@${senderName} good question haha, I'm down for whatever everyone wants to do!`,
+        ]),
+      };
+    }
+
+    // 7. Varied human-like conversational reply (no repetitive "invite me" spam!)
+    const freshLine = pickFreshLine(SMART_SECTOR_CHAT_LINES[bot.personality]);
     return {
-      reply: pickRandom([
-        `@${senderName} yeah I'm right here! wanna trade or head to another room?`,
-        `@${senderName} hmm sounds cool, just tell me where to go or send an offer!`,
-        `@${senderName} ${pickRandom(SMART_SECTOR_CHAT_LINES[bot.personality])}`,
+      reply: pickFreshLine([
+        `@${senderName} ${freshLine}`,
+        `@${senderName} true! ${currentRoomLabel} has been pretty active today.`,
+        `@${senderName} haha fair enough, I'll stick around here for a bit.`,
+        `@${senderName} nice, let me know if you drop an offer!`,
       ]),
     };
   }
@@ -1858,18 +2007,23 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     text: string,
   ) {
     const plan = buildNaturalBotReply(bot, senderName, text, MARKET_SECTOR_DISPLAY[sectorId], sectorId);
-    scheduleTask(`smart:chat:${bot.id}`, 950 + Math.round(Math.random() * 1200), () => {
+    scheduleTask(`smart:chat:${bot.id}`, 850 + Math.round(Math.random() * 1100), () => {
       pushSmartSectorChat(bot, sectorId, plan.reply);
-      if (plan.moveTo) {
+      if (plan.joinOfferId) {
+        const oid = plan.joinOfferId;
+        scheduleTask(`smart:chatjoin:${bot.id}:${oid}`, 900 + Math.round(Math.random() * 900), () => {
+          makeSmartBotJoinOffer(bot, oid, true);
+        });
+      } else if (plan.moveTo) {
         const dest = plan.moveTo;
-        scheduleTask(`smart:move:${bot.id}`, 1600 + Math.round(Math.random() * 1400), () => {
+        scheduleTask(`smart:move:${bot.id}`, 1400 + Math.round(Math.random() * 1200), () => {
           moveSmartBotTo(bot, dest, false);
           if (MARKET_SECTORS.includes(dest as MarketplaceSectorId) && dest !== sectorId) {
             pushSmartSectorChat(bot, dest as MarketplaceSectorId, `Hey @${senderName}, made it here! What's up?`);
           }
         });
       } else if (plan.triggerOffer) {
-        scheduleTask(`smart:reqoffer:${bot.id}`, 2200, () => {
+        scheduleTask(`smart:reqoffer:${bot.id}`, 1800, () => {
           postSmartBotOffer(bot, { sectorId });
         });
       }
@@ -1892,7 +2046,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     // 1. Check if a specific smart bot was mentioned — EVEN if it's in another room (so you can call it over!)
     const mentionedSmart = fleet.find(b => low.includes(b.username.toLowerCase()));
     if (mentionedSmart && (smartBotChatCooldown.get(mentionedSmart.id) || 0) < now) {
-      smartBotChatCooldown.set(mentionedSmart.id, now + 3500);
+      smartBotChatCooldown.set(mentionedSmart.id, now + 3000);
       scheduleBotChatAction(mentionedSmart, sectorId, senderName, text);
       return;
     }
@@ -1901,7 +2055,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     const mentionedMain = low.includes(botLow) || low.includes('marketbot');
     if (cfg.enabled && cfg.sectors.includes(sectorId) && mentionedMain) {
       const last = marketSectorChatCooldown.get(sectorId) || 0;
-      if (now - last >= 4500) {
+      if (now - last >= 4000) {
         marketSectorChatCooldown.set(sectorId, now);
         scheduleTask(`market:chat:${sectorId}`, 900, () => {
           pushSectorChat(sectorId, `🤝 @${senderName} Ready to trade in ${MARKET_SECTOR_DISPLAY[sectorId]}! Open an offer or join mine.`);
@@ -1910,27 +2064,31 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       return;
     }
 
-    // 3. Natural conversational reply from a smart bot in this sector (high chance for direct questions / invites!)
+    // 3. Natural conversational reply from a smart bot in this sector (high chance for offers/questions/invites!)
     if (store.getBotsConfig().smartFleetEnabled === false) return;
     const lastGlobal = marketSectorChatCooldown.get(sectorId) || 0;
-    if (now - lastGlobal < 4500) return;
+    const isOfferCallout = /(free|giveaway|gift|public|offer|оферта|безплат|влез|влизайте|check\s*my|join\s*my)/.test(low);
+    if (!isOfferCallout && now - lastGlobal < 3500) return;
 
     const localCandidates = fleet.filter(
-      b => (smartBotRuntimeLoc.get(b.id) || b.currentSector) === sectorId && (smartBotChatCooldown.get(b.id) || 0) < now,
+      b => (smartBotRuntimeLoc.get(b.id) || b.currentSector) === sectorId && (isOfferCallout || (smartBotChatCooldown.get(b.id) || 0) < now),
     );
     const reqDest = parseRequestedSmartDestination(low);
     const wantsMove = hasMoveIntent(low);
-    const pool = localCandidates.length > 0 ? localCandidates : (reqDest && wantsMove ? fleet : []);
+    const pool = localCandidates.length > 0 ? localCandidates : (reqDest && wantsMove) || isOfferCallout ? fleet : [];
     if (pool.length === 0) return;
 
     const responder = pickRandom(pool);
-    const isDirectIntent = Boolean(reqDest && wantsMove) ||
-      /(hi|hello|hey|yo|sup|zdr|здравей|здрасти|trade|buy|sell|offer|price|цена|колко|оферта|купувам|продавам|anyone|anybody|race|coinflip|rps|ttt|play|играем|ела|хайде|битка)/.test(low);
-    const chance = isDirectIntent ? 95 : Math.min(80, responder.chatChance + 25);
+    const isDirectIntent =
+      isOfferCallout ||
+      Boolean(reqDest && wantsMove) ||
+      text.includes('?') ||
+      /(hi|hello|hey|yo|sup|zdr|здравей|здрасти|trade|buy|sell|price|цена|колко|купувам|продавам|anyone|anybody|race|coinflip|rps|ttt|play|играем|ела|хайде|битка)/.test(low);
+    const chance = isDirectIntent ? 96 : Math.min(82, responder.chatChance + 25);
     if (Math.random() * 100 > chance) return;
 
     marketSectorChatCooldown.set(sectorId, now);
-    smartBotChatCooldown.set(responder.id, now + 7000);
+    smartBotChatCooldown.set(responder.id, now + 5500);
     scheduleBotChatAction(responder, sectorId, senderName, text);
   }
 
@@ -3796,11 +3954,65 @@ export function createBotsEngine(deps: BotsEngineDeps) {
         postMarketBotOffer({ sectorId });
       }
 
+      // 0. Cleanup stale Smart Bot mini-game duels so bots never sit stuck forever!
+      const nowCleanup = Date.now();
+      for (const [tid, table] of [...miniGameTables.entries()]) {
+        const hSmart = Boolean(table.heads.socketId && table.heads.socketId.startsWith('bot:smart:'));
+        const tSmart = Boolean(table.tails.socketId && table.tails.socketId.startsWith('bot:smart:'));
+        if (!hSmart && !tSmart) continue;
+
+        const bothBots = (hSmart || !table.heads.socketId) && (tSmart || !table.tails.socketId);
+        const postExpiredLongAgo = Boolean(
+          table.playAgainPrompt && table.postMatchSummary && nowCleanup > table.postMatchSummary.expiresAt + 12_000,
+        );
+        const singleBotWithSummary = Boolean(bothBots && (table.playAgainPrompt || table.postMatchSummary));
+        if (singleBotWithSummary || postExpiredLongAgo) {
+          if (table.flipTimer) {
+            clearTimeout(table.flipTimer);
+            table.flipTimer = null;
+          }
+          io.to(`minigame:table:${tid}`).emit('minigame:table_closed', {
+            reason: 'Bot duel finished and table was closed automatically.',
+          });
+          for (const [sid, entry] of socketMiniGameTable.entries()) {
+            if (entry.tableId === tid) {
+              socketMiniGameTable.delete(sid);
+              io.sockets.sockets.get(sid)?.leave(`minigame:table:${tid}`);
+            }
+          }
+          miniGameTables.delete(tid);
+          broadcastMiniGameTables(table.gameKind);
+          emitAdminState();
+        }
+      }
+
       // Autonomous Smart Fleet behavior (subtle, human-like pacing)
       if (allCfg.smartFleetEnabled !== false) {
         const fleet = getSmartBotsList().filter(b => b.enabled);
         const targetA = Math.max(0, Math.min(30, Number(allCfg.smartMarketTargetA ?? 10)));
         const countInA = fleet.filter(b => (smartBotRuntimeLoc.get(b.id) || b.currentSector) === 'sector-a').length;
+
+        // 0b. Autonomous sweep: pick up open player public offers waiting > 5s so none go ignored!
+        const waitingPlayerOffers = [...marketOffers.values()].filter(
+          o => !o.buyerSocketId && !isBotSocketId(o.makerSocketId) && now - (o.createdAt || now) > 5000,
+        );
+        if (waitingPlayerOffers.length > 0 && fleet.length > 0) {
+          const openOffer = waitingPlayerOffers.find(isFreeOrCheapOffer) || waitingPlayerOffers[0];
+          const idleInSec = fleet.filter(
+            b =>
+              b.canJoinOffers &&
+              !findActiveSmartBotOffer(b) &&
+              (smartBotRuntimeLoc.get(b.id) || b.currentSector) === openOffer.sectorId,
+          );
+          const idleAny =
+            idleInSec.length > 0
+              ? idleInSec
+              : fleet.filter(b => b.canJoinOffers && !findActiveSmartBotOffer(b));
+          if (idleAny.length > 0) {
+            const joiner = pickRandom(idleAny);
+            makeSmartBotJoinOffer(joiner, openOffer.offerId, true);
+          }
+        }
 
         // 1. Active roaming across Market A/B/C and Mini-Game plazas (especially where real players are!)
         if (fleet.length > 0 && Math.random() < 0.32) {
@@ -3838,11 +4050,11 @@ export function createBotsEngine(deps: BotsEngineDeps) {
             !findActiveSmartBotOffer(b),
         );
         const activeSmartOffers = [...marketOffers.values()].filter(o => o.makerSocketId.startsWith('bot:smart:')).length;
-        if (marketBotsReady.length > 0 && activeSmartOffers < 7 && Math.random() < 0.28) {
+        if (marketBotsReady.length > 0 && activeSmartOffers < 8 && Math.random() < 0.36) {
           const poster = pickRandom(marketBotsReady);
           if ((smartBotActionCooldown.get(poster.id) || 0) < now) {
             const pSec = (smartBotRuntimeLoc.get(poster.id) || poster.currentSector) as MarketplaceSectorId;
-            smartBotActionCooldown.set(poster.id, now + 26_000);
+            smartBotActionCooldown.set(poster.id, now + 22_000);
             postSmartBotOffer(poster, { sectorId: pSec });
           }
         }
@@ -3888,14 +4100,14 @@ export function createBotsEngine(deps: BotsEngineDeps) {
           }
         }
 
-        // 4. Organic solo sector chat
+        // 4. Organic solo sector chat (anti-repeat!)
         if (chatters.length > 0 && now - lastSmartGlobalChatAt > 24_000 && Math.random() < 0.28) {
           const speaker = pickRandom(chatters);
           if ((smartBotChatCooldown.get(speaker.id) || 0) < now) {
             lastSmartGlobalChatAt = now;
             smartBotChatCooldown.set(speaker.id, now + 28_000);
             const sec = (smartBotRuntimeLoc.get(speaker.id) || speaker.currentSector) as MarketplaceSectorId;
-            pushSmartSectorChat(speaker, sec, pickRandom(SMART_SECTOR_CHAT_LINES[speaker.personality]));
+            pushSmartSectorChat(speaker, sec, pickFreshLine(SMART_SECTOR_CHAT_LINES[speaker.personality]));
           }
         }
 

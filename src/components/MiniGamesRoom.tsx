@@ -64,6 +64,7 @@ interface MiniGamesRoomProps {
   onUserUpdate: (u: UserProfile) => void;
   onInviteRace?: (username: string) => void;
   onInviteCoinFlip?: (username: string) => void;
+  onInviteMiniGame?: (username: string, gameKind: MiniGameKind) => void;
   onDirectTrade?: (username: string) => void;
   onLeave: () => void;
 }
@@ -151,6 +152,7 @@ export function MiniGamesRoom({
   initialGameKind = 'coinflip',
   onInviteRace,
   onInviteCoinFlip,
+  onInviteMiniGame,
   onDirectTrade,
   onLeave,
 }: MiniGamesRoomProps) {
@@ -163,6 +165,11 @@ export function MiniGamesRoom({
   const [activeTable, setActiveTable] = useState<MiniGameTableState | null>(null);
   const [tableChatInput, setTableChatInput] = useState('');
   const [chatTab, setChatTab] = useState<'table' | 'public'>('table');
+  const [unreadPublicChat, setUnreadPublicChat] = useState(0);
+  const [unreadTableChat, setUnreadTableChat] = useState(0);
+  const chatTabRef = useRef<'table' | 'public'>('table');
+  chatTabRef.current = chatTab;
+  const lastTableChatLenRef = useRef(0);
   const [errorMsg, setErrorMsg] = useState('');
   const [bannerMsg, setBannerMsg] = useState('');
   const [inspectTarget, setInspectTarget] = useState<string | null>(null);
@@ -263,8 +270,16 @@ export function MiniGamesRoom({
     };
     const onPublicChat = (msg: MiniGameChatMessage) => {
       setRoomChat(prev => [...prev.slice(-49), msg]);
+      if (chatTabRef.current !== 'public' && msg.username !== user.username) {
+        setUnreadPublicChat(c => c + 1);
+      }
     };
     const onTableSync = (tbl: MiniGameTableState) => {
+      const nextLen = tbl.chat?.length || 0;
+      if (nextLen > lastTableChatLenRef.current && chatTabRef.current !== 'table') {
+        setUnreadTableChat(c => c + (nextLen - lastTableChatLenRef.current));
+      }
+      lastTableChatLenRef.current = nextLen;
       setActiveTable(prev => {
         if (prev && prev.tableId === tbl.tableId && prev.status !== 'playing' && tbl.status === 'playing' && !tbl.flipping) {
           sound.countdown(true);
@@ -1741,20 +1756,36 @@ export function MiniGamesRoom({
                 {!bothSeated && !isSpectating && (
                   <div className="flex items-center gap-1 text-[10px]">
                     <button
-                      onClick={() => setChatTab('table')}
-                      className={`px-2 py-0.5 rounded font-bold cursor-pointer ${
+                      onClick={() => {
+                        setChatTab('table');
+                        setUnreadTableChat(0);
+                      }}
+                      className={`relative px-2 py-0.5 rounded font-bold cursor-pointer flex items-center gap-1 ${
                         chatTab === 'table' ? 'bg-amber-400 text-slate-950' : 'bg-slate-800 text-slate-300'
                       }`}
                     >
-                      Table
+                      <span>Table</span>
+                      {unreadTableChat > 0 && chatTab !== 'table' && (
+                        <span className="px-1 rounded-full bg-rose-500 text-white text-[9px] font-num font-extrabold animate-pulse">
+                          {unreadTableChat > 9 ? '9+' : unreadTableChat}
+                        </span>
+                      )}
                     </button>
                     <button
-                      onClick={() => setChatTab('public')}
-                      className={`px-2 py-0.5 rounded font-bold cursor-pointer ${
+                      onClick={() => {
+                        setChatTab('public');
+                        setUnreadPublicChat(0);
+                      }}
+                      className={`relative px-2 py-0.5 rounded font-bold cursor-pointer flex items-center gap-1 ${
                         chatTab === 'public' ? 'bg-emerald-400 text-slate-950' : 'bg-slate-800 text-slate-300'
                       }`}
                     >
-                      Lobby
+                      <span>Lobby</span>
+                      {unreadPublicChat > 0 && chatTab !== 'public' && (
+                        <span className="px-1 rounded-full bg-rose-500 text-white text-[9px] font-num font-extrabold animate-pulse">
+                          {unreadPublicChat > 9 ? '9+' : unreadPublicChat}
+                        </span>
+                      )}
                     </button>
                   </div>
                 )}
@@ -1973,6 +2004,7 @@ export function MiniGamesRoom({
           onClose={() => setInspectTarget(null)}
           onInviteRace={onInviteRace}
           onInviteCoinFlip={onInviteCoinFlip}
+          onInviteMiniGame={onInviteMiniGame}
           onDirectTrade={onDirectTrade}
         />
       )}

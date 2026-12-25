@@ -368,7 +368,11 @@ export function FriendsModal({
           {/* INCOMING FRIEND REQUESTS */}
           {requests.length > 0 && (
             <div className="rounded-xl bg-amber-500/10 border border-amber-400/50 p-2 flex flex-wrap items-center gap-2">
-              <span className="text-xs font-display font-bold text-amber-300 flex items-center gap-1 mr-1">
+              <span className="text-xs font-display font-bold text-amber-300 flex items-center gap-1.5 mr-1">
+                <span className="relative flex h-2 w-2">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75" />
+                  <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-400" />
+                </span>
                 <Sparkles className="w-3.5 h-3.5" /> Requests ({requests.length}):
               </span>
               {requests.map(req => (

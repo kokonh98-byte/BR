@@ -35,6 +35,7 @@ import {
   type MarketplaceOffer,
   type MarketplaceSectorId,
   type MarketplaceTrader,
+  type MiniGameKind,
   type OfferCategory,
   type OutfitCategory,
   type Rarity,
@@ -58,6 +59,7 @@ interface MarketplaceViewProps {
   onUserUpdate?: (u: UserProfile) => void;
   onInviteRace?: (username: string) => void;
   onInviteCoinFlip?: (username: string) => void;
+  onInviteMiniGame?: (username: string, gameKind: MiniGameKind) => void;
   onDirectTrade?: (username: string) => void;
   onLeave: () => void;
 }
@@ -188,6 +190,7 @@ export function MarketplaceView({
   onUserUpdate,
   onInviteRace,
   onInviteCoinFlip,
+  onInviteMiniGame,
   onDirectTrade,
   onLeave,
 }: MarketplaceViewProps) {
@@ -1735,6 +1738,7 @@ export function MarketplaceView({
           onClose={() => setInspectTarget(null)}
           onInviteRace={onInviteRace}
           onInviteCoinFlip={onInviteCoinFlip}
+          onInviteMiniGame={onInviteMiniGame}
           onDirectTrade={onDirectTrade}
         />
       )}

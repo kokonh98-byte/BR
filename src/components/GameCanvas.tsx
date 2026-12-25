@@ -43,6 +43,13 @@ import { sound } from '../utils/sound';
 import { CharacterPreview } from './CharacterPreview';
 import { ItemVisualTile } from './ItemVisualTile';
 import { StaffRankBadge, copyPlayerIdToClipboard } from './RankBadge';
+import {
+  TRACK_BASE_PLAYER_X,
+  TRACK_FIRST_SPAWN_X,
+  TRACK_PX_PER_METER,
+  mulberry32,
+  spawnEndlessPattern,
+} from '../game/raceTrack';
 
 interface GameCanvasProps {
   mode: 'single' | 'multi';
@@ -151,178 +158,6 @@ interface IntermissionInfo {
   standings: RaceStanding[];
 }
 
-function mulberry32(seed: number) {
-  let a = seed >>> 0;
-  return () => {
-    a |= 0;
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-interface SpawnTargetState {
-  objId: number;
-  obstacles: Obstacle[];
-  coins: CoinObj[];
-  powerupOrbs: PowerUpOrb[];
-}
-
-function spawnEndlessPattern(g: SpawnTargetState, baseX: number, rng: () => number): number {
-  const roll = rng();
-
-  if (roll < 0.25) {
-    // Stacked wooden crates
-    const cols = 1 + Math.floor(rng() * 3);
-    for (let c = 0; c < cols; c++) {
-      const stack = c === 1 ? 2 : 1 + Math.floor(rng() * 2);
-      for (let s = 0; s < stack; s++) {
-        g.obstacles.push({
-          id: g.objId++,
-          kind: 'crate',
-          x: baseX + c * 48,
-          yOffset: s * 48,
-          w: 48,
-          h: 48,
-        });
-      }
-      g.coins.push({
-        id: g.objId++,
-        x: baseX + c * 48 + 24,
-        yOffset: stack * 48 + 36,
-        isBlue: rng() < 0.14,
-        collected: false,
-      });
-    }
-    return baseX + cols * 48 + 260 + rng() * 140;
-  }
-
-  if (roll < 0.39) {
-    // Smashable crystal glass block(s) with reward coins
-    const stack = rng() < 0.45 ? 2 : 1;
-    for (let s = 0; s < stack; s++) {
-      g.obstacles.push({
-        id: g.objId++,
-        kind: 'glass',
-        x: baseX,
-        yOffset: s * 48,
-        w: 48,
-        h: 48,
-      });
-    }
-    for (let i = 0; i < 3; i++) {
-      g.coins.push({
-        id: g.objId++,
-        x: baseX + 76 + i * 38,
-        yOffset: 42 + (stack > 1 ? 20 : 0),
-        isBlue: i === 2 && rng() < 0.28,
-        collected: false,
-      });
-    }
-    return baseX + 260 + rng() * 120;
-  }
-
-  if (roll < 0.61) {
-    // Elevated bridge platform on stilts
-    const w = 170 + Math.floor(rng() * 80);
-    g.obstacles.push({
-      id: g.objId++,
-      kind: 'bridge',
-      x: baseX,
-      yOffset: 78,
-      w,
-      h: 22,
-    });
-    for (let cx = 24; cx < w - 20; cx += 42) {
-      g.coins.push({
-        id: g.objId++,
-        x: baseX + cx,
-        yOffset: 132,
-        isBlue: rng() < 0.12,
-        collected: false,
-      });
-    }
-    return baseX + w + 250 + rng() * 130;
-  }
-
-  if (roll < 0.78) {
-    // Spinning sawblade + optional coin arc
-    g.obstacles.push({
-      id: g.objId++,
-      kind: 'saw',
-      x: baseX,
-      yOffset: 0,
-      w: 48,
-      h: 48,
-    });
-    for (let i = -1; i <= 1; i++) {
-      g.coins.push({
-        id: g.objId++,
-        x: baseX + 24 + i * 38,
-        yOffset: 115 - Math.abs(i) * 24,
-        isBlue: i === 0 && rng() < 0.25,
-        collected: false,
-      });
-    }
-    return baseX + 280 + rng() * 140;
-  }
-
-  if (roll < 0.90) {
-    // Overhead laser barrier — Slide under (or double-jump over)!
-    const w = 74;
-    g.obstacles.push({
-      id: g.objId++,
-      kind: 'overhead',
-      x: baseX,
-      yOffset: 44,
-      w,
-      h: 42,
-    });
-    for (let i = 0; i < 3; i++) {
-      g.coins.push({
-        id: g.objId++,
-        x: baseX + 12 + i * 26,
-        yOffset: 18,
-        isBlue: i === 2 && rng() < 0.22,
-        collected: false,
-      });
-    }
-    return baseX + w + 260 + rng() * 130;
-  }
-
-  // Red bounce spring pad + high coin line
-  g.obstacles.push({
-    id: g.objId++,
-    kind: 'spring',
-    x: baseX,
-    yOffset: 0,
-    w: 44,
-    h: 26,
-  });
-  for (let i = 0; i < 4; i++) {
-    g.coins.push({
-      id: g.objId++,
-      x: baseX + 90 + i * 44,
-      yOffset: 165 + Math.sin((i / 3) * Math.PI) * 50,
-      isBlue: i === 2 && rng() < 0.35,
-      collected: false,
-    });
-  }
-  if (rng() < 0.14) {
-    const orbKeys: PowerUpKey[] = ['shield', 'magnet', 'doubleCoins', 'speed', 'dash', 'rocket'];
-    const pickedKey = orbKeys[Math.floor(rng() * orbKeys.length)];
-    g.powerupOrbs.push({
-      id: g.objId++,
-      key: pickedKey,
-      x: baseX + 160,
-      yOffset: 145 + rng() * 55,
-      collected: false,
-    });
-  }
-  return baseX + 340 + rng() * 130;
-}
-
 const HOTBAR_KEYS: Array<{ key: PowerUpKey; shortcut: string }> = [
   { key: 'rocket', shortcut: 'B' },
   { key: 'speed', shortcut: 'N' },
@@ -368,6 +203,10 @@ export function GameCanvas({
   const hudPrevRef = useRef({ score: 0, gold: 0, blue: 0, scoreMilestone: 0 });
   const hudFloaterSeqRef = useRef(1);
   const [liveRivals, setLiveRivals] = useState<Array<{ id: string; username: string; score: number; alive: boolean }>>([]);
+  const [rankDeltas, setRankDeltas] = useState<Record<string, { dir: 'up' | 'down'; diff: number; seq: number }>>({});
+  const prevRankMapRef = useRef<Record<string, number>>({});
+  const rankDeltaSeqRef = useRef(1);
+  const rankDeltaClearTimerRef = useRef<number | null>(null);
   const [verifiedDone, setVerifiedDone] = useState(false);
   const [failStats, setFailStats] = useState({
     score: 0,
@@ -400,7 +239,10 @@ export function GameCanvas({
   const [wagerItems, setWagerItems] = useState<TradeItemRef[]>([]);
   const [showInviteDrawer, setShowInviteDrawer] = useState(false);
   const [lobbyFriends, setLobbyFriends] = useState<FriendStatusEntry[]>([]);
+  const [lobbyBots, setLobbyBots] = useState<Array<{ id: string; username: string; skin: string; personality?: string; online: boolean }>>([]);
   const [invitedFriendMap, setInvitedFriendMap] = useState<Record<string, boolean>>({});
+  const [botJoinNotice, setBotJoinNotice] = useState('');
+  const botNoticeTimerRef = useRef<number | null>(null);
   const [currentRound, setCurrentRound] = useState(1);
   const [maxRounds, setMaxRounds] = useState(3);
   const [showPointsModal, setShowPointsModal] = useState(false);
@@ -569,7 +411,7 @@ export function GameCanvas({
     g.powerupOrbs = [];
     g.particles = [];
     g.shake = 0;
-    g.nextSpawnX = 480;
+    g.nextSpawnX = TRACK_FIRST_SPAWN_X;
     g.objId = 1;
     g.rng = mulberry32(seed);
     g.standingOnTop = false;
@@ -744,6 +586,11 @@ export function GameCanvas({
             existing.skin = p.skin;
             existing.equipped = p.equipped;
             existing.dog = p.dog;
+            existing.y = typeof p.y === 'number' ? p.y : existing.y;
+            existing.vy = typeof p.vy === 'number' ? p.vy : existing.vy;
+            existing.sliding = Boolean(p.sliding);
+            existing.flipAngle = typeof p.flipAngle === 'number' ? p.flipAngle : existing.flipAngle;
+            existing.pxOffset = typeof p.pxOffset === 'number' ? p.pxOffset : existing.pxOffset;
             if (p.score > existing.score) existing.score = p.score;
           }
         } else if (data.phase === 'lobby') {
@@ -786,6 +633,13 @@ export function GameCanvas({
         } else {
           curRender.lastMs = performance.now();
         }
+      }
+    };
+
+    const onPositions = (runners: OpponentRunner[]) => {
+      if (!Array.isArray(runners)) return;
+      for (const p of runners) {
+        if (p && p.id && p.id !== socket.id) onRunner(p);
       }
     };
 
@@ -876,6 +730,7 @@ export function GameCanvas({
         setSpectateTargetId(null);
         setSpectateTargetName('');
         resetRunState(data.seed, true);
+        gRef.current.lastPosEmitMs = 0;
         gRef.current.runStartMs = performance.now();
         gRef.current.phase = 'playing';
         setPhase('playing');
@@ -932,11 +787,26 @@ export function GameCanvas({
       setPhase('lobby');
     };
 
+    const onBotJoined = (data: { byUsername?: string; botUsername?: string; roomId?: string; count?: number }) => {
+      const name = data?.botUsername || data?.byUsername || 'Bot';
+      sound.coin();
+      setBotJoinNotice(`🤖 ${name} joined the lobby${data?.count ? ` (${data.count}/4)` : ''}!`);
+      if (botNoticeTimerRef.current) window.clearTimeout(botNoticeTimerRef.current);
+      botNoticeTimerRef.current = window.setTimeout(() => setBotJoinNotice(''), 3600);
+      setInvitedFriendMap(prev => {
+        const next = { ...prev };
+        delete next[name];
+        return next;
+      });
+    };
+
     socket.on('race:state', onState);
     socket.on('race:runner', onRunner);
+    socket.on('race:positions', onPositions);
     socket.on('race:chat_history', onChatHistory);
     socket.on('race:chat', onChat);
     socket.on('race:error', onRaceError);
+    socket.on('race:bot_joined', onBotJoined);
     socket.on('race:round_end', onRoundEnd);
     socket.on('race:round_countdown', onRoundCountdown);
     socket.on('race:round_start', onRoundStart);
@@ -947,12 +817,15 @@ export function GameCanvas({
       clearCountdownTimers();
       if (intermissionTimerRef.current) clearInterval(intermissionTimerRef.current);
       if (podiumTimerRef.current) clearInterval(podiumTimerRef.current);
+      if (botNoticeTimerRef.current) window.clearTimeout(botNoticeTimerRef.current);
       socket.emit('race:leave');
       socket.off('race:state', onState);
       socket.off('race:runner', onRunner);
+      socket.off('race:positions', onPositions);
       socket.off('race:chat_history', onChatHistory);
       socket.off('race:chat', onChat);
       socket.off('race:error', onRaceError);
+      socket.off('race:bot_joined', onBotJoined);
       socket.off('race:round_end', onRoundEnd);
       socket.off('race:round_countdown', onRoundCountdown);
       socket.off('race:round_start', onRoundStart);
@@ -960,6 +833,40 @@ export function GameCanvas({
       socket.off('race:podium_end', onPodiumEnd);
     };
   }, [mode, socket, raceRoomId, token, beginCountdown, resetRunState, clearCountdownTimers]);
+
+  // Smooth rank-change animation tracker for live multiplayer race HUD
+  useEffect(() => {
+    if (mode !== 'multi' || liveRivals.length === 0) {
+      prevRankMapRef.current = {};
+      return;
+    }
+    const prev = prevRankMapRef.current;
+    const nextMap: Record<string, number> = {};
+    const updates: Record<string, { dir: 'up' | 'down'; diff: number; seq: number }> = {};
+    let changed = false;
+
+    liveRivals.forEach((r, idx) => {
+      nextMap[r.id] = idx;
+      if (prev[r.id] !== undefined && prev[r.id] !== idx) {
+        const movedUp = idx < prev[r.id];
+        updates[r.id] = {
+          dir: movedUp ? 'up' : 'down',
+          diff: Math.abs(prev[r.id] - idx),
+          seq: rankDeltaSeqRef.current++,
+        };
+        changed = true;
+      }
+    });
+    prevRankMapRef.current = nextMap;
+
+    if (changed) {
+      setRankDeltas(cur => ({ ...cur, ...updates }));
+      if (rankDeltaClearTimerRef.current) window.clearTimeout(rankDeltaClearTimerRef.current);
+      rankDeltaClearTimerRef.current = window.setTimeout(() => {
+        setRankDeltas({});
+      }, 1250);
+    }
+  }, [liveRivals, mode]);
 
   useEffect(() => {
     const el = chatBoxRef.current;
@@ -1432,7 +1339,7 @@ export function GameCanvas({
 
     const syncObstaclesToWorldX = (g: typeof gRef.current, targetWorldX: number, vw: number) => {
       const rng = mulberry32(g.roundSeed);
-      let spawnX = 480;
+      let spawnX = TRACK_FIRST_SPAWN_X;
       g.obstacles = [];
       g.coins = [];
       g.powerupOrbs = [];
@@ -1889,15 +1796,17 @@ export function GameCanvas({
         }
 
         if (target && target.alive) {
-          const desiredWorldX = Math.max(0, target.score * 28);
-          if (Math.abs(desiredWorldX - g.worldX) > 260) {
+          const isBotTarget = target.id.startsWith('bot:');
+          const camOffsetFix = isBotTarget ? TRACK_BASE_PLAYER_X - basePlayerX : 0;
+          const desiredWorldX = Math.max(0, target.score * TRACK_PX_PER_METER + camOffsetFix);
+          if (Math.abs(desiredWorldX - g.worldX) > 220) {
             syncObstaclesToWorldX(g, desiredWorldX, w);
           } else {
             const estSpeed = 4.8 + Math.min(7.8, target.score / 250);
-            const step = Math.max(0, (estSpeed + (desiredWorldX - g.worldX) * 0.14) * dt);
+            const step = Math.max(0, (estSpeed + (desiredWorldX - g.worldX) * 0.24) * dt);
             g.speed = step / dt;
             g.worldX += step;
-            g.score = g.worldX / 28;
+            g.score = Math.max(0, (g.worldX - camOffsetFix) / TRACK_PX_PER_METER);
             for (const o of g.obstacles) o.x -= step;
             for (const c of g.coins) c.x -= step;
             for (const orb of g.powerupOrbs) orb.x -= step;
@@ -2035,7 +1944,8 @@ export function GameCanvas({
 
       // Draw multiplayer opponents (and featured spectate target at basePlayerX!)
       if (mode === 'multi') {
-        const lerpF = Math.min(1, 0.3 * dt);
+        const lerpF = Math.min(1, 0.36 * dt);
+        const lerpY = Math.min(1, 0.48 * dt);
         for (const op of opponentsRef.current.values()) {
           const curR = opponentRenderRef.current.get(op.id);
           const targetScore = Number(op.score || 0);
@@ -2049,7 +1959,7 @@ export function GameCanvas({
               lastMs: now,
             });
           } else {
-            curR.y += (targetY - curR.y) * lerpF;
+            curR.y += (targetY - curR.y) * lerpY;
             curR.score += (targetScore - curR.score) * lerpF;
             curR.pxOffset += (targetPx - curR.pxOffset) * lerpF;
           }
@@ -2063,6 +1973,9 @@ export function GameCanvas({
             ? (spectatedRender?.score ?? spectatedOp?.score ?? g.score)
             : g.score;
 
+        const offLeft: Array<{ name: string; dist: number }> = [];
+        const offRight: Array<{ name: string; dist: number }> = [];
+
         for (const op of opponentsRef.current.values()) {
           if (!op.alive) continue;
           const sr = opponentRenderRef.current.get(op.id);
@@ -2073,7 +1986,14 @@ export function GameCanvas({
           const relX = isFeatured
             ? basePlayerX + drawPxOff
             : basePlayerX + (drawScore - camScore) * 14 + drawPxOff;
-          if (relX < -80 || relX > w + 80) continue;
+          if (relX < -40) {
+            offLeft.push({ name: op.username, dist: Math.round(camScore - drawScore) });
+            continue;
+          }
+          if (relX > w + 40) {
+            offRight.push({ name: op.username, dist: Math.round(drawScore - camScore) });
+            continue;
+          }
           ctx.save();
           ctx.globalAlpha = isFeatured ? 1 : 0.78;
           drawRunnerCharacter(ctx, relX, groundY - drawY, {
@@ -2094,6 +2014,46 @@ export function GameCanvas({
           ctx.textAlign = 'center';
           ctx.strokeText(op.username, relX, groundY - drawY - (op.sliding ? 64 : 102));
           ctx.fillText(op.username, relX, groundY - drawY - (op.sliding ? 64 : 102));
+          ctx.restore();
+        }
+
+        // Sleek off-screen rival distance arrows on canvas edges
+        if (g.phase === 'playing' || g.phase === 'spectating') {
+          ctx.save();
+          ctx.font = 'bold 11px Fredoka, sans-serif';
+          ctx.textBaseline = 'middle';
+          offRight.slice(0, 3).forEach((item, idx) => {
+            const ay = groundY - 82 - idx * 28;
+            const label = `${item.name.slice(0, 8)} +${Math.max(1, item.dist)}m ▸`;
+            const tw = ctx.measureText(label).width;
+            const bw = tw + 16;
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+            ctx.strokeStyle = 'rgba(52, 211, 153, 0.75)';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.roundRect(w - bw - 10, ay - 11, bw, 22, 11);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#6ee7b7';
+            ctx.textAlign = 'right';
+            ctx.fillText(label, w - 18, ay + 0.5);
+          });
+          offLeft.slice(0, 3).forEach((item, idx) => {
+            const ay = groundY - 82 - idx * 28;
+            const label = `◂ ${item.name.slice(0, 8)} -${Math.max(1, item.dist)}m`;
+            const tw = ctx.measureText(label).width;
+            const bw = tw + 16;
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+            ctx.strokeStyle = 'rgba(251, 113, 133, 0.75)';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.roundRect(10, ay - 11, bw, 22, 11);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#fda4af';
+            ctx.textAlign = 'left';
+            ctx.fillText(label, 18, ay + 0.5);
+          });
           ctx.restore();
         }
       }
@@ -2305,30 +2265,72 @@ export function GameCanvas({
         </div>
       </div>
 
-      {/* LIVE MULTIPLAYER RIVALS HUD */}
-      {mode === 'multi' && (phase === 'playing' || phase === 'countdown' || phase === 'spectating') && liveRivals.length > 0 && (
-        <div className="hidden sm:flex absolute top-3 left-1/2 -translate-x-1/2 z-10 items-center gap-1.5 bg-slate-950/75 backdrop-blur-md border border-white/15 rounded-full px-3 py-1 pointer-events-none shadow-lg">
-          <span className="px-2 py-0.5 rounded-full bg-amber-400/20 border border-amber-400/50 text-amber-300 font-display text-[11px] font-bold">
-            R{currentRound}/{maxRounds}
-          </span>
-          {liveRivals.slice(0, 4).map((r, idx) => (
-            <div
-              key={r.id}
-              className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold ${
-                r.id === socket?.id
-                  ? 'bg-sky-500/30 text-sky-200 border border-sky-400/50'
-                  : r.id === spectateTargetId
-                    ? 'bg-amber-400/30 text-amber-200 border border-amber-300'
-                    : 'text-slate-200'
-              } ${!r.alive ? 'opacity-50 line-through' : ''}`}
-            >
-              <span className="font-num text-amber-300">#{idx + 1}</span>
-              <span className="max-w-[76px] truncate">{r.username}</span>
-              <span className="font-num text-slate-300">{r.score}m</span>
-            </div>
-          ))}
-        </div>
-      )}
+      {/* LIVE MULTIPLAYER RIVALS HUD (with smooth rank-change animations & live distance deltas) */}
+      {mode === 'multi' && (phase === 'playing' || phase === 'countdown' || phase === 'spectating') && liveRivals.length > 0 && (() => {
+        const myId = socket?.id || 'me';
+        const myEntry = liveRivals.find(r => r.id === myId);
+        const myDist = myEntry ? myEntry.score : hud.score;
+        return (
+          <div className="flex absolute top-2.5 sm:top-3 left-1/2 -translate-x-1/2 z-10 max-w-[92vw] overflow-x-auto items-center gap-1 sm:gap-1.5 bg-slate-950/80 backdrop-blur-md border border-white/15 rounded-full px-2 sm:px-3 py-1 pointer-events-none shadow-xl">
+            <span className="shrink-0 px-1.5 sm:px-2 py-0.5 rounded-full bg-amber-400/20 border border-amber-400/50 text-amber-300 font-display text-[10px] sm:text-[11px] font-bold">
+              R{currentRound}/{maxRounds}
+            </span>
+            {liveRivals.slice(0, 4).map((r, idx) => {
+              const isMe = r.id === myId;
+              const delta = rankDeltas[r.id];
+              const gap = r.score - myDist;
+              const gapText = isMe ? 'YOU' : gap === 0 ? '±0m' : gap > 0 ? `+${gap}m` : `${gap}m`;
+              return (
+                <div
+                  key={r.id}
+                  className={`shrink-0 flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold transition-all duration-300 ${
+                    delta?.dir === 'up'
+                      ? 'scale-105 ring-1 ring-emerald-400/80 bg-emerald-500/25'
+                      : delta?.dir === 'down'
+                        ? 'scale-95 ring-1 ring-rose-400/70 bg-rose-500/20'
+                        : ''
+                  } ${
+                    isMe
+                      ? 'bg-sky-500/30 text-sky-200 border border-sky-400/60'
+                      : r.id === spectateTargetId
+                        ? 'bg-amber-400/30 text-amber-200 border border-amber-300'
+                        : 'text-slate-200 border border-transparent'
+                  } ${!r.alive ? 'opacity-50 line-through' : ''}`}
+                >
+                  <span className={`font-num ${idx === 0 ? 'text-amber-300' : idx === 1 ? 'text-slate-200' : 'text-amber-600'}`}>
+                    #{idx + 1}
+                  </span>
+                  {delta && (
+                    <span
+                      key={delta.seq}
+                      className={`text-[9px] font-black leading-none animate-bounce ${
+                        delta.dir === 'up' ? 'text-emerald-300' : 'text-rose-300'
+                      }`}
+                    >
+                      {delta.dir === 'up' ? '▲' : '▼'}
+                    </span>
+                  )}
+                  <span className="max-w-[54px] sm:max-w-[76px] truncate">{r.username}</span>
+                  <span className="font-num text-slate-300 hidden sm:inline">{r.score}m</span>
+                  <span
+                    className={`font-num text-[9px] sm:text-[10px] px-1 rounded ${
+                      isMe
+                        ? 'text-sky-200 bg-sky-500/20'
+                        : gap > 0
+                          ? 'text-emerald-300 bg-emerald-500/15'
+                          : gap < 0
+                            ? 'text-rose-300 bg-rose-500/15'
+                            : 'text-amber-200 bg-amber-500/15'
+                    }`}
+                  >
+                    {gapText}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })()}
 
       {/* SPECTATOR CAMERA CONTROLS BAR */}
       {mode === 'multi' && phase === 'spectating' && (
@@ -2677,6 +2679,9 @@ export function GameCanvas({
                           apiFetch<{ friends: FriendStatusEntry[] }>('/api/friends', { token })
                             .then(res => setLobbyFriends((res?.friends || []).filter(f => f.online)))
                             .catch(() => {});
+                          apiFetch<{ bots: Array<{ id: string; username: string; skin: string; personality?: string; online: boolean }> }>('/api/race/available-bots', { token })
+                            .then(res => setLobbyBots(res?.bots || []))
+                            .catch(() => {});
                         }
                         return next;
                       });
@@ -2684,7 +2689,7 @@ export function GameCanvas({
                     className="arcade-btn px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 border border-slate-950 text-slate-950 font-display text-xs font-extrabold flex items-center gap-1 cursor-pointer"
                   >
                     <UserPlus className="w-3.5 h-3.5" />
-                    <span>Invite Friend</span>
+                    <span>Invite Friend / Bot</span>
                   </button>
                   <button
                     type="button"
@@ -2713,45 +2718,106 @@ export function GameCanvas({
                 </div>
               </div>
 
+              {botJoinNotice && (
+                <div className="mt-2 rounded-xl bg-emerald-500/20 border border-emerald-400/60 px-3 py-1.5 text-xs font-bold text-emerald-200 flex items-center justify-between">
+                  <span>{botJoinNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setBotJoinNotice('')}
+                    className="text-emerald-300 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
               {showInviteDrawer && (
-                <div className="mt-2.5 rounded-xl bg-slate-800/95 border border-emerald-400/50 p-2.5 flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-xs font-bold text-emerald-300">
-                    {isPrivateLobby
-                      ? 'Invite an online friend directly to this Private Lobby:'
-                      : 'Invite an online friend (opens a Private Race Lobby):'}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {lobbyFriends.length === 0 ? (
-                      <span className="text-xs text-slate-400">No friends currently online.</span>
-                    ) : (
-                      lobbyFriends.map(f => (
-                        <button
-                          key={f.username}
-                          onClick={() => {
-                            sound.click();
-                            setInvitedFriendMap(prev => ({ ...prev, [f.username]: true }));
-                            socket?.emit('race:private_invite', {
-                              targetUsername: f.username,
-                              roomId: isPrivateLobby ? raceRoomId : undefined,
-                            });
-                          }}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer ${
-                            invitedFriendMap[f.username]
-                              ? 'bg-amber-400 text-slate-950'
-                              : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
-                          }`}
-                        >
-                          <span>{f.username}</span>
-                          <span>{invitedFriendMap[f.username] ? '✓ Invited' : '+ Invite'}</span>
-                        </button>
-                      ))
-                    )}
+                <div className="mt-2.5 rounded-xl bg-slate-800/95 border border-emerald-400/50 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-emerald-300">
+                      {isPrivateLobby
+                        ? 'Invite online friends or bots directly to this Private Lobby:'
+                        : 'Invite online friends or bots into this lobby (up to 4/4):'}
+                    </div>
                     <button
                       onClick={() => setShowInviteDrawer(false)}
-                      className="p-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-300 cursor-pointer"
+                      className="p-1 rounded bg-slate-700 hover:bg-slate-600 text-slate-300 cursor-pointer shrink-0"
                     >
                       <X className="w-3.5 h-3.5" />
                     </button>
+                  </div>
+
+                  {/* Online Friends */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mr-1">Friends:</span>
+                    {lobbyFriends.length === 0 ? (
+                      <span className="text-xs text-slate-400">No friends currently online.</span>
+                    ) : (
+                      lobbyFriends.map(f => {
+                        const alreadyHere = lobbyPlayers.some(p => p.username.toLowerCase() === f.username.toLowerCase());
+                        return (
+                          <button
+                            key={f.username}
+                            disabled={alreadyHere || lobbyPlayers.length >= 4}
+                            onClick={() => {
+                              sound.click();
+                              setInvitedFriendMap(prev => ({ ...prev, [f.username]: true }));
+                              socket?.emit('race:private_invite', {
+                                targetUsername: f.username,
+                                roomId: raceRoomId,
+                              });
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                              alreadyHere
+                                ? 'bg-slate-700 text-emerald-300 border border-emerald-500/40'
+                                : invitedFriendMap[f.username]
+                                  ? 'bg-amber-400 text-slate-950'
+                                  : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                            }`}
+                          >
+                            <span>{f.username}</span>
+                            <span>{alreadyHere ? '✓ In Lobby' : invitedFriendMap[f.username] ? '✓ Invited' : '+ Invite'}</span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {/* Online Smart Bots (can invite multiple up to 4/4!) */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/10">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-sky-300 mr-1">🤖 Online Bots:</span>
+                    {lobbyBots.length === 0 ? (
+                      <span className="text-xs text-slate-400">No bots available right now.</span>
+                    ) : (
+                      lobbyBots.map(b => {
+                        const alreadyHere = lobbyPlayers.some(p => p.username.toLowerCase() === b.username.toLowerCase());
+                        const isFull = lobbyPlayers.length >= 4;
+                        return (
+                          <button
+                            key={b.id || b.username}
+                            disabled={alreadyHere || isFull}
+                            onClick={() => {
+                              sound.click();
+                              setInvitedFriendMap(prev => ({ ...prev, [b.username]: true }));
+                              socket?.emit('race:private_invite', {
+                                targetUsername: b.username,
+                                roomId: raceRoomId,
+                              });
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                              alreadyHere
+                                ? 'bg-slate-700 text-sky-300 border border-sky-400/50'
+                                : invitedFriendMap[b.username]
+                                  ? 'bg-amber-400 text-slate-950'
+                                  : 'bg-sky-500 hover:bg-sky-400 text-slate-950'
+                            }`}
+                          >
+                            <span>🤖 {b.username}</span>
+                            <span>{alreadyHere ? '✓ In Lobby' : invitedFriendMap[b.username] ? 'Joining...' : isFull ? 'Full' : '+ Invite'}</span>
+                          </button>
+                        );
+                      })
+                    )}
                   </div>
                 </div>
               )}

@@ -30,6 +30,7 @@ import {
   hasStaffPermission,
   isStaffRank,
   type InspectedPlayerProfile,
+  type MiniGameKind,
   type OutfitCategory,
   type PrankEffectId,
   type TradeItemRef,
@@ -51,6 +52,7 @@ interface PlayerInspectorModalProps {
   onClose: () => void;
   onInviteRace?: (username: string) => void;
   onInviteCoinFlip?: (username: string) => void;
+  onInviteMiniGame?: (username: string, gameKind: MiniGameKind) => void;
   onDirectTrade?: (username: string) => void;
 }
 
@@ -134,6 +136,7 @@ export function PlayerInspectorModal({
   onClose,
   onInviteRace,
   onInviteCoinFlip,
+  onInviteMiniGame,
   onDirectTrade,
 }: PlayerInspectorModalProps) {
   const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
@@ -283,6 +286,11 @@ export function PlayerInspectorModal({
                     >
                       {profile.online ? '● Online' : '○ Offline'}
                     </span>
+                    {profile.isBot && (
+                      <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold bg-sky-500/20 text-sky-300 border border-sky-400/40">
+                        🤖 Bot
+                      </span>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
@@ -397,8 +405,8 @@ export function PlayerInspectorModal({
                 )}
               </div>
 
-              {/* Compact Action Row (Always 3 columns on phone & desktop) */}
-              {!isSelf && profile.online && (onInviteRace || onInviteCoinFlip || onDirectTrade) && (
+              {/* Compact Action Row (Real players only — bots show full Challenge Games card below) */}
+              {!isSelf && profile.online && !profile.isBot && (onInviteRace || onInviteCoinFlip || onDirectTrade) && (
                 <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
                   {onInviteRace && (
                     <button
@@ -451,8 +459,83 @@ export function PlayerInspectorModal({
                 </div>
               )}
 
-              {/* Compact Prank Picker ("ПАКОСТИ") */}
-              {!isSelf && profile.online && token && (
+              {/* Challenge Games List for Bots (replaces Pranks) */}
+              {!isSelf && profile.online && profile.isBot && (
+                <div className="rounded-xl bg-gradient-to-r from-sky-950/65 via-indigo-950/60 to-slate-950/85 border border-sky-400/45 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-[10px] font-display font-extrabold text-sky-300 uppercase tracking-wider">
+                      <Swords className="w-3.5 h-3.5" />
+                      <span>Challenge {profile.username}</span>
+                    </div>
+                    <span className="text-[9px] font-bold text-slate-400">Pick any game</span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                    {onInviteRace && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sound.click();
+                          onInviteRace(profile.username);
+                          onClose();
+                        }}
+                        className="arcade-btn py-2 px-2 rounded-xl bg-gradient-to-b from-sky-500 to-blue-700 border border-slate-950 text-white font-display text-[10px] sm:text-[11px] font-extrabold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+                      >
+                        <span>🏁</span>
+                        <span>1v1 Race</span>
+                      </button>
+                    )}
+                    {(
+                      [
+                        { kind: 'coinflip', icon: '🪙', label: 'CoinFlip', cls: 'from-amber-400 to-orange-600 text-slate-950' },
+                        { kind: 'tictactoe', icon: '⭕', label: 'Tic-Tac-Toe', cls: 'from-emerald-400 to-teal-600 text-slate-950' },
+                        { kind: 'dotsandboxes', icon: '🔲', label: 'Dots & Boxes', cls: 'from-cyan-400 to-sky-600 text-slate-950' },
+                        { kind: 'mills', icon: '⚫', label: 'Morris', cls: 'from-violet-400 to-purple-600 text-white' },
+                        { kind: 'rps', icon: '✊', label: 'RPS Duel', cls: 'from-rose-400 to-pink-600 text-white' },
+                      ] as Array<{ kind: MiniGameKind; icon: string; label: string; cls: string }>
+                    ).map(g => {
+                      const handler =
+                        onInviteMiniGame
+                          ? () => onInviteMiniGame(profile.username, g.kind)
+                          : g.kind === 'coinflip' && onInviteCoinFlip
+                            ? () => onInviteCoinFlip(profile.username)
+                            : null;
+                      if (!handler) return null;
+                      return (
+                        <button
+                          key={g.kind}
+                          type="button"
+                          onClick={() => {
+                            sound.click();
+                            handler();
+                            onClose();
+                          }}
+                          className={`arcade-btn py-2 px-2 rounded-xl bg-gradient-to-b ${g.cls} border border-slate-950 font-display text-[10px] sm:text-[11px] font-extrabold flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap`}
+                        >
+                          <span>{g.icon}</span>
+                          <span>{g.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {onDirectTrade && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sound.click();
+                        onDirectTrade(profile.username);
+                        onClose();
+                      }}
+                      className="arcade-btn w-full py-2 px-3 rounded-xl bg-gradient-to-b from-emerald-400 to-emerald-600 border border-slate-950 text-slate-950 font-display text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Handshake className="w-3.5 h-3.5 shrink-0" />
+                      <span>Trade with {profile.username}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Compact Prank Picker ("ПАКОСТИ") — Real players only */}
+              {!isSelf && profile.online && !profile.isBot && token && (
                 <div className="rounded-xl bg-gradient-to-r from-fuchsia-950/60 via-purple-950/60 to-slate-950/80 border border-fuchsia-400/45 p-2 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1 text-[10px] font-display font-extrabold text-fuchsia-300 uppercase tracking-wider">
@@ -577,8 +660,8 @@ export function PlayerInspectorModal({
                 </div>
               )}
 
-              {/* Compact Staff Quick Actions (Fixed double JSON.stringify bug!) */}
-              {!isSelf && currentUser && (isStaffRank(currentUser.rank) || hasAnyCommandPermission(currentUser)) && token && (
+              {/* Compact Staff Quick Actions — Real players only */}
+              {!isSelf && !profile.isBot && currentUser && (isStaffRank(currentUser.rank) || hasAnyCommandPermission(currentUser)) && token && (
                 <div className="rounded-xl bg-rose-950/35 border border-rose-500/40 px-2.5 py-2 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[10px] font-display font-extrabold uppercase tracking-wider text-rose-300">

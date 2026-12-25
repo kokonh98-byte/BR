@@ -100,6 +100,7 @@ export default function App() {
   const [onlineCount, setOnlineCount] = useState(1);
   const [onlineFriendsCount, setOnlineFriendsCount] = useState(0);
   const [pendingFriendRequests, setPendingFriendRequests] = useState(0);
+  const [unreadNavCount, setUnreadNavCount] = useState(0);
   const [toast, setToast] = useState('');
   const [announcement, setAnnouncement] = useState('');
   const [spamMuteAlert, setSpamMuteAlert] = useState<{ message: string; durationSec: number } | null>(null);
@@ -240,6 +241,16 @@ export default function App() {
     }
     return unsub;
   }, []);
+
+  // Track active screen for Daily Game Analytics (countVisit: false so only auth/connect increments daily visit count)
+  useEffect(() => {
+    if (!token || !user || screen === 'auth') return;
+    apiFetch('/api/analytics/visit', {
+      method: 'POST',
+      token,
+      body: { screen, countVisit: false },
+    }).catch(() => {});
+  }, [screen, token, user?.username]);
 
   const showToastRef = useRef(showToast);
   showToastRef.current = showToast;
@@ -509,6 +520,12 @@ export default function App() {
     s.on('race:invite_incoming', (inv: PrivateRaceInvitePayload) => {
       sound.powerup();
       setIncomingRaceInvite(inv);
+      setUnreadNavCount(c => c + 1);
+    });
+    s.on('race:bot_joined', (d: { botUsername?: string; byUsername?: string; count?: number }) => {
+      const name = d?.botUsername || d?.byUsername || 'Bot';
+      sound.coin();
+      showToastRef.current(`🤖 ${name} joined the race lobby${d?.count ? ` (${d.count}/4)` : ''}!`);
     });
     s.on('race:invite_sent', (d: { targetUsername: string; roomId?: RaceLobbyId }) => {
       if (d?.roomId) setPendingRaceInvite({ targetUsername: d.targetUsername, roomId: d.roomId });
@@ -538,6 +555,7 @@ export default function App() {
     s.on('minigame:invite_incoming', (inv: MiniGameInvitePayload) => {
       sound.powerup();
       setIncomingMiniInvite(inv);
+      setUnreadNavCount(c => c + 1);
     });
     s.on('minigame:invite_sent', (d: { targetUsername: string; gameKind: MiniGameKind; inviteId?: string }) => {
       setPendingMiniInvite({ targetUsername: d.targetUsername, gameKind: d.gameKind, inviteId: d.inviteId });
@@ -572,6 +590,7 @@ export default function App() {
     s.on('trade:incoming', (inv: { tradeId: string; fromUsername: string; fromSkin: string }) => {
       sound.powerup();
       setIncomingTrade(inv);
+      setUnreadNavCount(c => c + 1);
     });
     s.on('trade:sent', (d: { toUsername: string }) => {
       showToastRef.current(`Trade request sent to ${d.toUsername}...`);
@@ -1027,6 +1046,10 @@ export default function App() {
             socket?.emit('minigame:invite', { targetUsername, gameKind: 'coinflip' });
             showToast(`CoinFlip battle invite sent to ${targetUsername}!`);
           }}
+          onInviteMiniGame={(targetUsername, gameKind) => {
+            socket?.emit('minigame:invite', { targetUsername, gameKind });
+            showToast(`Challenge invite (${gameKind}) sent to ${targetUsername}!`);
+          }}
           onDirectTrade={targetUsername => socket?.emit('trade:invite_friend', { targetUsername })}
           onLeave={() => setScreen('menu')}
         />
@@ -1042,6 +1065,10 @@ export default function App() {
             socket?.emit('minigame:invite', { targetUsername, gameKind: 'coinflip' });
             showToast(`CoinFlip battle invite sent to ${targetUsername}!`);
           }}
+          onInviteMiniGame={(targetUsername, gameKind) => {
+            socket?.emit('minigame:invite', { targetUsername, gameKind });
+            showToast(`Challenge invite (${gameKind}) sent to ${targetUsername}!`);
+          }}
           onDirectTrade={targetUsername => socket?.emit('trade:invite_friend', { targetUsername })}
           onLeave={() => setScreen('menu')}
         />
@@ -1051,10 +1078,17 @@ export default function App() {
           onlineCount={onlineCount}
           onlineFriendsCount={onlineFriendsCount}
           pendingFriendRequests={pendingFriendRequests}
+          unreadMessagesCount={unreadNavCount}
           onPlaySingle={() => setShowSingleChooser(true)}
-          onPlayMulti={() => setShowMultiChooser(true)}
+          onPlayMulti={() => {
+            setUnreadNavCount(0);
+            setShowMultiChooser(true);
+          }}
           onOpenInventory={() => setScreen('inventory')}
-          onOpenModal={setActiveModal}
+          onOpenModal={m => {
+            if (m === 'friends') setUnreadNavCount(0);
+            setActiveModal(m);
+          }}
           onOpenAdminPanel={() => setScreen('admin')}
           theme={theme}
           onToggleTheme={() => setTheme(prev => (prev === 'normal' ? 'dark' : 'normal'))}

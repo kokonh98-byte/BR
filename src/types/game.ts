@@ -801,6 +801,7 @@ export interface InspectedPlayerProfile {
   playerId?: number;
   username: string;
   online: boolean;
+  isBot?: boolean;
   skin: string;
   level: number;
   rank: UserRank;
@@ -1340,7 +1341,7 @@ export interface BotLogEntry {
 
 export interface BotCatalogItemSummary {
   key: string;
-  kind: BotItemCategoryKey;
+  kind: BotItemCategoryKey | 'pack';
   id: string;
   name: string;
   basePrice: number;
@@ -1664,4 +1665,37 @@ export interface AdminChatLogEntry {
   isSystem?: boolean;
   isAdmin?: boolean;
   ts: number;
+}
+
+// ---------- DAILY GAME ANALYTICS ----------
+export interface DailyAnalyticsVisitor {
+  username: string;
+  isGuest?: boolean;
+  visits: number;
+  firstSeen: number;
+  lastSeen: number;
+  gamesPlayed: number;
+  tradesCompleted: number;
+  lastScreen?: string;
+}
+
+export interface DailyAnalyticsRecord {
+  date: string; // YYYY-MM-DD (UTC)
+  totalVisits: number;
+  uniqueCount: number;
+  gamesPlayed: number;
+  tradesCompleted: number;
+  visitors: DailyAnalyticsVisitor[];
+}
+
+export interface AdminAnalyticsResponse {
+  today: DailyAnalyticsRecord;
+  totals: {
+    totalVisits: number;
+    uniquePlayers: number;
+    totalGamesPlayed: number;
+    totalTradesCompleted: number;
+    registeredPlayers: number;
+  };
+  days: DailyAnalyticsRecord[];
 }

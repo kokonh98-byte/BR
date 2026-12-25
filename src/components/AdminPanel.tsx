@@ -133,6 +133,7 @@ import {
   AutoGiveawayAdminTab,
   AvatarFramesAdminTab,
 } from './AdminExtrasTabs';
+import { AdminAnalyticsTab } from './AdminAnalyticsTab';
 
 interface AdminSessionState {
   token: string;
@@ -348,6 +349,7 @@ export function AdminPanel({
     | 'auto-giveaway'
     | 'chat-logs'
     | 'avatar-frames'
+    | 'analytics'
     | 'settings'
   >('dashboard');
   const [, setCatTick] = useState(0);
@@ -773,6 +775,9 @@ export function AdminPanel({
     }
     if (t.tabId === 'bot-monitor' && (hasAdminPerm('tab_bot_monitor') || hasAdminPerm('tab_market_bot') || hasAdminPerm('tab_minigame_bots'))) {
       visibleTabs.push({ tabId: 'bot-telemetry', label: '📡 Bot Telemetry' });
+    }
+    if (t.tabId === 'dashboard' && (hasAdminPerm('tab_dashboard') || hasAdminPerm('tab_settings'))) {
+      visibleTabs.push({ tabId: 'analytics', label: '📊 Analytics' });
     }
   }
   const hasConsoleCommands =
@@ -7173,6 +7178,11 @@ export function AdminPanel({
             onClearLogs={() => setBotsState(prev => (prev ? { ...prev, logs: [] } : prev))}
             onFlash={flash}
           />
+        )}
+
+        {/* TAB: DAILY GAME ANALYTICS */}
+        {tab === 'analytics' && (hasAdminPerm('tab_dashboard') || hasAdminPerm('tab_settings')) && adminToken && (
+          <AdminAnalyticsTab adminToken={adminToken} />
         )}
 
         {/* TAB: MARKETPLACE BOT (SEPARATED PRICING, CATEGORIES & COMMANDS) */}

@@ -50,6 +50,7 @@ interface MainMenuProps {
   onlineCount: number;
   onlineFriendsCount?: number;
   pendingFriendRequests?: number;
+  unreadMessagesCount?: number;
   onPlaySingle: () => void;
   onPlayMulti: () => void;
   onOpenInventory: () => void;
@@ -64,6 +65,7 @@ export function MainMenu({
   onlineCount,
   onlineFriendsCount = 0,
   pendingFriendRequests = 0,
+  unreadMessagesCount = 0,
   onPlaySingle,
   onPlayMulti,
   onOpenInventory,
@@ -347,7 +349,7 @@ export function MainMenu({
 
           <button
             onClick={() => { sound.click(); onPlayMulti(); }}
-            className="arcade-btn h-12 sm:h-12 [@media(max-height:500px)]:h-10 px-4 sm:px-5 rounded-2xl bg-gradient-to-b from-white to-slate-100 border border-white/60 shadow-[0_6px_20px_rgba(15,23,42,0.45)] lg:-skew-x-6 flex items-center justify-between gap-2 cursor-pointer"
+            className="arcade-btn relative h-12 sm:h-12 [@media(max-height:500px)]:h-10 px-4 sm:px-5 rounded-2xl bg-gradient-to-b from-white to-slate-100 border border-white/60 shadow-[0_6px_20px_rgba(15,23,42,0.45)] lg:-skew-x-6 flex items-center justify-between gap-2 cursor-pointer"
           >
             <div className="lg:skew-x-6 flex items-center gap-3 min-w-0">
               <span className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center shrink-0">
@@ -360,6 +362,14 @@ export function MainMenu({
             <span className="lg:skew-x-6 font-num text-xs font-bold bg-emerald-500 text-white px-2 py-0.5 rounded-md whitespace-nowrap shrink-0">
               {onlineCount} online
             </span>
+            {unreadMessagesCount > 0 && (
+              <span className="lg:skew-x-6 absolute -top-2 -right-2 flex items-center justify-center min-w-[22px] h-[22px]">
+                <span className="absolute inset-0 rounded-full bg-rose-500 opacity-75 animate-ping" />
+                <span className="relative min-w-[22px] h-[22px] px-1.5 rounded-full bg-gradient-to-b from-rose-400 to-rose-600 border-2 border-white text-white font-num text-[11px] font-extrabold flex items-center justify-center shadow-[0_0_12px_rgba(244,63,94,0.85)]">
+                  {unreadMessagesCount > 9 ? '9+' : unreadMessagesCount}
+                </span>
+              </span>
+            )}
           </button>
 
           {/* Dynamic Skin-Themed Player Profile Card */}
@@ -623,8 +633,11 @@ export function MainMenu({
               {onlineFriendsCount} online
             </span>
             {pendingFriendRequests > 0 && (
-              <span className="absolute -top-2 -right-2 px-1.5 min-w-[22px] h-[22px] rounded-full bg-amber-400 border-2 border-slate-950 text-slate-950 font-num text-[11px] font-extrabold flex items-center justify-center shadow animate-pulse">
-                +{pendingFriendRequests}
+              <span className="absolute -top-2 -right-2 flex items-center justify-center min-w-[22px] h-[22px]">
+                <span className="absolute inset-0 rounded-full bg-amber-400 opacity-75 animate-ping" />
+                <span className="relative px-1.5 min-w-[22px] h-[22px] rounded-full bg-gradient-to-b from-amber-300 to-amber-500 border-2 border-slate-950 text-slate-950 font-num text-[11px] font-extrabold flex items-center justify-center shadow-[0_0_12px_rgba(251,191,36,0.9)]">
+                  +{pendingFriendRequests}
+                </span>
               </span>
             )}
           </button>

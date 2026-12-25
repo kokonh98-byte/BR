@@ -109,6 +109,9 @@ import {
   type GameLogEntry,
   type GlobalLeaderboardEntry,
   type InspectedPlayerProfile,
+  type AdminAnalyticsResponse,
+  type DailyAnalyticsRecord,
+  type DailyAnalyticsVisitor,
   type IpBanEntry,
   type ItemOffsetConfig,
   type LoginHistoryEntry,
@@ -537,6 +540,16 @@ interface DatabaseSchema {
   autoGiveawayConfig: AutoGiveawayConfig;
   chatLogs: AdminChatLogEntry[];
   customAvatarFrames: CustomAvatarFrameDef[];
+  analyticsDaily?: Record<
+    string,
+    {
+      date: string;
+      totalVisits: number;
+      gamesPlayed: number;
+      tradesCompleted: number;
+      visitors: Record<string, DailyAnalyticsVisitor>;
+    }
+  >;
 }
 
 const WEEKLY_CYCLE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -690,6 +703,7 @@ let db: DatabaseSchema = {
   autoGiveawayConfig: { ...DEFAULT_AUTO_GIVEAWAY_CONFIG, rewardItems: [], customQuestions: [] },
   chatLogs: [],
   customAvatarFrames: DEFAULT_AVATAR_FRAMES.map(f => ({ ...f })),
+  analyticsDaily: {},
 };
 
 function syncCatalogRegistry() {
@@ -1771,6 +1785,11 @@ function decrementItemCount(u: StoredUser, kind: string, id: string) {
     const cur = getUserItemCount(u, 'pack', nid);
     if (cur <= 1) delete u.itemCounts![key];
     else u.itemCounts![key] = cur - 1;
+    // CRITICAL: decrement legacy u.packs BEFORE syncUserItemCounts(), otherwise
+    // syncUserItemCounts() sees legacyPacks > explicitPackSum and refunds a normal box!
+    if (cur > 0) {
+      u.packs = Math.max(0, Math.floor(u.packs || 0) - 1);
+    }
     syncUserItemCounts(u);
     return;
   }
@@ -4074,6 +4093,13 @@ export const store = {
       db.pairTradeStats[pairKey] = st;
     }
 
+    if (!userA.isBot || !userB.isBot) {
+      store.recordAnalyticsTrade(
+        !userA.isBot ? userA.username : undefined,
+        !userB.isBot ? userB.username : undefined,
+      );
+    }
+
     save();
     return {
       userA: toPublicUser(userA),
@@ -4241,6 +4267,7 @@ export const store = {
       playerId: u.playerId,
       username: u.username,
       online: isOnline,
+      isBot: Boolean(u.isBot),
       skin: u.skin,
       level: u.level || 1,
       rank: u.rank || 'player',
@@ -8905,5 +8932,179 @@ export const store = {
     save(true);
     void syncSingleUserImmediate(ukey, u);
     return { success: true, user: toPublicUser(u) };
+  },
+
+  // ========== DAILY GAME ANALYTICS ==========
+  recordAnalyticsVisit(username: string, opts?: { screen?: string; isGuest?: boolean; countVisit?: boolean }) {
+    const cleanName = String(username || '').trim();
+    if (!cleanName) return;
+    const low = cleanName.toLowerCase();
+    const u = db.users[low];
+    if (u?.isBot) return;
+    const dateKey = new Date().toISOString().slice(0, 10);
+    if (!db.analyticsDaily || typeof db.analyticsDaily !== 'object') db.analyticsDaily = {};
+    const day =
+      db.analyticsDaily[dateKey] ||
+      (db.analyticsDaily[dateKey] = {
+        date: dateKey,
+        totalVisits: 0,
+        gamesPlayed: 0,
+        tradesCompleted: 0,
+        visitors: {},
+      });
+    const now = Date.now();
+    const existing = day.visitors[low];
+    const shouldBump = opts?.countVisit !== false;
+    if (!existing) {
+      day.visitors[low] = {
+        username: u?.username || cleanName,
+        isGuest: Boolean(opts?.isGuest || low.startsWith('guest')),
+        visits: shouldBump ? 1 : 0,
+        firstSeen: now,
+        lastSeen: now,
+        gamesPlayed: 0,
+        tradesCompleted: 0,
+        lastScreen: opts?.screen,
+      };
+      if (shouldBump) day.totalVisits += 1;
+    } else {
+      existing.username = u?.username || existing.username;
+      existing.lastSeen = now;
+      if (opts?.screen) existing.lastScreen = opts.screen;
+      if (shouldBump) {
+        existing.visits += 1;
+        day.totalVisits += 1;
+      }
+    }
+    // Prune older than 90 days
+    const keys = Object.keys(db.analyticsDaily).sort();
+    while (keys.length > 90) {
+      const oldest = keys.shift();
+      if (oldest) delete db.analyticsDaily[oldest];
+    }
+    save();
+  },
+
+  recordAnalyticsGame(username?: string) {
+    const dateKey = new Date().toISOString().slice(0, 10);
+    if (!db.analyticsDaily || typeof db.analyticsDaily !== 'object') db.analyticsDaily = {};
+    const day =
+      db.analyticsDaily[dateKey] ||
+      (db.analyticsDaily[dateKey] = {
+        date: dateKey,
+        totalVisits: 0,
+        gamesPlayed: 0,
+        tradesCompleted: 0,
+        visitors: {},
+      });
+    day.gamesPlayed += 1;
+    if (username) {
+      const low = username.toLowerCase();
+      const u = db.users[low];
+      if (!u?.isBot) {
+        const now = Date.now();
+        const v =
+          day.visitors[low] ||
+          (day.visitors[low] = {
+            username: u?.username || username,
+            isGuest: low.startsWith('guest'),
+            visits: 1,
+            firstSeen: now,
+            lastSeen: now,
+            gamesPlayed: 0,
+            tradesCompleted: 0,
+          });
+        v.gamesPlayed += 1;
+        v.lastSeen = now;
+      }
+    }
+    save();
+  },
+
+  recordAnalyticsTrade(userAName?: string, userBName?: string) {
+    const dateKey = new Date().toISOString().slice(0, 10);
+    if (!db.analyticsDaily || typeof db.analyticsDaily !== 'object') db.analyticsDaily = {};
+    const day =
+      db.analyticsDaily[dateKey] ||
+      (db.analyticsDaily[dateKey] = {
+        date: dateKey,
+        totalVisits: 0,
+        gamesPlayed: 0,
+        tradesCompleted: 0,
+        visitors: {},
+      });
+    day.tradesCompleted += 1;
+    for (const raw of [userAName, userBName]) {
+      if (!raw) continue;
+      const low = raw.toLowerCase();
+      const u = db.users[low];
+      if (!u || u.isBot) continue;
+      const now = Date.now();
+      const v =
+        day.visitors[low] ||
+        (day.visitors[low] = {
+          username: u.username,
+          isGuest: false,
+          visits: 1,
+          firstSeen: now,
+          lastSeen: now,
+          gamesPlayed: 0,
+          tradesCompleted: 0,
+        });
+      v.tradesCompleted += 1;
+      v.lastSeen = now;
+    }
+  },
+
+  getAdminAnalytics(daysCount = 30): AdminAnalyticsResponse {
+    const count = Math.max(7, Math.min(90, Math.floor(Number(daysCount) || 30)));
+    const map = db.analyticsDaily && typeof db.analyticsDaily === 'object' ? db.analyticsDaily : {};
+    const days: DailyAnalyticsRecord[] = [];
+    const seenAll = new Set<string>();
+    let totalVisits = 0;
+    let totalGamesPlayed = 0;
+    let totalTradesCompleted = 0;
+
+    for (let i = count - 1; i >= 0; i--) {
+      const d = new Date(Date.now() - i * 86_400_000).toISOString().slice(0, 10);
+      const raw = map[d];
+      const visitors: DailyAnalyticsVisitor[] = raw
+        ? Object.values(raw.visitors || {}).sort((a, b) => b.lastSeen - a.lastSeen)
+        : [];
+      for (const v of visitors) seenAll.add(v.username.toLowerCase());
+      const rec: DailyAnalyticsRecord = {
+        date: d,
+        totalVisits: raw?.totalVisits || 0,
+        uniqueCount: visitors.length,
+        gamesPlayed: raw?.gamesPlayed || 0,
+        tradesCompleted: raw?.tradesCompleted || 0,
+        visitors,
+      };
+      totalVisits += rec.totalVisits;
+      totalGamesPlayed += rec.gamesPlayed;
+      totalTradesCompleted += rec.tradesCompleted;
+      days.push(rec);
+    }
+
+    const registeredPlayers = Object.values(db.users).filter(u => !u.isBot).length;
+    const today = days[days.length - 1] || {
+      date: new Date().toISOString().slice(0, 10),
+      totalVisits: 0,
+      uniqueCount: 0,
+      gamesPlayed: 0,
+      tradesCompleted: 0,
+      visitors: [],
+    };
+    return {
+      today,
+      totals: {
+        totalVisits,
+        uniquePlayers: seenAll.size,
+        totalGamesPlayed,
+        totalTradesCompleted,
+        registeredPlayers,
+      },
+      days,
+    };
   },
 };

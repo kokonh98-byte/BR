@@ -4,6 +4,7 @@ import {
   DOGS,
   getEffectiveBgs,
   getEffectiveItems,
+  getEffectiveMysteryPacks,
   getEffectiveSkins,
 } from '../src/data/catalog.ts';
 import type {
@@ -262,12 +263,37 @@ function smartSectorLabel(sec: SmartBotConfig['currentSector'], marketMap: Recor
   return marketMap[sec as MarketplaceSectorId] || sec;
 }
 
+export function rarityFloorGold(rarity?: string, idOrName?: string): number {
+  const r = String(rarity || '').toLowerCase();
+  const s = String(idOrName || '').toLowerCase();
+  if (r === 'ultra' || r === 'legendary' || r === 'mythic' || r === 'secret' || /\b(ultra|legendary|mythic|secret)\b|mystery_pack_ultra/.test(s)) {
+    return 4500;
+  }
+  if (r === 'event' || r === 'limited' || r === 'seasonal' || /\bevent\b|mystery_pack_event/.test(s)) {
+    return 1500;
+  }
+  if (r === 'epic' || r === 'premium' || r === 'prem' || /\b(epic|prem|premium)\b|mystery_pack_prem/.test(s)) {
+    return 900;
+  }
+  if (r === 'rare' || /\brare\b|mystery_pack_rare/.test(s)) {
+    return 450;
+  }
+  if (r === 'starter') {
+    return 40;
+  }
+  if (s.includes('mystery_pack') || s.includes('pack')) {
+    return 120;
+  }
+  return 60;
+}
+
 export function buildCatalogSummaryList(blueToGoldRate: number): BotCatalogItemSummary[] {
   const rate = Math.max(1, Math.round(blueToGoldRate || 25));
   const out: BotCatalogItemSummary[] = [];
 
   for (const s of getEffectiveSkins()) {
-    const baseGoldValue = s.currency === 'blue' ? Math.max(25, s.price * rate) : Math.max(40, s.price || 40);
+    const raw = s.currency === 'blue' ? Math.max(25, s.price * rate) : Math.max(40, s.price || 40);
+    const baseGoldValue = Math.max(raw, rarityFloorGold(s.rarity, `${s.id} ${s.name}`));
     out.push({
       key: `skin:${s.id}`,
       kind: 'skin',
@@ -282,7 +308,8 @@ export function buildCatalogSummaryList(blueToGoldRate: number): BotCatalogItemS
   const effItems = getEffectiveItems();
   for (const cat of ['head', 'eyes', 'mouth', 'neck', 'hands', 'shoes', 'wings'] as OutfitCategory[]) {
     for (const it of effItems[cat] || []) {
-      const baseGoldValue = it.currency === 'blue' ? Math.max(25, it.price * rate) : Math.max(30, it.price || 30);
+      const raw = it.currency === 'blue' ? Math.max(25, it.price * rate) : Math.max(30, it.price || 30);
+      const baseGoldValue = Math.max(raw, rarityFloorGold(it.rarity, `${it.id} ${it.name}`));
       out.push({
         key: `${cat}:${it.id}`,
         kind: cat,
@@ -296,7 +323,8 @@ export function buildCatalogSummaryList(blueToGoldRate: number): BotCatalogItemS
     }
   }
   for (const bg of getEffectiveBgs()) {
-    const baseGoldValue = bg.currency === 'blue' ? Math.max(25, bg.price * rate) : Math.max(35, bg.price || 35);
+    const raw = bg.currency === 'blue' ? Math.max(25, bg.price * rate) : Math.max(35, bg.price || 35);
+    const baseGoldValue = Math.max(raw, rarityFloorGold(bg.rarity, `${bg.id} ${bg.name}`));
     out.push({
       key: `bg:${bg.id}`,
       kind: 'bg',
@@ -310,7 +338,9 @@ export function buildCatalogSummaryList(blueToGoldRate: number): BotCatalogItemS
   }
   for (const dog of DOGS) {
     if (dog.id === 'none') continue;
-    const baseGoldValue = dog.currency === 'blue' ? Math.max(25, dog.price * rate) : Math.max(50, dog.price || 50);
+    const raw = dog.currency === 'blue' ? Math.max(25, dog.price * rate) : Math.max(50, dog.price || 50);
+    const rarity = dog.currency === 'blue' ? 'rare' : 'normal';
+    const baseGoldValue = Math.max(raw, rarityFloorGold(rarity, `${dog.id} ${dog.name}`));
     out.push({
       key: `dog:${dog.id}`,
       kind: 'dog',
@@ -319,7 +349,22 @@ export function buildCatalogSummaryList(blueToGoldRate: number): BotCatalogItemS
       basePrice: dog.price,
       baseCurrency: dog.currency,
       baseGoldValue,
-      rarity: dog.currency === 'blue' ? 'rare' : 'normal',
+      rarity,
+    });
+  }
+  for (const p of getEffectiveMysteryPacks()) {
+    const raw = p.currency === 'blue' ? Math.max(120, p.price * rate) : Math.max(120, p.price || 120);
+    const floor = rarityFloorGold(p.category, `${p.id} ${p.name}`);
+    const baseGoldValue = Math.max(raw, floor);
+    out.push({
+      key: `pack:${p.id}`,
+      kind: 'pack',
+      id: p.id,
+      name: p.name,
+      basePrice: p.price,
+      baseCurrency: p.currency,
+      baseGoldValue,
+      rarity: p.category,
     });
   }
   return out;
@@ -579,16 +624,18 @@ export function createBotsEngine(deps: BotsEngineDeps) {
   }
 
   // ---------- VALUATION HELPERS (MARKETPLACE BOT) ----------
-  function getBaseItemGold(kind: string, id: string): number {
+  function getBaseItemGold(kind: string, id: string, nameHint?: string): number {
     const cfg = store.getBotsConfig().market;
-    const key = `${kind}:${id}`;
+    const normId = kind === 'pack' && (!id || id === 'mystery_pack') ? 'mystery_pack_normal' : id;
+    const key = `${kind}:${normId}`;
     const override = cfg.itemRules[key]?.customValueGold;
     if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
       return Math.round(override);
     }
     const list = buildCatalogSummaryList(cfg.blueToGoldRate);
-    const found = list.find(x => x.kind === kind && x.id === id);
-    return found ? found.baseGoldValue : 50;
+    const found = list.find(x => x.kind === kind && x.id === normId);
+    if (found) return found.baseGoldValue;
+    return rarityFloorGold(undefined, `${kind} ${normId} ${nameHint || ''}`);
   }
 
   function getCategoryRule(kind: string) {
@@ -619,6 +666,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     let baseTotal = 0;
     let minRequired = 0;
     let maxExpected = 0;
+    let hasHighTier = false;
     const blocked: string[] = [];
 
     for (const item of items) {
@@ -626,13 +674,20 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       if (!check.allowed) {
         blocked.push(item.name || item.id);
       }
-      const base = getBaseItemGold(item.kind, item.id);
+      const base = getBaseItemGold(item.kind, item.id, item.name);
+      const normId = item.kind === 'pack' && (!item.id || item.id === 'mystery_pack') ? 'mystery_pack_normal' : item.id;
+      const catalogItem = buildCatalogSummaryList(cfg.blueToGoldRate).find(x => x.kind === item.kind && x.id === normId);
+      const floor = rarityFloorGold(catalogItem?.rarity, `${item.kind} ${normId} ${item.name || ''}`);
       const rule = getCategoryRule(item.kind);
+      const isHighTier = base >= 900 || floor >= 900;
+      if (isHighTier) hasHighTier = true;
       baseTotal += base;
-      minRequired += Math.max(1, Math.round((base * rule.minPct * vol) / 100));
-      maxExpected += Math.max(1, Math.round((base * rule.maxPct * vol) / 100));
+      const computedMin = Math.max(1, Math.round((base * Math.max(isHighTier ? 96 : 0, rule.minPct) * vol) / 100));
+      const computedMax = Math.max(computedMin, Math.round((base * Math.max(isHighTier ? 125 : 0, rule.maxPct) * vol) / 100));
+      minRequired += isHighTier ? Math.max(computedMin, Math.round(base * 0.96)) : computedMin;
+      maxExpected += isHighTier ? Math.max(computedMax, Math.round(base * 1.25)) : computedMax;
     }
-    return { baseTotal, minRequired, maxExpected, blocked };
+    return { baseTotal, minRequired, maxExpected, blocked, hasHighTier };
   }
 
   function computePlayerOfferValue(items: TradeItemRef[], gold: number, blue: number): { totalGoldValue: number; blockedItems: string[] } {
@@ -647,7 +702,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
         blockedItems.push(item.name || item.id);
         continue;
       }
-      total += getBaseItemGold(item.kind, item.id);
+      total += getBaseItemGold(item.kind, item.id, item.name);
     }
     return { totalGoldValue: total, blockedItems };
   }
@@ -825,7 +880,8 @@ export function createBotsEngine(deps: BotsEngineDeps) {
 
     const offerVal = computePlayerOfferValue(offer.buyerItems, offer.buyerGold, offer.buyerBlue);
     const botOutExtraGold = offer.makerGold + offer.makerBlue * cfg.blueToGoldRate;
-    const totalNeeded = Math.max(1, req.minRequired + botOutExtraGold);
+    const baseNeeded = Math.max(1, req.minRequired + botOutExtraGold);
+    const totalNeeded = req.hasHighTier ? Math.max(baseNeeded, Math.round((req.baseTotal + botOutExtraGold) * 1.05)) : baseNeeded;
 
     if (offerVal.blockedItems.length > 0) {
       offer.buyerLocked = false;
@@ -1415,8 +1471,17 @@ export function createBotsEngine(deps: BotsEngineDeps) {
 
     const offerVal = computePlayerOfferValue(offer.buyerItems, offer.buyerGold, offer.buyerBlue);
     const botOutExtraGold = offer.makerGold + offer.makerBlue * cfg.blueToGoldRate;
-    const personalityFactor = bot.personality === 'haggler' ? 1.04 : bot.personality === 'friendly' ? 0.94 : 1.0;
-    const totalNeeded = Math.max(1, Math.round((req.minRequired + botOutExtraGold) * personalityFactor));
+    const personalityFactor =
+      bot.personality === 'haggler'
+        ? 1.12
+        : bot.personality === 'collector'
+          ? 1.02
+          : bot.personality === 'friendly'
+            ? 0.98
+            : 1.04;
+    const rawNeeded = Math.round((req.minRequired + botOutExtraGold) * personalityFactor);
+    const hardFloor = req.hasHighTier ? Math.round((req.baseTotal + botOutExtraGold) * 1.05) : 1;
+    const totalNeeded = Math.max(1, rawNeeded, hardFloor);
 
     if (offerVal.blockedItems.length > 0) {
       offer.buyerLocked = false;
@@ -1522,17 +1587,20 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     if (allowedPool.length === 0) return { error: `${bot.username} has no tradeable items.` };
 
     const chosen = pickRandom(allowedPool);
-    const offerGold = Math.random() < 0.22 && (store.userByUsername(botUser.username)?.gold ?? 0) > 250 ? 150 : 0;
+    const preReq = computeItemsGoldRequirement([chosen]);
+    const offerGold = !preReq.hasHighTier && Math.random() < 0.16 && (store.userByUsername(botUser.username)?.gold ?? 0) > 400 ? 100 : 0;
     const check = store.validateUserItemForOffer(botUser.username, [chosen], offerGold, 0);
     if ('error' in check && check.error) return { error: check.error };
 
     const req = computeItemsGoldRequirement([chosen]);
+    const askMin = Math.round((req.minRequired + (check.gold || 0)) * (req.hasHighTier ? 1.05 : 1.02));
+    const askMax = Math.max(askMin + 20, Math.round((req.maxExpected + (check.gold || 0)) * 1.05));
     const note =
       String(opts?.note || '').trim().slice(0, 72) ||
       pickRandom([
-        `LF ~${req.minRequired}-${req.maxExpected}g or fair swaps`,
-        `Open to offers! (${chosen.name})`,
-        `Clean deal ~${req.minRequired}g+`,
+        `LF ~${askMin}-${askMax}g or fair swaps`,
+        `Open to serious offers! (${chosen.name})`,
+        `Clean deal ~${askMin}g+`,
         bot.greetingText || 'Come offer!',
       ]);
 
@@ -1789,18 +1857,56 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     if (req.blocked.length > 0 && !manual && !freeNote) return { error: 'Blocked item/category.' };
 
     const botUser = store.ensureBotAccount(bot.username, bot.skin, 4200, 90);
-    const botGoldAvail = store.userByUsername(botUser.username)?.gold ?? 0;
-    const pct = bot.personality === 'haggler' ? 0.35 : bot.personality === 'collector' ? 0.65 : 0.5;
-    const targetBid = freeNote ? 0 : Math.round(req.minRequired + (req.maxExpected - req.minRequired) * pct);
-    const bidGold = freeNote ? 0 : Math.max(0, Math.min(botGoldAvail, targetBid, req.maxExpected));
+    const botGoldAvail = Math.max(0, Math.floor(store.userByUsername(botUser.username)?.gold ?? 0));
+    const bidRatio =
+      bot.personality === 'haggler'
+        ? 0.78
+        : bot.personality === 'collector'
+          ? 0.92
+          : bot.personality === 'friendly'
+            ? 0.88
+            : 0.85;
+    const desiredTotal = freeNote ? 0 : Math.max(1, Math.round(req.minRequired * bidRatio));
+    let bidGold = 0;
+    let bidItems: TradeItemRef[] = [];
+    let itemValueSum = 0;
+
+    if (!freeNote) {
+      // If high-value item exceeds bot's cash budget, try pairing a fair tradeable item from inventory
+      if (desiredTotal > botGoldAvail || (req.hasHighTier && Math.random() < 0.55)) {
+        const inv = store.getBotInventorySummary(botUser.username);
+        const candidates = inv.tradeable
+          .filter(x => isItemAllowedForBot(x.kind, x.id).allowed)
+          .map(x => ({ ref: x, val: getBaseItemGold(x.kind, x.id, x.name) }))
+          .filter(x => x.val <= desiredTotal * 0.95 && x.val >= Math.max(60, desiredTotal * 0.25))
+          .sort((a, b) => Math.abs(desiredTotal - b.val) - Math.abs(desiredTotal - a.val));
+        if (candidates.length > 0) {
+          bidItems = [candidates[0].ref];
+          itemValueSum = candidates[0].val;
+        }
+      }
+      const remainingGoldNeeded = Math.max(0, desiredTotal - itemValueSum);
+      bidGold = Math.max(0, Math.min(botGoldAvail, remainingGoldNeeded));
+
+      // Refuse to send insulting ultra-lowball bids on high-value/ULTRA items
+      const totalBidVal = bidGold + itemValueSum;
+      if (req.hasHighTier && totalBidVal < Math.round(req.minRequired * 0.68)) {
+        if (!manual) return { error: `${bot.username} cannot afford this high-value item right now.` };
+        bidGold = 0;
+        bidItems = [];
+      }
+    }
+
+    const totalBidVal = bidGold + itemValueSum;
+    const outOfBudgetHighTier = !freeNote && req.hasHighTier && totalBidVal === 0;
 
     offer.buyerSocketId = sid;
     offer.buyerUsername = botUser.username;
     offer.buyerSkin = botUser.skin;
-    offer.buyerItems = [];
+    offer.buyerItems = bidItems;
     offer.buyerGold = bidGold;
     offer.buyerBlue = 0;
-    offer.buyerLocked = bidGold > 0 || freeNote;
+    offer.buyerLocked = freeNote || (totalBidVal > 0 && !outOfBudgetHighTier);
     offer.chat.push({
       id: crypto.randomBytes(5).toString('hex'),
       username: 'SYSTEM',
@@ -1808,6 +1914,12 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       isSystem: true,
       ts: Date.now(),
     });
+    const offeredLabel =
+      bidItems.length > 0 && bidGold > 0
+        ? `[${bidItems[0].name}] + ${bidGold}🪙`
+        : bidItems.length > 0
+          ? `[${bidItems[0].name}]`
+          : `${bidGold}🪙`;
     offer.chat.push({
       id: crypto.randomBytes(5).toString('hex'),
       username: botUser.username,
@@ -1817,24 +1929,26 @@ export function createBotsEngine(deps: BotsEngineDeps) {
             `No way, jumping into this giveaway! Thank you 😊`,
             `Super generous! Let me know if you accept!`,
           ])
-        : bidGold > 0
-          ? pickRandom([
-              `Hey! I can do ${bidGold}🪙 for ${makerList[0].name} 🙂`,
-              `Yo nice item! Offering ${bidGold}🪙 right now.`,
-              `${bot.greetingText || 'Hi!'} Would you take ${bidGold}🪙?`,
-              `Checked your public offer — how about ${bidGold}🪙?`,
-            ])
-          : pickRandom([
-              `Checking out ${makerList[0].name}! What are you looking for?`,
-              `Yo hopped into your offer — down to negotiate!`,
-            ]),
+        : outOfBudgetHighTier
+          ? `Sheesh, [${makerList[0].name}] is worth ~${req.minRequired}🪙+! That's a bit rich for my wallet right now 😅`
+          : totalBidVal > 0
+            ? pickRandom([
+                `Hey! I can do ${offeredLabel} for ${makerList[0].name} 🙂`,
+                `Nice item! Offering ${offeredLabel} right now.`,
+                `${bot.greetingText || 'Hi!'} Would you take ${offeredLabel}?`,
+                `Checked your offer — how about ${offeredLabel}?`,
+              ])
+            : pickRandom([
+                `Checking out ${makerList[0].name}! What are you looking for?`,
+                `Yo hopped into your offer — down to negotiate!`,
+              ]),
       ts: Date.now(),
     });
     if (offer.chat.length > 50) offer.chat.splice(0, offer.chat.length - 50);
 
     emitOfferSync(offer);
     broadcastMarketSector(offer.sectorId);
-    logBot(bot.id, bot.username, 'marketplace', 'in_offer', 'joined offer', MARKET_SECTOR_DISPLAY[offer.sectorId], `Entered ${offer.makerUsername}'s offer (${makerList[0].name}), bid ${bidGold}g`);
+    logBot(bot.id, bot.username, 'marketplace', 'in_offer', 'joined offer', MARKET_SECTOR_DISPLAY[offer.sectorId], `Entered ${offer.makerUsername}'s offer (${makerList[0].name}), bid ${offeredLabel}`);
     return { ok: true };
   }
 
@@ -1981,6 +2095,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     reply: string;
     moveTo?: SmartBotConfig['currentSector'];
     triggerOffer?: boolean;
+    closeOffer?: boolean;
     joinOfferId?: string;
     triggerRaceHint?: boolean;
   } {
@@ -1988,6 +2103,45 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     const reqDest = parseRequestedSmartDestination(low);
     const wantsMove = hasMoveIntent(low);
     const myOffer = findActiveSmartBotOffer(bot);
+
+    // -1. Explicit command to CLOSE / CANCEL / LEAVE bot's current offer
+    const wantsCloseOffer =
+      /(close|cancel|delete|remove|leave|exit|drop)\s*(your|the|my|that)?\s*offer|затвори\s*(си\s*)?оферт|отмени\s*(си\s*)?оферт|излез\s*от\s*оферт|махни\s*(си\s*)?оферт/.test(low);
+    if (wantsCloseOffer) {
+      if (myOffer) {
+        return {
+          reply: pickFreshLine([
+            `@${senderName} got it, closing my offer now!`,
+            `@${senderName} sure, backing out of that offer rn!`,
+            `@${senderName} ок, затварям офертата веднага!`,
+          ]),
+          closeOffer: true,
+        };
+      }
+      return {
+        reply: `@${senderName} I don't have an open offer right now, all free!`,
+      };
+    }
+
+    // -0.5. Explicit command to OPEN / POST / LIST a new offer
+    const wantsOpenOffer =
+      /(open|post|make|create|list|put\s*up)\s*(an?|your|new)?\s*offer|отвори\s*оферт|направи\s*оферт|пусни\s*оферт|сложи\s*оферт/.test(low);
+    if (wantsOpenOffer && currentSectorForOffer && bot.canPostOffers) {
+      if (myOffer) {
+        const item = myOffer.makerItems?.[0] || myOffer.makerItem;
+        return {
+          reply: `@${senderName} I already have [${item.name}] listed right now! Tell me to close it if you want a new one.`,
+        };
+      }
+      return {
+        reply: pickFreshLine([
+          `@${senderName} sure thing, posting a fresh offer right now!`,
+          `@${senderName} bet! listing an item in a sec!`,
+          `@${senderName} ок, пускам нова оферта след секунда!`,
+        ]),
+        triggerOffer: true,
+      };
+    }
 
     // 0. Player talking about a FREE / PUBLIC / OPEN offer -> find it & actually join it!
     const talksAboutPublicOffer =
@@ -2143,7 +2297,11 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     const plan = buildNaturalBotReply(bot, senderName, text, MARKET_SECTOR_DISPLAY[sectorId], sectorId);
     scheduleTask(`smart:chat:${bot.id}`, 850 + Math.round(Math.random() * 1100), () => {
       pushSmartSectorChat(bot, sectorId, plan.reply);
-      if (plan.joinOfferId) {
+      if (plan.closeOffer) {
+        scheduleTask(`smart:closeoffer:${bot.id}`, 700 + Math.round(Math.random() * 500), () => {
+          leaveSmartBotOffer(bot);
+        });
+      } else if (plan.joinOfferId) {
         const oid = plan.joinOfferId;
         scheduleTask(`smart:chatjoin:${bot.id}:${oid}`, 900 + Math.round(Math.random() * 900), () => {
           makeSmartBotJoinOffer(bot, oid, true);
@@ -2157,7 +2315,7 @@ export function createBotsEngine(deps: BotsEngineDeps) {
           }
         });
       } else if (plan.triggerOffer) {
-        scheduleTask(`smart:reqoffer:${bot.id}`, 1800, () => {
+        scheduleTask(`smart:reqoffer:${bot.id}`, 1400, () => {
           postSmartBotOffer(bot, { sectorId });
         });
       }
@@ -4275,7 +4433,24 @@ export function createBotsEngine(deps: BotsEngineDeps) {
           }
         }
 
-        // 2. Active multi-sector offer posting + shoutouts (keeps Market A/B/C visibly stocked & trading!)
+        // 2. Rotate stale unjoined smart bot offers (>4 min old) so bots refresh listings naturally
+        for (const o of [...marketOffers.values()]) {
+          if (
+            o.makerSocketId.startsWith('bot:smart:') &&
+            !o.buyerSocketId &&
+            now - (o.createdAt || now) > 240_000
+          ) {
+            const ownerBot = fleet.find(b => smartBotSocketId(b.id) === o.makerSocketId);
+            if (ownerBot) {
+              leaveSmartBotOffer(ownerBot, o.offerId);
+            } else {
+              marketOffers.delete(o.offerId);
+              broadcastMarketSector(o.sectorId);
+            }
+          }
+        }
+
+        // 2b. Active multi-sector offer posting + shoutouts (keeps Market A/B/C visibly stocked & trading!)
         const marketBotsReady = fleet.filter(
           b =>
             b.canPostOffers &&

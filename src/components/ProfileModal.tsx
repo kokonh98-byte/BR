@@ -1183,6 +1183,7 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
       {showVideoGallery && (
         <VideoGalleryModal
           username={user.username}
+          token={token ?? undefined}
           onClose={() => setShowVideoGallery(false)}
         />
       )}

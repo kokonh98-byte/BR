@@ -126,6 +126,29 @@ export async function deleteGalleryReplay(id: string): Promise<boolean> {
   }
 }
 
+export async function updateGalleryReplayClip(
+  id: string,
+  patch: Partial<Pick<StoredReplayClip, 'blob' | 'mimeType' | 'format' | 'fileName' | 'sizeBytes'>>,
+): Promise<StoredReplayClip | null> {
+  try {
+    const db = await openDb();
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    const existing = await requestToPromise(store.get(id));
+    if (!existing) return null;
+    const updated: StoredReplayClip = {
+      ...existing,
+      ...patch,
+      sizeBytes: patch.blob ? patch.blob.size : existing.sizeBytes,
+    };
+    store.put(updated);
+    await waitTx(tx);
+    return updated;
+  } catch {
+    return null;
+  }
+}
+
 export async function clearGalleryReplays(username?: string): Promise<boolean> {
   try {
     const db = await openDb();

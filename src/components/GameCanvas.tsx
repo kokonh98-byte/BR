@@ -49,12 +49,13 @@ import { getTitleBadgeDef } from '../data/titlesAndVictory';
 import { VictoryBurstBanner } from './ParticleEffects';
 import { ReplayShareModal } from './ReplayShareModal';
 import {
+  convertClipToMp4,
   startGameVideoRecorder,
   type GameVideoRecorder,
   type RecordedReplay,
   type ReplayEndStats,
 } from '../utils/gameRecorder';
-import { saveReplayToGallery } from '../utils/videoGalleryDb';
+import { saveReplayToGallery, updateGalleryReplayClip } from '../utils/videoGalleryDb';
 import {
   TRACK_BASE_PLAYER_X,
   TRACK_FIRST_SPAWN_X,
@@ -277,6 +278,7 @@ export function GameCanvas({
   const recorderRef = useRef<GameVideoRecorder | null>(null);
   const [isRecordingVideo, setIsRecordingVideo] = useState(false);
   const [finishingVideo, setFinishingVideo] = useState(false);
+  const [convertingMp4, setConvertingMp4] = useState(false);
   const [recordedReplay, setRecordedReplay] = useState<RecordedReplay | null>(null);
   const [showReplayModal, setShowReplayModal] = useState(false);
 
@@ -292,29 +294,71 @@ export function GameCanvas({
     if (!rec || !rec.isRecording()) return;
     setIsRecordingVideo(false);
     setFinishingVideo(true);
+    let clip: RecordedReplay | null = null;
     try {
-      const clip = await rec.stop(endStats);
+      clip = await rec.stop(endStats);
       recorderRef.current = null;
-      if (clip) {
-        void saveReplayToGallery({
-          username: userRef.current.username,
-          blob: clip.blob,
-          mimeType: clip.mimeType,
-          format: clip.format,
-          fileName: clip.fileName,
-          durationSec: clip.durationSec,
-          thumbnailDataUrl: clip.thumbnailDataUrl,
-          stats: clip.stats,
-        });
-        setRecordedReplay(prev => {
-          if (prev?.url) URL.revokeObjectURL(prev.url);
-          return clip;
-        });
-      }
     } finally {
       setFinishingVideo(false);
     }
-  }, []);
+    if (!clip) return;
+
+    // Save & show clip IMMEDIATELY (never block the UI waiting for server transcoding!)
+    const saved = await saveReplayToGallery({
+      username: userRef.current.username,
+      blob: clip.blob,
+      mimeType: clip.mimeType,
+      format: clip.format,
+      fileName: clip.fileName,
+      durationSec: clip.durationSec,
+      thumbnailDataUrl: clip.thumbnailDataUrl,
+      stats: clip.stats,
+    });
+    const readyClip: RecordedReplay = { ...clip, galleryId: saved?.id };
+    setRecordedReplay(prev => {
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      return readyClip;
+    });
+
+    // If browser recorded WebM (e.g. Firefox), auto-upgrade to universal H.264 MP4 in the background
+    if (readyClip.format === 'webm' && token) {
+      setConvertingMp4(true);
+      void (async () => {
+        try {
+          const mp4Blob = await convertClipToMp4(readyClip.blob, token);
+          if (!mp4Blob) return;
+          const mp4Name = readyClip.fileName.replace(/\.webm$/i, '.mp4');
+          const mp4Url = URL.createObjectURL(mp4Blob);
+          if (readyClip.galleryId) {
+            await updateGalleryReplayClip(readyClip.galleryId, {
+              blob: mp4Blob,
+              mimeType: 'video/mp4',
+              format: 'mp4',
+              fileName: mp4Name,
+            });
+          }
+          setRecordedReplay(prev => {
+            if (!prev || (readyClip.galleryId && prev.galleryId !== readyClip.galleryId) || (!readyClip.galleryId && prev.url !== readyClip.url)) {
+              URL.revokeObjectURL(mp4Url);
+              return prev;
+            }
+            URL.revokeObjectURL(prev.url);
+            return {
+              ...prev,
+              blob: mp4Blob,
+              url: mp4Url,
+              mimeType: 'video/mp4',
+              format: 'mp4',
+              codecLabel: 'MP4 · H.264',
+              fileName: mp4Name,
+            };
+          });
+        } finally {
+          setConvertingMp4(false);
+        }
+      })();
+    }
+  }, [token]);
 
   const toggleRecordingVideo = useCallback(() => {
     if (recorderRef.current && recorderRef.current.isRecording()) {
@@ -331,13 +375,14 @@ export function GameCanvas({
     }
     const cv = canvasRef.current;
     if (!cv) return;
-    const rec = startGameVideoRecorder(cv, { mode, username: userRef.current.username, token });
+    const rec = startGameVideoRecorder(cv, { mode, username: userRef.current.username });
     if (!rec) return;
     recorderRef.current = rec;
     setRecordedReplay(prev => {
       if (prev?.url) URL.revokeObjectURL(prev.url);
       return null;
     });
+    setConvertingMp4(false);
     setIsRecordingVideo(true);
     sound.click();
   }, [mode, stopRecordingWithStats]);
@@ -4220,6 +4265,9 @@ export function GameCanvas({
       {showReplayModal && recordedReplay && (
         <ReplayShareModal
           replay={recordedReplay}
+          convertingMp4={convertingMp4}
+          token={token}
+          onReplayUpdated={updated => setRecordedReplay(updated)}
           onClose={() => setShowReplayModal(false)}
         />
       )}

@@ -1,18 +1,31 @@
-import { Check, Copy, Download, Film, Share2, X } from 'lucide-react';
+import { Check, Copy, Download, Film, RefreshCw, Share2, X } from 'lucide-react';
 import { useState } from 'react';
 import { useSpringClose } from '../hooks/useSpringClose';
-import type { RecordedReplay } from '../utils/gameRecorder';
+import { convertClipToMp4, type RecordedReplay } from '../utils/gameRecorder';
 import { sound } from '../utils/sound';
+import { updateGalleryReplayClip } from '../utils/videoGalleryDb';
 
 interface ReplayShareModalProps {
   replay: RecordedReplay;
+  convertingMp4?: boolean;
+  token?: string;
+  onReplayUpdated?: (clip: RecordedReplay) => void;
   onClose: () => void;
 }
 
-export function ReplayShareModal({ replay, onClose }: ReplayShareModalProps) {
+export function ReplayShareModal({
+  replay,
+  convertingMp4 = false,
+  token,
+  onReplayUpdated,
+  onClose,
+}: ReplayShareModalProps) {
   const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [copied, setCopied] = useState(false);
+  const [manualConverting, setManualConverting] = useState(false);
   const [shareNote, setShareNote] = useState('');
+
+  const isConverting = convertingMp4 || manualConverting;
 
   const pageUrl = typeof window !== 'undefined' ? window.location.origin : 'https://ballrun.app';
   const modeLabel = replay.stats.mode === 'multi' ? 'Multiplayer Race' : 'Singleplayer Run';
@@ -56,7 +69,47 @@ export function ReplayShareModal({ replay, onClose }: ReplayShareModalProps) {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setShareNote('Video saved! You can upload it directly to Facebook, TikTok, or YouTube.');
+    setShareNote(
+      replay.format === 'mp4'
+        ? 'MP4 saved! Ready to upload directly to Facebook, TikTok, or Instagram.'
+        : 'Video saved! You can also tap Convert to MP4 for wider social media compatibility.',
+    );
+  };
+
+  const handleConvertMp4 = async () => {
+    if (replay.format === 'mp4' || isConverting || !token) return;
+    sound.click();
+    setManualConverting(true);
+    setShareNote('Converting clip to universal H.264 MP4...');
+    try {
+      const mp4Blob = await convertClipToMp4(replay.blob, token);
+      if (!mp4Blob) {
+        setShareNote('MP4 conversion is temporarily unavailable — try downloading or retrying in a moment.');
+        return;
+      }
+      const mp4Name = replay.fileName.replace(/\.webm$/i, '.mp4');
+      const mp4Url = URL.createObjectURL(mp4Blob);
+      if (replay.galleryId) {
+        await updateGalleryReplayClip(replay.galleryId, {
+          blob: mp4Blob,
+          mimeType: 'video/mp4',
+          format: 'mp4',
+          fileName: mp4Name,
+        });
+      }
+      onReplayUpdated?.({
+        ...replay,
+        blob: mp4Blob,
+        url: mp4Url,
+        mimeType: 'video/mp4',
+        format: 'mp4',
+        codecLabel: 'MP4 · H.264',
+        fileName: mp4Name,
+      });
+      setShareNote('Converted to universal H.264 MP4! Ready for Facebook & mobile sharing.');
+    } finally {
+      setManualConverting(false);
+    }
   };
 
   const handleCopyCaption = async () => {
@@ -134,12 +187,14 @@ export function ReplayShareModal({ replay, onClose }: ReplayShareModalProps) {
               </h2>
               <span
                 className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase ${
-                  replay.format === 'mp4'
-                    ? 'bg-emerald-500/20 border border-emerald-400/60 text-emerald-300'
-                    : 'bg-amber-500/20 border border-amber-400/60 text-amber-300'
+                  isConverting
+                    ? 'bg-sky-500/20 border border-sky-400/60 text-sky-300 animate-pulse'
+                    : replay.format === 'mp4'
+                      ? 'bg-emerald-500/20 border border-emerald-400/60 text-emerald-300'
+                      : 'bg-amber-500/20 border border-amber-400/60 text-amber-300'
                 }`}
               >
-                {replay.codecLabel}
+                {isConverting ? 'Converting MP4...' : replay.codecLabel}
               </span>
             </div>
             <p className="text-xs font-semibold text-slate-300">
@@ -151,6 +206,7 @@ export function ReplayShareModal({ replay, onClose }: ReplayShareModalProps) {
         {/* VIDEO PLAYER */}
         <div className="rounded-2xl overflow-hidden bg-black border-2 border-white/15 shadow-inner aspect-video">
           <video
+            key={replay.url}
             src={replay.url}
             controls
             playsInline
@@ -168,7 +224,7 @@ export function ReplayShareModal({ replay, onClose }: ReplayShareModalProps) {
             className="arcade-btn py-2.5 px-3 rounded-xl bg-gradient-to-b from-emerald-400 to-emerald-600 border-2 border-slate-950 text-slate-950 font-display text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer"
           >
             <Download className="w-4 h-4" />
-            <span>Download Video</span>
+            <span>Download .{replay.format.toUpperCase()}</span>
           </button>
 
           <button
@@ -180,14 +236,26 @@ export function ReplayShareModal({ replay, onClose }: ReplayShareModalProps) {
             <span>Share Clip</span>
           </button>
 
-          <button
-            type="button"
-            onClick={handleCopyCaption}
-            className="arcade-btn py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border-2 border-white/20 text-white font-display text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer"
-          >
-            {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
-            <span>{copied ? 'Copied!' : 'Copy Caption'}</span>
-          </button>
+          {replay.format === 'webm' && token ? (
+            <button
+              type="button"
+              disabled={isConverting}
+              onClick={() => void handleConvertMp4()}
+              className="arcade-btn py-2.5 px-3 rounded-xl bg-gradient-to-b from-amber-400 to-orange-500 border-2 border-slate-950 text-slate-950 font-display text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-65"
+            >
+              <RefreshCw className={`w-4 h-4 ${isConverting ? 'animate-spin' : ''}`} />
+              <span>{isConverting ? 'Converting...' : 'Convert to MP4'}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleCopyCaption}
+              className="arcade-btn py-2.5 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border-2 border-white/20 text-white font-display text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer"
+            >
+              {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+              <span>{copied ? 'Copied!' : 'Copy Caption'}</span>
+            </button>
+          )}
         </div>
 
         {/* SOCIAL LINKS (using anchor tags, never window.open) */}
@@ -214,8 +282,10 @@ export function ReplayShareModal({ replay, onClose }: ReplayShareModalProps) {
           )}
           <p className="text-[11px] text-slate-400 pt-0.5">
             {replay.format === 'mp4'
-              ? 'Recorded as universal H.264 MP4 — ready to upload directly to Facebook, Reels, TikTok, or WhatsApp!'
-              : 'Tip: Saved in your Profile Video Gallery. Download and share to your favorite platform!'}
+              ? 'Universal H.264 MP4 — ready to upload directly to Facebook, Reels, TikTok, or WhatsApp!'
+              : isConverting
+                ? 'Automatically converting to universal H.264 MP4 in the background...'
+                : 'Tip: Saved in your Profile Video Gallery. Use Convert to MP4 for Facebook & mobile uploads!'}
           </p>
         </div>
       </div>

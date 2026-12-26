@@ -22,6 +22,7 @@ export interface RecordedReplay {
   durationSec: number;
   thumbnailDataUrl: string;
   stats: ReplayEndStats;
+  galleryId?: string;
 }
 
 export interface GameVideoRecorder {
@@ -42,6 +43,33 @@ const H264_PROFILES = [
   'avc1.64001f',
 ];
 
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise(resolve => {
+    let settled = false;
+    const t = window.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, ms);
+    promise
+      .then(val => {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(t);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(t);
+          resolve(fallback);
+        }
+      });
+  });
+}
+
 const cachedEncoderProbe = new Map<string, Promise<SupportedCodecInfo | null>>();
 
 function probeH264Encoder(width: number, height: number, bitrate: number, fps: number): Promise<SupportedCodecInfo | null> {
@@ -56,16 +84,20 @@ function probeH264Encoder(width: number, height: number, bitrate: number, fps: n
     for (const hardware of [true, false]) {
       for (const codec of H264_PROFILES) {
         try {
-          const res = await VideoEncoder.isConfigSupported({
-            codec,
-            width,
-            height,
-            bitrate,
-            framerate: fps,
-            hardwareAcceleration: hardware ? 'prefer-hardware' : 'prefer-software',
-            latencyMode: 'realtime',
-          });
-          if (res.supported) return { codec, hardware };
+          const res = await withTimeout(
+            VideoEncoder.isConfigSupported({
+              codec,
+              width,
+              height,
+              bitrate,
+              framerate: fps,
+              hardwareAcceleration: hardware ? 'prefer-hardware' : 'prefer-software',
+              latencyMode: 'realtime',
+            }),
+            900,
+            { supported: false } as VideoEncoderSupport,
+          );
+          if (res?.supported) return { codec, hardware };
         } catch {
           // Try next profile
         }
@@ -103,8 +135,14 @@ function pickMediaRecorderMime(): { mimeType: string; ext: 'mp4' | 'webm' } {
   return { mimeType: '', ext: 'webm' };
 }
 
-async function convertWebmToMp4OnServer(webmBlob: Blob, token?: string): Promise<Blob | null> {
+/**
+ * Transcodes a WebM blob into universal H.264 MP4 via the server worker.
+ * Always bounded by an AbortController timeout so the UI can never hang.
+ */
+export async function convertClipToMp4(webmBlob: Blob, token?: string): Promise<Blob | null> {
   if (!token || webmBlob.size < 256 || webmBlob.size > 44 * 1024 * 1024) return null;
+  const ctrl = new AbortController();
+  const timeoutId = window.setTimeout(() => ctrl.abort(), 30_000);
   try {
     const res = await fetch(`${SERVER_BASE}/api/replay/convert-mp4`, {
       method: 'POST',
@@ -113,6 +151,7 @@ async function convertWebmToMp4OnServer(webmBlob: Blob, token?: string): Promise
         'Content-Type': 'video/webm',
       },
       body: webmBlob,
+      signal: ctrl.signal,
     });
     if (!res.ok) return null;
     const mp4 = await res.blob();
@@ -120,6 +159,8 @@ async function convertWebmToMp4OnServer(webmBlob: Blob, token?: string): Promise
     return mp4.type === 'video/mp4' ? mp4 : new Blob([mp4], { type: 'video/mp4' });
   } catch {
     return null;
+  } finally {
+    window.clearTimeout(timeoutId);
   }
 }
 
@@ -164,9 +205,8 @@ function drawIntroFrame(
   ctx.fillRect(0, 0, w, h);
   ctx.restore();
 
-  // Keep intro bright and readable immediately on frame 0
   const scale = 0.94 + Math.sin(Math.min(1, progress * 1.4) * Math.PI * 0.5) * 0.06;
-  const alpha = progress > 0.88 ? Math.max(0.15, (1 - progress) / 0.12) : Math.min(1, 0.72 + progress * 2.5);
+  const alpha = progress > 0.88 ? Math.max(0.25, (1 - progress) / 0.12) : Math.min(1, 0.85 + progress);
 
   ctx.save();
   ctx.globalAlpha = alpha;
@@ -229,7 +269,7 @@ function drawOutroFrame(
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
-  const alpha = Math.min(1, 0.55 + progress * 2.5);
+  const alpha = Math.min(1, 0.72 + progress * 2);
   ctx.save();
   ctx.globalAlpha = alpha;
   ctx.textAlign = 'center';
@@ -334,7 +374,7 @@ function captureThumbnail(comp: HTMLCanvasElement): string {
 
 export function startGameVideoRecorder(
   sourceCanvas: HTMLCanvasElement,
-  opts: { mode: 'single' | 'multi'; username: string; token?: string },
+  opts: { mode: 'single' | 'multi'; username: string },
 ): GameVideoRecorder | null {
   if (typeof window === 'undefined') return null;
 
@@ -372,6 +412,7 @@ export function startGameVideoRecorder(
   let stopped = false;
   let cancelled = false;
   let timerId = 0;
+  let safetyStopTimer = 0;
   let stage: 'intro' | 'live' | 'outro' = 'intro';
   const startedAt = performance.now();
   let outroStartedAt = 0;
@@ -379,8 +420,13 @@ export function startGameVideoRecorder(
   let stopResolve: ((res: RecordedReplay | null) => void) | null = null;
   let thumbnailDataUrl = '';
   let liveFramesDrawn = 0;
+  let resolvedOnce = false;
 
   const resolveStop = (val: RecordedReplay | null) => {
+    if (resolvedOnce) return;
+    resolvedOnce = true;
+    window.clearInterval(timerId);
+    window.clearTimeout(safetyStopTimer);
     const fn = stopResolve;
     stopResolve = null;
     if (fn) fn(val);
@@ -394,8 +440,8 @@ export function startGameVideoRecorder(
   let dh = outH;
   let needsLetterbox = false;
 
-  const INTRO_MS = 1300;
-  const OUTRO_MS = 2100;
+  const INTRO_MS = 1200;
+  const OUTRO_MS = 1800;
 
   const paintCurrentStage = (now: number): boolean => {
     if (stage === 'intro') {
@@ -461,9 +507,10 @@ export function startGameVideoRecorder(
     return false;
   };
 
-  drawScaledIntro(0.1);
+  drawScaledIntro(0.15);
   thumbnailDataUrl = captureThumbnail(comp);
 
+  let backendReady = false;
   let onFrameEncoded: ((now: number) => void) | null = null;
   let onCancelBackend: (() => void) | null = null;
   let onFinishBackend: (() => void) | null = null;
@@ -488,10 +535,13 @@ export function startGameVideoRecorder(
     return `ball-run-${opts.mode}-${safeName}-${score}m.${ext}`;
   };
 
+  // Detect Firefox: its WebCodecs VideoEncoder can stall on H.264 flush, so use rock-solid MediaRecorder directly!
+  const isFirefox = /Firefox/i.test(navigator.userAgent);
+
   void (async () => {
     // Path A: Hardware WebCodecs H.264 -> instant universal .MP4 (Chrome/Edge/Safari/Opera)
-    const h264 = await probeH264Encoder(outW, outH, bitrate, targetFps);
-    if (cancelled || stopped) return;
+    const h264 = isFirefox ? null : await probeH264Encoder(outW, outH, bitrate, targetFps);
+    if (cancelled) return;
 
     if (h264) {
       try {
@@ -556,7 +606,7 @@ export function startGameVideoRecorder(
           void (async () => {
             try {
               if (!encoderFailed && encoder.state === 'configured') {
-                await encoder.flush();
+                await withTimeout(encoder.flush(), 2500, undefined);
               }
               if (encoder.state !== 'closed') encoder.close();
               if (cancelled || !outroStats || target.buffer.byteLength === 0) {
@@ -592,15 +642,19 @@ export function startGameVideoRecorder(
           }
         };
 
-        startLoop();
+        backendReady = true;
+        if (stopped) {
+          onFinishBackend();
+        } else {
+          startLoop();
+        }
         return;
       } catch {
         // Fall through to reliable MediaRecorder
       }
     }
 
-    // Path B: Reliable captureStream(targetFps) MediaRecorder (works on Firefox, Chrome, Safari, mobile!)
-    // If browser outputs WebM, automatically convert it to universal H.264 .MP4 via server FFmpeg!
+    // Path B: Reliable captureStream(targetFps) MediaRecorder (works everywhere incl. Firefox!)
     if (typeof MediaRecorder === 'undefined' || typeof comp.captureStream !== 'function') {
       resolveStop(null);
       return;
@@ -609,7 +663,6 @@ export function startGameVideoRecorder(
     const { mimeType, ext } = pickMediaRecorderMime();
     let stream: MediaStream;
     try {
-      // Standard fps captureStream reliably records ALL frames on Firefox & Chromium
       stream = comp.captureStream(targetFps);
     } catch {
       resolveStop(null);
@@ -633,84 +686,52 @@ export function startGameVideoRecorder(
 
     const chunks: BlobPart[] = [];
     recorder.ondataavailable = e => {
-      if (e.data && e.data.size > 0) {
-        chunks.push(e.data);
-      }
+      if (e.data && e.data.size > 0) chunks.push(e.data);
     };
 
-    recorder.onstop = () => {
-      window.clearInterval(timerId);
+    const finalizeChunks = () => {
       stream.getTracks().forEach(t => t.stop());
       if (cancelled || !chunks.length || !outroStats) {
         resolveStop(null);
         return;
       }
-      const capturedStats = outroStats;
-      const durationSec = Math.max(1, Math.round((performance.now() - startedAt) / 1000));
       const rawMime = (recorder.mimeType || mimeType || (ext === 'mp4' ? 'video/mp4' : 'video/webm')).toLowerCase();
-      const recordedAsMp4 = rawMime.includes('mp4') || ext === 'mp4';
+      const isMp4 = rawMime.includes('mp4') || ext === 'mp4';
+      const finalMime = isMp4 ? 'video/mp4' : 'video/webm';
+      const finalExt: 'mp4' | 'webm' = isMp4 ? 'mp4' : 'webm';
+      const blob = new Blob(chunks, { type: finalMime });
+      const url = URL.createObjectURL(blob);
+      const durationSec = Math.max(1, Math.round((performance.now() - startedAt) / 1000));
+      resolveStop({
+        blob,
+        url,
+        mimeType: finalMime,
+        format: finalExt,
+        codecLabel: isMp4 ? 'MP4 · H.264' : 'WebM · VP8',
+        fileName: makeFileName(finalExt, outroStats.score),
+        durationSec,
+        thumbnailDataUrl: thumbnailDataUrl || captureThumbnail(comp),
+        stats: outroStats,
+      });
+    };
 
-      void (async () => {
-        if (recordedAsMp4) {
-          const blob = new Blob(chunks, { type: 'video/mp4' });
-          const url = URL.createObjectURL(blob);
-          resolveStop({
-            blob,
-            url,
-            mimeType: 'video/mp4',
-            format: 'mp4',
-            codecLabel: 'MP4 · H.264',
-            fileName: makeFileName('mp4', capturedStats.score),
-            durationSec,
-            thumbnailDataUrl: thumbnailDataUrl || captureThumbnail(comp),
-            stats: capturedStats,
-          });
-          return;
-        }
-
-        const webmBlob = new Blob(chunks, { type: 'video/webm' });
-        // Convert WebM -> universal H.264 MP4 on our server so Facebook / IG / WhatsApp / phones play it cleanly!
-        const convertedMp4 = await convertWebmToMp4OnServer(webmBlob, opts.token);
-        if (convertedMp4) {
-          const url = URL.createObjectURL(convertedMp4);
-          resolveStop({
-            blob: convertedMp4,
-            url,
-            mimeType: 'video/mp4',
-            format: 'mp4',
-            codecLabel: 'MP4 · H.264',
-            fileName: makeFileName('mp4', capturedStats.score),
-            durationSec,
-            thumbnailDataUrl: thumbnailDataUrl || captureThumbnail(comp),
-            stats: capturedStats,
-          });
-          return;
-        }
-
-        const url = URL.createObjectURL(webmBlob);
-        resolveStop({
-          blob: webmBlob,
-          url,
-          mimeType: 'video/webm',
-          format: 'webm',
-          codecLabel: 'WebM · VP8',
-          fileName: makeFileName('webm', capturedStats.score),
-          durationSec,
-          thumbnailDataUrl: thumbnailDataUrl || captureThumbnail(comp),
-          stats: capturedStats,
-        });
-      })();
+    recorder.onstop = () => {
+      finalizeChunks();
     };
 
     onFinishBackend = () => {
       try {
         if (recorder.state !== 'inactive') {
-          recorder.requestData?.();
+          // Do NOT call requestData() synchronously before stop() — known Firefox hang!
           recorder.stop();
+          // Hard fallback in case a browser forgets to fire onstop
+          window.setTimeout(() => finalizeChunks(), 1800);
+          return;
         }
       } catch {
-        resolveStop(null);
+        // Fall through
       }
+      finalizeChunks();
     };
 
     onCancelBackend = () => {
@@ -722,15 +743,27 @@ export function startGameVideoRecorder(
       stream.getTracks().forEach(t => t.stop());
     };
 
-    recorder.start(1000);
-    startLoop();
+    try {
+      recorder.start(1000);
+    } catch {
+      stream.getTracks().forEach(t => t.stop());
+      resolveStop(null);
+      return;
+    }
+
+    backendReady = true;
+    if (stopped) {
+      onFinishBackend();
+    } else {
+      startLoop();
+    }
   })();
 
   return {
     isRecording: () => !stopped && !cancelled,
     stop: (endStats: ReplayEndStats) =>
       new Promise<RecordedReplay | null>(resolve => {
-        if (stopped || cancelled) {
+        if (stopped || cancelled || resolvedOnce) {
           resolve(null);
           return;
         }
@@ -738,11 +771,26 @@ export function startGameVideoRecorder(
         outroStartedAt = performance.now();
         stage = 'outro';
         stopResolve = resolve;
+
+        // Hard safety timeout: NEVER leave the UI stuck on "Finalizing..."!
+        safetyStopTimer = window.setTimeout(() => {
+          if (!resolvedOnce) {
+            stopped = true;
+            if (onFinishBackend) {
+              onFinishBackend();
+            } else {
+              resolveStop(null);
+            }
+          }
+        }, OUTRO_MS + 2200);
+
+        if (!backendReady && !stopped) {
+          // Backend failed or still initializing; safetyStopTimer guarantees resolution
+        }
       }),
     cancel: () => {
       cancelled = true;
       stopped = true;
-      window.clearInterval(timerId);
       onCancelBackend?.();
       resolveStop(null);
     },

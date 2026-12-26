@@ -1,9 +1,10 @@
 import 'dotenv/config';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import express from 'express';
+import ffmpegStatic from 'ffmpeg-static';
 import http from 'node:http';
 import path from 'node:path';
 import { Server } from 'socket.io';
@@ -1709,12 +1710,40 @@ app.post('/api/second-chance', requireAuth, (req, res) => {
   res.json(r);
 });
 
+let cachedFfmpegPath: string | null | undefined;
+function resolveFfmpegPath(): string | null {
+  if (cachedFfmpegPath !== undefined) return cachedFfmpegPath;
+  try {
+    execFileSync('ffmpeg', ['-version'], { stdio: 'ignore', timeout: 3000 });
+    cachedFfmpegPath = 'ffmpeg';
+    return cachedFfmpegPath;
+  } catch {
+    // Fall through to bundled ffmpeg-static binary
+  }
+  const staticPath = typeof ffmpegStatic === 'string' ? ffmpegStatic : null;
+  if (staticPath && fs.existsSync(staticPath)) {
+    cachedFfmpegPath = staticPath;
+    return cachedFfmpegPath;
+  }
+  cachedFfmpegPath = null;
+  return null;
+}
+
+app.get('/api/replay/status', (_req, res) => {
+  res.json({ mp4Transcode: Boolean(resolveFfmpegPath()) });
+});
+
 let activeMp4Conversions = 0;
 app.post(
   '/api/replay/convert-mp4',
   requireAuth,
   express.raw({ type: ['video/webm', 'video/mp4', 'application/octet-stream'], limit: '45mb' }),
   async (req, res) => {
+    const ffmpegBin = resolveFfmpegPath();
+    if (!ffmpegBin) {
+      res.status(503).json({ error: 'MP4 transcoder is unavailable on this server.' });
+      return;
+    }
     const inputBuf = Buffer.isBuffer(req.body) ? req.body : null;
     if (!inputBuf || inputBuf.length < 256) {
       res.status(400).json({ error: 'Invalid or empty video payload.' });
@@ -1732,9 +1761,11 @@ app.post(
       await fs.promises.writeFile(inPath, inputBuf);
       await new Promise<void>((resolve, reject) => {
         execFile(
-          'ffmpeg',
+          ffmpegBin,
           [
             '-y',
+            '-fflags',
+            '+genpts',
             '-i',
             inPath,
             '-vf',
@@ -1744,7 +1775,7 @@ app.post(
             '-preset',
             'veryfast',
             '-crf',
-            '24',
+            '25',
             '-pix_fmt',
             'yuv420p',
             '-movflags',
@@ -1769,7 +1800,7 @@ app.post(
       res.send(mp4Buf);
     } catch (err) {
       console.error('MP4 conversion failed:', err instanceof Error ? err.message : err);
-      res.status(500).json({ error: 'MP4 conversion unavailable on server.' });
+      res.status(500).json({ error: 'MP4 conversion failed.' });
     } finally {
       activeMp4Conversions = Math.max(0, activeMp4Conversions - 1);
       fs.promises.unlink(inPath).catch(() => {});

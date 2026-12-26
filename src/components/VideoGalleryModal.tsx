@@ -1,16 +1,19 @@
-import { Check, Copy, Download, Film, Play, Share2, Trash2, X } from 'lucide-react';
+import { Check, Copy, Download, Film, Play, RefreshCw, Share2, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { useSpringClose } from '../hooks/useSpringClose';
+import { convertClipToMp4 } from '../utils/gameRecorder';
 import { sound } from '../utils/sound';
 import {
   clearGalleryReplays,
   deleteGalleryReplay,
   listGalleryReplays,
+  updateGalleryReplayClip,
   type StoredReplayClip,
 } from '../utils/videoGalleryDb';
 
 interface VideoGalleryModalProps {
   username: string;
+  token?: string;
   onClose: () => void;
 }
 
@@ -32,12 +35,13 @@ function formatDate(ts: number): string {
   }
 }
 
-export function VideoGalleryModal({ username, onClose }: VideoGalleryModalProps) {
+export function VideoGalleryModal({ username, token, onClose }: VideoGalleryModalProps) {
   const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
   const [clips, setClips] = useState<StoredReplayClip[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [playerUrl, setPlayerUrl] = useState<string | null>(null);
+  const [convertingId, setConvertingId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [note, setNote] = useState('');
 
@@ -145,6 +149,33 @@ export function VideoGalleryModal({ username, onClose }: VideoGalleryModalProps)
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
       setNote('Could not copy automatically.');
+    }
+  };
+
+  const handleConvertClipToMp4 = async (clip: StoredReplayClip) => {
+    if (clip.format === 'mp4' || convertingId || !token) return;
+    sound.click();
+    setConvertingId(clip.id);
+    setNote('Converting clip to universal H.264 MP4...');
+    try {
+      const mp4Blob = await convertClipToMp4(clip.blob, token);
+      if (!mp4Blob) {
+        setNote('Could not convert to MP4 right now — try again shortly.');
+        return;
+      }
+      const mp4Name = clip.fileName.replace(/\.webm$/i, '.mp4');
+      const updated = await updateGalleryReplayClip(clip.id, {
+        blob: mp4Blob,
+        mimeType: 'video/mp4',
+        format: 'mp4',
+        fileName: mp4Name,
+      });
+      if (updated) {
+        setClips(prev => prev.map(c => (c.id === clip.id ? updated : c)));
+        setNote(`Converted to ${mp4Name} (universal MP4)! Ready for Facebook & mobile sharing.`);
+      }
+    } finally {
+      setConvertingId(null);
     }
   };
 
@@ -269,6 +300,17 @@ export function VideoGalleryModal({ username, onClose }: VideoGalleryModalProps)
                   <Share2 className="w-4 h-4" />
                   <span>Share</span>
                 </button>
+                {selectedClip.format === 'webm' && token && (
+                  <button
+                    type="button"
+                    disabled={convertingId === selectedClip.id}
+                    onClick={() => void handleConvertClipToMp4(selectedClip)}
+                    className="arcade-btn px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-display text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-65"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${convertingId === selectedClip.id ? 'animate-spin' : ''}`} />
+                    <span>{convertingId === selectedClip.id ? 'Converting...' : 'Export MP4'}</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleCopyCaption(selectedClip)}
@@ -390,9 +432,18 @@ export function VideoGalleryModal({ username, onClose }: VideoGalleryModalProps)
                         </button>
                         <button
                           type="button"
+                          onClick={() => void handleNativeShare(clip)}
+                          title="Share clip"
+                          className="flex-1 py-1.5 rounded-lg bg-sky-600/80 hover:bg-sky-500 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition"
+                        >
+                          <Share2 className="w-3 h-3" />
+                          <span>Share</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => void handleDelete(clip.id)}
                           title="Delete clip"
-                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-600 text-rose-300 hover:text-white text-[11px] font-bold flex items-center justify-center cursor-pointer transition"
+                          className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-600 text-rose-300 hover:text-white text-[11px] font-bold flex items-center justify-center cursor-pointer transition"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>

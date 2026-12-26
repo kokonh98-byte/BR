@@ -1,4 +1,4 @@
-import { domToCanvas } from 'modern-screenshot';
+import { createContext, destroyContext, domToCanvas, type Context } from 'modern-screenshot';
 import type { Socket } from 'socket.io-client';
 
 const RTC_CONFIG: RTCConfiguration = {
@@ -10,6 +10,8 @@ const RTC_CONFIG: RTCConfiguration = {
 
 const TRANSPARENT_PX =
   'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+
+const MAX_JPEG_LEN = 390_000;
 
 export interface LiveStreamMeta {
   screen: string;
@@ -55,6 +57,28 @@ function findMainGameCanvas(): HTMLCanvasElement | null {
   return best;
 }
 
+function applyVideoSenderLimits(pc: RTCPeerConnection, isHd: boolean) {
+  try {
+    const senders = pc.getSenders();
+    for (const sender of senders) {
+      if (sender.track?.kind !== 'video') continue;
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) {
+        params.encodings = [{}];
+      }
+      params.encodings[0].maxBitrate = isHd ? 650_000 : 320_000;
+      params.encodings[0].maxFramerate = isHd ? 12 : 8;
+      if ('degradationPreference' in params) {
+        (params as RTCRtpSendParameters & { degradationPreference?: string }).degradationPreference =
+          'maintain-framerate';
+      }
+      void sender.setParameters(params).catch(() => {});
+    }
+  } catch {
+    // Some browsers restrict setParameters before negotiation completes
+  }
+}
+
 export function createLiveScreenPublisher(
   socket: Socket,
   getMeta: () => LiveStreamMeta,
@@ -64,27 +88,45 @@ export function createLiveScreenPublisher(
   let destroyed = false;
 
   const outCanvas = document.createElement('canvas');
-  outCanvas.width = 854;
-  outCanvas.height = 480;
-  const outCtx = outCanvas.getContext('2d');
+  outCanvas.width = 640;
+  outCanvas.height = 360;
+  const outCtx = outCanvas.getContext('2d', { alpha: false });
 
   let mediaStream: MediaStream | null = null;
   const peers = new Map<string, RTCPeerConnection>();
   const pendingIce = new Map<string, RTCIceCandidateInit[]>();
 
+  let captureCtx: Context<HTMLElement> | null = null;
+  let captureCtxSizeKey = '';
+  let adaptiveJpegQuality = 0.52;
+
   let canvasLoopTimer = 0;
   let domLoopTimer = 0;
   let quickCaptureTimer = 0;
   let lastJpegSentAt = 0;
+  let lastDomFinishedAt = 0;
+  let lastDomDurationMs = 250;
   let capturingDom = false;
   let domNeedsRecapture = false;
 
   const ensureCanvasSize = () => {
-    const w = hd ? 1024 : 854;
-    const h = hd ? 576 : 480;
+    const w = hd ? 854 : 640;
+    const h = hd ? 480 : 360;
     if (outCanvas.width !== w || outCanvas.height !== h) {
       outCanvas.width = w;
       outCanvas.height = h;
+    }
+  };
+
+  const disposeCaptureContext = () => {
+    if (captureCtx) {
+      try {
+        destroyContext(captureCtx);
+      } catch {
+        // ignore cleanup error
+      }
+      captureCtx = null;
+      captureCtxSizeKey = '';
     }
   };
 
@@ -93,9 +135,11 @@ export function createLiveScreenPublisher(
       return mediaStream;
     }
     try {
-      const cap = (outCanvas as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }).captureStream;
+      const cap = (
+        outCanvas as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }
+      ).captureStream;
       if (typeof cap !== 'function') return null;
-      mediaStream = cap.call(outCanvas, 15);
+      mediaStream = cap.call(outCanvas, 10);
       return mediaStream;
     } catch {
       return null;
@@ -116,18 +160,21 @@ export function createLiveScreenPublisher(
     outCtx.drawImage(src, 0, 0, sw, sh, dx, dy, rw, rh);
   };
 
-  const emitJpegFrame = (preferredQuality: number) => {
-    if (!active || destroyed) return;
+  // Single-pass JPEG encode (no multi-retry stalls on main thread); adapts quality for next tick
+  const emitJpegFrame = () => {
+    if (!active || destroyed || document.hidden) return;
     const meta = getMeta();
     try {
-      let frame = outCanvas.toDataURL('image/jpeg', preferredQuality);
-      if (frame.length > 395_000) {
-        frame = outCanvas.toDataURL('image/jpeg', 0.44);
+      const targetQ = Math.min(hd ? 0.58 : 0.50, adaptiveJpegQuality);
+      const frame = outCanvas.toDataURL('image/jpeg', targetQ);
+      if (frame.length > MAX_JPEG_LEN) {
+        adaptiveJpegQuality = Math.max(0.28, adaptiveJpegQuality - 0.1);
+        return;
       }
-      if (frame.length > 395_000) {
-        frame = outCanvas.toDataURL('image/jpeg', 0.30);
+      if (frame.length < 180_000 && adaptiveJpegQuality < (hd ? 0.58 : 0.50)) {
+        adaptiveJpegQuality = Math.min(hd ? 0.58 : 0.50, adaptiveJpegQuality + 0.04);
       }
-      if (frame.startsWith('data:image/jpeg;base64,') && frame.length <= 415_000) {
+      if (frame.startsWith('data:image/jpeg;base64,')) {
         lastJpegSentAt = Date.now();
         socket.emit('player:canvas_frame', {
           frame,
@@ -193,6 +240,7 @@ export function createLiveScreenPublisher(
         // ignore addTrack error
       }
     }
+    applyVideoSenderLimits(pc, hd);
 
     pc.onicecandidate = ev => {
       if (ev.candidate && active && !destroyed) {
@@ -204,7 +252,9 @@ export function createLiveScreenPublisher(
     };
 
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      if (pc.connectionState === 'connected') {
+        applyVideoSenderLimits(pc, hd);
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         closePeer(watcherSid);
       }
     };
@@ -238,38 +288,34 @@ export function createLiveScreenPublisher(
     }
   };
 
-  const captureDomOnce = async () => {
-    if (!active || destroyed || capturingDom) {
-      if (active && !destroyed) domNeedsRecapture = true;
-      return;
+  const getOrCreateDomContext = async (
+    target: HTMLElement,
+    vw: number,
+    vh: number,
+    captureScale: number,
+  ): Promise<Context<HTMLElement> | null> => {
+    const key = `${vw}x${vh}@${captureScale}`;
+    if (captureCtx && captureCtxSizeKey === key && captureCtx.node === target) {
+      return captureCtx;
     }
-    const meta = getMeta();
-    // If currently in a run with a live game canvas, fast canvas loop handles frames
-    if ((meta.screen === 'single' || meta.screen === 'multi') && findMainGameCanvas()) {
-      return;
-    }
-
-    capturingDom = true;
-    domNeedsRecapture = false;
-    const vw = Math.max(320, window.innerWidth || 1280);
-    const vh = Math.max(200, window.innerHeight || 720);
-    const captureScale = hd ? 0.62 : 0.48;
-
+    disposeCaptureContext();
     try {
-      const captured = await domToCanvas(document.body, {
+      const ctx = await createContext(target, {
+        autoDestruct: false,
         width: vw,
         height: vh,
         scale: captureScale,
         backgroundColor: '#090d1f',
         font: false,
-        timeout: 2400,
+        drawImageInterval: 0,
+        timeout: 2200,
         features: {
           copyScrollbar: false,
           restoreScrollPosition: false,
-          fixSvgXmlDecode: true,
+          fixSvgXmlDecode: false,
         },
         fetch: {
-          requestInit: { mode: 'cors' },
+          requestInit: { mode: 'cors', cache: 'force-cache' },
           placeholderImage: TRANSPARENT_PX,
         },
         style: {
@@ -280,7 +326,7 @@ export function createLiveScreenPublisher(
         filter: (el: Node) => {
           if (!(el instanceof Element)) return true;
           const tag = el.tagName;
-          if (tag === 'SCRIPT' || tag === 'NOSCRIPT') return false;
+          if (tag === 'SCRIPT' || tag === 'NOSCRIPT' || tag === 'VIDEO') return false;
           if (el.getAttribute('data-dev-monitor-ignore') === 'true') return false;
           return true;
         },
@@ -296,23 +342,62 @@ export function createLiveScreenPublisher(
           }
         },
       });
+      captureCtx = ctx;
+      captureCtxSizeKey = key;
+      return ctx;
+    } catch {
+      return null;
+    }
+  };
 
+  const captureDomOnce = async () => {
+    if (!active || destroyed || document.hidden || capturingDom) {
+      if (active && !destroyed && !document.hidden) domNeedsRecapture = true;
+      return;
+    }
+    const meta = getMeta();
+    // Skip DOM cloning entirely during gameplay runs — fast <canvas> loop handles those smoothly!
+    if ((meta.screen === 'single' || meta.screen === 'multi') && findMainGameCanvas()) {
+      return;
+    }
+
+    capturingDom = true;
+    domNeedsRecapture = false;
+    const t0 = performance.now();
+    const target = document.getElementById('root') || document.body;
+    const vw = Math.max(320, window.innerWidth || 1280);
+    const vh = Math.max(200, window.innerHeight || 720);
+    const captureScale = hd ? 0.50 : 0.38;
+
+    try {
+      const ctx = await getOrCreateDomContext(target, vw, vh, captureScale);
+      if (!ctx || !active || destroyed) return;
+
+      const captured = await domToCanvas(ctx);
       if (!active || destroyed) return;
+
       ensureCanvasSize();
       drawContain(captured, captured.width, captured.height);
 
-      // Push fallback JPEG frame immediately (lower cadence if WebRTC P2P is already healthy)
+      // Push JPEG fallback frame only when WebRTC isn't already healthy (or gentle 2.5s keepalive)
       const p2pHealthy = hasConnectedPeer();
-      if (!p2pHealthy || Date.now() - lastJpegSentAt > 1200) {
-        emitJpegFrame(hd ? 0.64 : 0.54);
+      if (!p2pHealthy || Date.now() - lastJpegSentAt > 2500) {
+        emitJpegFrame();
       }
     } catch {
-      // Ignore transient capture errors so loop stays alive
+      disposeCaptureContext();
     } finally {
+      lastDomDurationMs = Math.max(80, Math.min(2000, performance.now() - t0));
+      lastDomFinishedAt = Date.now();
       capturingDom = false;
       if (domNeedsRecapture && active && !destroyed) {
         domNeedsRecapture = false;
-        window.setTimeout(() => void captureDomOnce(), 80);
+        const wait = Math.max(350, lastDomDurationMs * 2);
+        if (quickCaptureTimer) window.clearTimeout(quickCaptureTimer);
+        quickCaptureTimer = window.setTimeout(() => {
+          quickCaptureTimer = 0;
+          void captureDomOnce();
+        }, wait);
       }
     }
   };
@@ -336,12 +421,14 @@ export function createLiveScreenPublisher(
     if (!active || destroyed) return;
     if (domLoopTimer) window.clearTimeout(domLoopTimer);
     const meta = getMeta();
-    const delay =
+    // Adaptive backoff keeps DOM capture under ~20% main-thread CPU so UI never freezes!
+    const baseDelay =
       meta.screen === 'single' || meta.screen === 'multi'
-        ? 900
+        ? 1800
         : hd
-          ? 420
-          : 620;
+          ? 1100
+          : 1500;
+    const delay = Math.min(5000, Math.max(baseDelay, Math.round(lastDomDurationMs * 4)));
     domLoopTimer = window.setTimeout(async () => {
       if (!active || destroyed) return;
       await captureDomOnce();
@@ -354,9 +441,9 @@ export function createLiveScreenPublisher(
     ensureCanvasSize();
     ensureMediaStream();
 
-    // Fast 12.5 FPS loop for live gameplay <canvas> frames (feeds WebRTC smoothly + JPEG fallback)
+    // Fast lightweight loop for live gameplay <canvas> frames (10 FPS WebRTC feed, zero DOM cloning)
     canvasLoopTimer = window.setInterval(() => {
-      if (!active || destroyed) return;
+      if (!active || destroyed || document.hidden) return;
       const meta = getMeta();
       if (meta.screen !== 'single' && meta.screen !== 'multi') return;
       const gameCv = findMainGameCanvas();
@@ -365,18 +452,22 @@ export function createLiveScreenPublisher(
       try {
         drawContain(gameCv, gameCv.width, gameCv.height);
         const now = Date.now();
-        const minGap = hasConnectedPeer() ? 1000 : hd ? 220 : 300;
+        const p2pHealthy = hasConnectedPeer();
+        const minGap = p2pHealthy ? 2200 : hd ? 340 : 460;
         if (now - lastJpegSentAt >= minGap) {
-          emitJpegFrame(hd ? 0.66 : 0.56);
+          emitJpegFrame();
         }
       } catch {
         // ignore transient canvas read error
       }
-    }, 80);
+    }, 100);
 
-    // Kick off an immediate DOM capture for menus/rooms + adaptive loop
-    void captureDomOnce();
-    scheduleNextDomTick();
+    // Defer first DOM capture by one frame so opening the monitor feels instant and snappy
+    domLoopTimer = window.setTimeout(async () => {
+      if (!active || destroyed) return;
+      await captureDomOnce();
+      scheduleNextDomTick();
+    }, 120);
   };
 
   const onWebRtcRequest = (d: { watcherSid?: string; hd?: boolean }) => {
@@ -385,6 +476,9 @@ export function createLiveScreenPublisher(
     if (typeof d.hd === 'boolean' && d.hd !== hd) {
       hd = d.hd;
       ensureCanvasSize();
+      for (const pc of peers.values()) {
+        applyVideoSenderLimits(pc, hd);
+      }
     }
     const existing = peers.get(sid);
     if (
@@ -404,6 +498,7 @@ export function createLiveScreenPublisher(
     if (!pc || !d?.sdp) return;
     try {
       await pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
+      applyVideoSenderLimits(pc, hd);
       const queued = pendingIce.get(sid) || [];
       pendingIce.delete(sid);
       for (const c of queued) {
@@ -439,6 +534,7 @@ export function createLiveScreenPublisher(
     active = false;
     stopLoops();
     closeAllPeers();
+    disposeCaptureContext();
     if (mediaStream) {
       for (const t of mediaStream.getTracks()) {
         try {
@@ -460,7 +556,9 @@ export function createLiveScreenPublisher(
         startLoops();
       } else {
         ensureCanvasSize();
-        void captureDomOnce();
+        for (const pc of peers.values()) {
+          applyVideoSenderLimits(pc, hd);
+        }
       }
       syncWatcherPeers(watcherIds);
     },
@@ -469,21 +567,26 @@ export function createLiveScreenPublisher(
       if (nextHd !== hd) {
         hd = nextHd;
         ensureCanvasSize();
-        void captureDomOnce();
+        for (const pc of peers.values()) {
+          applyVideoSenderLimits(pc, hd);
+        }
       }
       syncWatcherPeers(watcherIds);
     },
     triggerCapture() {
-      if (!active || destroyed) return;
+      if (!active || destroyed || document.hidden) return;
       const meta = getMeta();
       if (meta.screen === 'single' || meta.screen === 'multi') return;
       if (quickCaptureTimer) return;
+      const minGap = Math.max(850, lastDomDurationMs * 2.5);
+      const elapsed = Date.now() - lastDomFinishedAt;
+      const wait = Math.max(300, minGap - elapsed);
       quickCaptureTimer = window.setTimeout(() => {
         quickCaptureTimer = 0;
         if (active && !destroyed) {
           void captureDomOnce();
         }
-      }, 130);
+      }, wait);
     },
     stop,
     destroy() {

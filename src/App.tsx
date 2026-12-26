@@ -203,7 +203,7 @@ export default function App() {
     const onPointerMove = (e: PointerEvent) => {
       if (!active) return;
       const now = Date.now();
-      if (now - lastMoveSent < 140) return;
+      if (now - lastMoveSent < 180) return;
       lastMoveSent = now;
       const w = Math.max(1, window.innerWidth);
       const h = Math.max(1, window.innerHeight);

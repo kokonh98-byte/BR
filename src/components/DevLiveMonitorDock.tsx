@@ -9,7 +9,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Socket } from 'socket.io-client';
 import { SkinThumb } from './CharacterPreview';
 import { DevReplayGalleryModal } from './DevReplayGalleryModal';
@@ -113,34 +113,40 @@ function getStageGradient(screen: string): string {
 
 function LiveVideoSurface({
   stream,
+  userKey,
   onReadyChange,
 }: {
   stream: MediaStream | null;
-  onReadyChange: (ready: boolean) => void;
+  userKey: string;
+  onReadyChange: (key: string, ready: boolean) => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const onReadyRef = useRef(onReadyChange);
+  onReadyRef.current = onReadyChange;
 
   useEffect(() => {
     const el = videoRef.current;
     if (!el || !stream) {
-      onReadyChange(false);
+      onReadyRef.current(userKey, false);
       return;
     }
     if (el.srcObject !== stream) {
       el.srcObject = stream;
     }
-    const handleReady = () => onReadyChange(el.readyState >= 2 && el.videoWidth > 0);
+    const handleReady = () => onReadyRef.current(userKey, el.readyState >= 2 && el.videoWidth > 0);
+    const handleEmpty = () => onReadyRef.current(userKey, false);
     el.addEventListener('loadeddata', handleReady);
     el.addEventListener('playing', handleReady);
-    el.addEventListener('emptied', () => onReadyChange(false));
+    el.addEventListener('emptied', handleEmpty);
     void el.play().catch(() => {});
     handleReady();
     return () => {
       el.removeEventListener('loadeddata', handleReady);
       el.removeEventListener('playing', handleReady);
-      onReadyChange(false);
+      el.removeEventListener('emptied', handleEmpty);
+      onReadyRef.current(userKey, false);
     };
-  }, [stream, onReadyChange]);
+  }, [stream, userKey]);
 
   if (!stream) return null;
   return (
@@ -169,19 +175,23 @@ export function DevLiveMonitorDock({
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const [rtcReadyMap, setRtcReadyMap] = useState<Record<string, boolean>>({});
   const [galleryUser, setGalleryUser] = useState<string | null>(null);
-  const [nowTs, setNowTs] = useState<number>(() => Date.now());
 
   const fullscreenContainerRef = useRef<HTMLDivElement | null>(null);
   const authTokenRef = useRef<string>(authToken);
   const watchingRef = useRef<string[]>([]);
   const fullscreenRef = useRef<string | null>(null);
   const seqRef = useRef<number>(1);
+  const lastMoveUpdateRef = useRef<Record<string, number>>({});
   const peersRef = useRef<Map<string, { pc: RTCPeerConnection; targetSid: string }>>(new Map());
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
 
   authTokenRef.current = authToken;
   watchingRef.current = watchingUsers;
   fullscreenRef.current = fullscreenUser;
+
+  const handleVideoReadyChange = useCallback((key: string, ready: boolean) => {
+    setRtcReadyMap(prev => (prev[key] === ready ? prev : { ...prev, [key]: ready }));
+  }, []);
 
   const closePeerForUser = (userKey: string) => {
     const entry = peersRef.current.get(userKey);
@@ -217,10 +227,32 @@ export function DevLiveMonitorDock({
     }
   };
 
-  // Periodic tick while watching so cursor dots & click ripples expire cleanly
+  // Zero-churn cleanup sweep: ONLY triggers a re-render when expired ripples/actions actually exist
   useEffect(() => {
     if (watchingUsers.length === 0 && !fullscreenUser) return;
-    const id = window.setInterval(() => setNowTs(Date.now()), 350);
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setInputsMap(prev => {
+        let changed = false;
+        const next: Record<string, TrackedPlayerInput> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          const freshRipples = v.ripples.filter(r => now - r.ts < 1400);
+          const freshActions = v.actions.filter(a => now - a.ts < 12000);
+          const keepCursor = now - v.cursorTs < 6500 ? v.cursorTs : 0;
+          if (
+            freshRipples.length !== v.ripples.length ||
+            freshActions.length !== v.actions.length ||
+            keepCursor !== v.cursorTs
+          ) {
+            changed = true;
+            next[k] = { ...v, cursorTs: keepCursor, ripples: freshRipples, actions: freshActions };
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 1200);
     return () => window.clearInterval(id);
   }, [watchingUsers.length, fullscreenUser]);
 
@@ -350,7 +382,13 @@ export function DevLiveMonitorDock({
     const onInput = (d: PlayerInputPayload) => {
       if (!d?.username) return;
       const key = d.username.toLowerCase();
-      const ts = Number.isFinite(d.ts) ? d.ts : Date.now();
+      const nowLocal = Date.now();
+      if (d.kind === 'move') {
+        const last = lastMoveUpdateRef.current[key] || 0;
+        if (nowLocal - last < 160) return;
+        lastMoveUpdateRef.current[key] = nowLocal;
+      }
+      const ts = Number.isFinite(d.ts) ? d.ts : nowLocal;
       const x = Math.max(0, Math.min(1, Number(d.x) || 0));
       const y = Math.max(0, Math.min(1, Number(d.y) || 0));
       const id = seqRef.current++;
@@ -576,9 +614,10 @@ export function DevLiveMonitorDock({
     const input = inputsMap[key];
     if (!input) return null;
 
-    const showCursor = nowTs - input.cursorTs < 6500;
-    const ripples = input.ripples.filter(r => nowTs - r.ts < 1400);
-    const actions = input.actions.filter(a => nowTs - a.ts < 12000);
+    const now = Date.now();
+    const showCursor = input.cursorTs > 0 && now - input.cursorTs < 6500;
+    const ripples = input.ripples.filter(r => now - r.ts < 1400);
+    const actions = input.actions.filter(a => now - a.ts < 12000);
 
     return (
       <div className="pointer-events-none absolute inset-0 overflow-hidden z-20">
@@ -607,7 +646,7 @@ export function DevLiveMonitorDock({
 
         {showCursor && (
           <div
-            className="absolute -translate-x-1 -translate-y-1 transition-all duration-100 ease-linear"
+            className="absolute -translate-x-1 -translate-y-1 transition-all duration-150 ease-linear"
             style={{ left: `${input.x * 100}%`, top: `${input.y * 100}%` }}
           >
             <div className="relative">
@@ -652,7 +691,7 @@ export function DevLiveMonitorDock({
     const meta = players.find(p => p.username.toLowerCase() === key) || null;
     const remoteStream = remoteStreams[key] || null;
     const rtcReady = Boolean(rtcReadyMap[key]);
-    const isFreshFrame = Boolean(frame && nowTs - frame.ts < 12000);
+    const isFreshFrame = Boolean(frame && Date.now() - frame.ts < 15000);
     const hasLiveVisual = rtcReady || isFreshFrame;
 
     return (
@@ -705,9 +744,8 @@ export function DevLiveMonitorDock({
           >
             <LiveVideoSurface
               stream={remoteStream}
-              onReadyChange={ready =>
-                setRtcReadyMap(prev => (prev[key] === ready ? prev : { ...prev, [key]: ready }))
-              }
+              userKey={key}
+              onReadyChange={handleVideoReadyChange}
             />
           </div>
         )}

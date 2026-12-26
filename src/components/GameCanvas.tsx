@@ -274,11 +274,30 @@ export function GameCanvas({
   const [showQuestHud, setShowQuestHud] = useState(false);
   const [claimingQuestId, setClaimingQuestId] = useState<string | null>(null);
 
-  // Gameplay Video Recorder state
+  // Gameplay Video Recorder state (auto-records every run by default!)
   const recorderRef = useRef<GameVideoRecorder | null>(null);
+  const autoRecordDisabledByUserRef = useRef(false);
+  const [autoRecordEnabled, setAutoRecordEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('ballrun_auto_record') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const autoRecordEnabledRef = useRef(autoRecordEnabled);
+  useEffect(() => {
+    autoRecordEnabledRef.current = autoRecordEnabled;
+    try {
+      window.localStorage.setItem('ballrun_auto_record', autoRecordEnabled ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+  }, [autoRecordEnabled]);
+
   const [isRecordingVideo, setIsRecordingVideo] = useState(false);
   const [finishingVideo, setFinishingVideo] = useState(false);
   const [convertingMp4, setConvertingMp4] = useState(false);
+  const [mp4ConvertError, setMp4ConvertError] = useState('');
   const [recordedReplay, setRecordedReplay] = useState<RecordedReplay | null>(null);
   const [showReplayModal, setShowReplayModal] = useState(false);
 
@@ -288,6 +307,23 @@ export function GameCanvas({
       recorderRef.current = null;
     };
   }, []);
+
+  const startAutoRecording = useCallback(() => {
+    if (!autoRecordEnabledRef.current || autoRecordDisabledByUserRef.current) return;
+    if (recorderRef.current && recorderRef.current.isRecording()) return;
+    const cv = canvasRef.current;
+    if (!cv) return;
+    const rec = startGameVideoRecorder(cv, { mode, username: userRef.current.username });
+    if (!rec) return;
+    recorderRef.current = rec;
+    setRecordedReplay(prev => {
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+    setConvertingMp4(false);
+    setMp4ConvertError('');
+    setIsRecordingVideo(true);
+  }, [mode]);
 
   const stopRecordingWithStats = useCallback(async (endStats: ReplayEndStats) => {
     const rec = recorderRef.current;
@@ -319,15 +355,19 @@ export function GameCanvas({
       if (prev?.url) URL.revokeObjectURL(prev.url);
       return readyClip;
     });
+    setMp4ConvertError('');
 
     // If browser recorded WebM (e.g. Firefox), auto-upgrade to universal H.264 MP4 in the background
     if (readyClip.format === 'webm' && token) {
       setConvertingMp4(true);
       void (async () => {
         try {
-          const mp4Blob = await convertClipToMp4(readyClip.blob, token);
-          if (!mp4Blob) return;
-          const mp4Name = readyClip.fileName.replace(/\.webm$/i, '.mp4');
+          const { blob: mp4Blob, error } = await convertClipToMp4(readyClip.blob, token);
+          if (!mp4Blob) {
+            if (error) setMp4ConvertError(error);
+            return;
+          }
+          const mp4Name = readyClip.fileName.replace(/\.(webm|mp4)$/i, '.mp4');
           const mp4Url = URL.createObjectURL(mp4Blob);
           if (readyClip.galleryId) {
             await updateGalleryReplayClip(readyClip.galleryId, {
@@ -338,7 +378,11 @@ export function GameCanvas({
             });
           }
           setRecordedReplay(prev => {
-            if (!prev || (readyClip.galleryId && prev.galleryId !== readyClip.galleryId) || (!readyClip.galleryId && prev.url !== readyClip.url)) {
+            if (
+              !prev ||
+              (readyClip.galleryId && prev.galleryId !== readyClip.galleryId) ||
+              (!readyClip.galleryId && prev.url !== readyClip.url)
+            ) {
               URL.revokeObjectURL(mp4Url);
               return prev;
             }
@@ -362,6 +406,7 @@ export function GameCanvas({
 
   const toggleRecordingVideo = useCallback(() => {
     if (recorderRef.current && recorderRef.current.isRecording()) {
+      autoRecordDisabledByUserRef.current = true;
       const g = gRef.current;
       void stopRecordingWithStats({
         mode,
@@ -373,6 +418,8 @@ export function GameCanvas({
       });
       return;
     }
+    autoRecordDisabledByUserRef.current = false;
+    setAutoRecordEnabled(true);
     const cv = canvasRef.current;
     if (!cv) return;
     const rec = startGameVideoRecorder(cv, { mode, username: userRef.current.username });
@@ -383,6 +430,7 @@ export function GameCanvas({
       return null;
     });
     setConvertingMp4(false);
+    setMp4ConvertError('');
     setIsRecordingVideo(true);
     sound.click();
   }, [mode, stopRecordingWithStats]);
@@ -645,11 +693,19 @@ export function GameCanvas({
       runIdRef.current = `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       secondChanceBusyRef.current = false;
       setSecondChanceBusy(false);
+      // Cancel any stale recorder from a previous run and auto-start a fresh recording for every new run
+      if (recorderRef.current && recorderRef.current.isRecording()) {
+        recorderRef.current.cancel();
+        recorderRef.current = null;
+        setIsRecordingVideo(false);
+      }
+      autoRecordDisabledByUserRef.current = false;
       resetRunState(seed, true);
       gRef.current.phase = 'countdown';
       setPhase('countdown');
       setCountdownNum(3);
       sound.countdown(false);
+      window.setTimeout(() => startAutoRecording(), 120);
 
       const t1 = window.setTimeout(() => {
         setCountdownNum(2);
@@ -664,6 +720,7 @@ export function GameCanvas({
         gRef.current.runStartMs = performance.now();
         gRef.current.phase = 'playing';
         setPhase('playing');
+        startAutoRecording();
       }, 2850);
       countdownTimersRef.current = [t1, t2, t3];
 
@@ -673,7 +730,7 @@ export function GameCanvas({
         clearTimeout(t3);
       };
     },
-    [resetRunState, clearCountdownTimers],
+    [resetRunState, clearCountdownTimers, startAutoRecording],
   );
 
   // Start Singleplayer immediately on mount
@@ -773,8 +830,14 @@ export function GameCanvas({
         gRef.current.runStartMs = performance.now();
         gRef.current.phase = 'playing';
         setPhase('playing');
+        startAutoRecording();
       } else if (data.phase === 'lobby' && gRef.current.phase !== 'lobby' && gRef.current.phase !== 'podium') {
         clearCountdownTimers();
+        if (recorderRef.current && recorderRef.current.isRecording()) {
+          recorderRef.current.cancel();
+          recorderRef.current = null;
+          setIsRecordingVideo(false);
+        }
         gRef.current.phase = 'lobby';
         setPhase('lobby');
       }
@@ -1485,6 +1548,7 @@ export function GameCanvas({
       g.obstacles = g.obstacles.filter(o => o.x > 460 || o.x + o.w < 120);
       g.phase = 'playing';
       setPhase('playing');
+      startAutoRecording();
     } catch {
       g.usedSecondChance = true;
       setFailStats(p => ({ ...p, usedSecondChance: true }));
@@ -4266,8 +4330,12 @@ export function GameCanvas({
         <ReplayShareModal
           replay={recordedReplay}
           convertingMp4={convertingMp4}
+          mp4Error={mp4ConvertError}
           token={token}
-          onReplayUpdated={updated => setRecordedReplay(updated)}
+          onReplayUpdated={updated => {
+            setMp4ConvertError('');
+            setRecordedReplay(updated);
+          }}
           onClose={() => setShowReplayModal(false)}
         />
       )}

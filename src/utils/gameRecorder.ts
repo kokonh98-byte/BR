@@ -1,5 +1,5 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
-import { SERVER_BASE } from './api';
+import { resolveServerUrl } from './api';
 
 export interface ReplayEndStats {
   mode: 'single' | 'multi';
@@ -135,33 +135,97 @@ function pickMediaRecorderMime(): { mimeType: string; ext: 'mp4' | 'webm' } {
   return { mimeType: '', ext: 'webm' };
 }
 
+export interface Mp4ConvertResult {
+  blob: Blob | null;
+  error?: string;
+}
+
+export function ensureVideoFileName(fileName: string, format: 'mp4' | 'webm'): string {
+  const base = (fileName || 'ball-run-replay').replace(/\.(webm|mp4)$/i, '').trim() || 'ball-run-replay';
+  return `${base}.${format}`;
+}
+
+export function downloadReplayBlob(blob: Blob, fileName: string, format: 'mp4' | 'webm'): string {
+  const safeName = ensureVideoFileName(fileName, format);
+  const typedBlob =
+    blob.type && blob.type.toLowerCase().includes(format)
+      ? blob
+      : new Blob([blob], { type: format === 'mp4' ? 'video/mp4' : 'video/webm' });
+  const url = URL.createObjectURL(typedBlob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = safeName;
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  // Keep blob URL alive long enough for Firefox to preserve the requested filename
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  return safeName;
+}
+
 /**
  * Transcodes a WebM blob into universal H.264 MP4 via the server worker.
- * Always bounded by an AbortController timeout so the UI can never hang.
+ * Always bounded by an AbortController timeout with 1 automatic retry for transient errors.
  */
-export async function convertClipToMp4(webmBlob: Blob, token?: string): Promise<Blob | null> {
-  if (!token || webmBlob.size < 256 || webmBlob.size > 44 * 1024 * 1024) return null;
-  const ctrl = new AbortController();
-  const timeoutId = window.setTimeout(() => ctrl.abort(), 30_000);
-  try {
-    const res = await fetch(`${SERVER_BASE}/api/replay/convert-mp4`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': 'video/webm',
-      },
-      body: webmBlob,
-      signal: ctrl.signal,
-    });
-    if (!res.ok) return null;
-    const mp4 = await res.blob();
-    if (mp4.size < 256) return null;
-    return mp4.type === 'video/mp4' ? mp4 : new Blob([mp4], { type: 'video/mp4' });
-  } catch {
-    return null;
-  } finally {
-    window.clearTimeout(timeoutId);
+export async function convertClipToMp4(inputBlob: Blob, token?: string): Promise<Mp4ConvertResult> {
+  if (!token) return { blob: null, error: 'Please sign in to convert clips to MP4.' };
+  if (inputBlob.size < 256) return { blob: null, error: 'Recorded clip is empty.' };
+  if (inputBlob.size > 44 * 1024 * 1024) return { blob: null, error: 'Clip is too large (max 44 MB) for server conversion.' };
+
+  let lastError = 'MP4 conversion failed.';
+  const endpoint = resolveServerUrl('/api/replay/convert-mp4');
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ctrl = new AbortController();
+    const timeoutId = window.setTimeout(() => ctrl.abort(), 50_000);
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': inputBlob.type && inputBlob.type.startsWith('video/') ? inputBlob.type.split(';')[0] : 'video/webm',
+        },
+        body: inputBlob,
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        let serverMsg = '';
+        try {
+          const j = (await res.json()) as { error?: string };
+          serverMsg = j?.error || '';
+        } catch {
+          // Non-JSON response
+        }
+        lastError = serverMsg || `Server returned ${res.status}.`;
+        if (attempt === 0 && (res.status === 429 || res.status >= 500)) {
+          await new Promise(r => window.setTimeout(r, 1200));
+          continue;
+        }
+        return { blob: null, error: lastError };
+      }
+      const rawMp4 = await res.blob();
+      if (rawMp4.size < 256) {
+        lastError = 'Converted MP4 was empty.';
+        continue;
+      }
+      const mp4 = rawMp4.type === 'video/mp4' ? rawMp4 : new Blob([rawMp4], { type: 'video/mp4' });
+      return { blob: mp4 };
+    } catch (err) {
+      lastError =
+        err instanceof DOMException && err.name === 'AbortError'
+          ? 'MP4 conversion timed out — try again shortly.'
+          : 'Network error while converting to MP4.';
+      if (attempt === 0) {
+        await new Promise(r => window.setTimeout(r, 1000));
+        continue;
+      }
+    } finally {
+      window.clearTimeout(timeoutId);
+    }
   }
+  return { blob: null, error: lastError };
 }
 
 function drawRoundedRect(
@@ -609,11 +673,15 @@ export function startGameVideoRecorder(
                 await withTimeout(encoder.flush(), 2500, undefined);
               }
               if (encoder.state !== 'closed') encoder.close();
-              if (cancelled || !outroStats || target.buffer.byteLength === 0) {
+              if (cancelled || !outroStats || frameIndex === 0) {
                 resolveStop(null);
                 return;
               }
               muxer.finalize();
+              if (target.buffer.byteLength < 256) {
+                resolveStop(null);
+                return;
+              }
               const blob = new Blob([target.buffer], { type: 'video/mp4' });
               const url = URL.createObjectURL(blob);
               const durationSec = Math.max(1, Math.round((performance.now() - startedAt) / 1000));
@@ -684,14 +752,36 @@ export function startGameVideoRecorder(
       }
     }
 
-    const chunks: BlobPart[] = [];
+    const chunks: Blob[] = [];
+    let totalBytes = 0;
+    let finalized = false;
+    let finalizeFallbackTimer = 0;
+    let recorderErrored = false;
+
     recorder.ondataavailable = e => {
-      if (e.data && e.data.size > 0) chunks.push(e.data);
+      if (e.data && e.data.size > 0) {
+        chunks.push(e.data);
+        totalBytes += e.data.size;
+      }
+    };
+
+    recorder.onerror = () => {
+      recorderErrored = true;
     };
 
     const finalizeChunks = () => {
-      stream.getTracks().forEach(t => t.stop());
-      if (cancelled || !chunks.length || !outroStats) {
+      if (finalized) return;
+      finalized = true;
+      if (finalizeFallbackTimer) {
+        window.clearTimeout(finalizeFallbackTimer);
+        finalizeFallbackTimer = 0;
+      }
+      try {
+        stream.getTracks().forEach(t => t.stop());
+      } catch {
+        // Ignore
+      }
+      if (cancelled || totalBytes < 256 || !chunks.length || !outroStats) {
         resolveStop(null);
         return;
       }
@@ -700,6 +790,10 @@ export function startGameVideoRecorder(
       const finalMime = isMp4 ? 'video/mp4' : 'video/webm';
       const finalExt: 'mp4' | 'webm' = isMp4 ? 'mp4' : 'webm';
       const blob = new Blob(chunks, { type: finalMime });
+      if (blob.size < 256) {
+        resolveStop(null);
+        return;
+      }
       const url = URL.createObjectURL(blob);
       const durationSec = Math.max(1, Math.round((performance.now() - startedAt) / 1000));
       resolveStop({
@@ -720,12 +814,18 @@ export function startGameVideoRecorder(
     };
 
     onFinishBackend = () => {
+      if (finalized) return;
       try {
-        if (recorder.state !== 'inactive') {
+        if (!recorderErrored && recorder.state === 'recording') {
           // Do NOT call requestData() synchronously before stop() — known Firefox hang!
           recorder.stop();
           // Hard fallback in case a browser forgets to fire onstop
-          window.setTimeout(() => finalizeChunks(), 1800);
+          finalizeFallbackTimer = window.setTimeout(() => finalizeChunks(), 1800);
+          return;
+        }
+        if (recorder.state === 'paused') {
+          recorder.stop();
+          finalizeFallbackTimer = window.setTimeout(() => finalizeChunks(), 1800);
           return;
         }
       } catch {
@@ -735,12 +835,21 @@ export function startGameVideoRecorder(
     };
 
     onCancelBackend = () => {
+      finalized = true;
+      if (finalizeFallbackTimer) {
+        window.clearTimeout(finalizeFallbackTimer);
+        finalizeFallbackTimer = 0;
+      }
       try {
         if (recorder.state !== 'inactive') recorder.stop();
       } catch {
         // Ignore
       }
-      stream.getTracks().forEach(t => t.stop());
+      try {
+        stream.getTracks().forEach(t => t.stop());
+      } catch {
+        // Ignore
+      }
     };
 
     try {

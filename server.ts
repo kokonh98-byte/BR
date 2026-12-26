@@ -1734,10 +1734,14 @@ app.get('/api/replay/status', (_req, res) => {
 });
 
 let activeMp4Conversions = 0;
+function bufferLooksLikeMp4(buf: Buffer): boolean {
+  return buf.length >= 12 && buf.toString('ascii', 4, 8) === 'ftyp';
+}
+
 app.post(
   '/api/replay/convert-mp4',
   requireAuth,
-  express.raw({ type: ['video/webm', 'video/mp4', 'application/octet-stream'], limit: '45mb' }),
+  express.raw({ type: ['video/*', 'application/octet-stream'], limit: '45mb' }),
   async (req, res) => {
     const ffmpegBin = resolveFfmpegPath();
     if (!ffmpegBin) {
@@ -1754,53 +1758,74 @@ app.post(
       return;
     }
     activeMp4Conversions += 1;
+    const isAlreadyMp4 = bufferLooksLikeMp4(inputBuf);
     const tmpId = `ballrun-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
-    const inPath = path.join(os.tmpdir(), `${tmpId}.webm`);
-    const outPath = path.join(os.tmpdir(), `${tmpId}.mp4`);
+    const inPath = path.join(os.tmpdir(), `${tmpId}.${isAlreadyMp4 ? 'mp4' : 'webm'}`);
+    const outPath = path.join(os.tmpdir(), `${tmpId}.out.mp4`);
     try {
       await fs.promises.writeFile(inPath, inputBuf);
-      await new Promise<void>((resolve, reject) => {
-        execFile(
-          ffmpegBin,
-          [
+      const args = isAlreadyMp4
+        ? ['-y', '-i', inPath, '-c', 'copy', '-movflags', '+faststart', '-an', outPath]
+        : [
             '-y',
             '-fflags',
-            '+genpts',
+            '+genpts+discardcorrupt',
+            '-err_detect',
+            'ignore_err',
             '-i',
             inPath,
             '-vf',
             'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+            '-r',
+            '24',
+            '-fps_mode',
+            'cfr',
             '-c:v',
             'libx264',
             '-preset',
-            'veryfast',
+            'ultrafast',
+            '-tune',
+            'fastdecode',
             '-crf',
-            '25',
+            '27',
+            '-threads',
+            '1',
             '-pix_fmt',
             'yuv420p',
             '-movflags',
             '+faststart',
             '-an',
             outPath,
-          ],
-          { timeout: 45_000, maxBuffer: 4 * 1024 * 1024 },
-          err => {
-            if (err) reject(err);
-            else resolve();
+          ];
+      await new Promise<void>((resolve, reject) => {
+        execFile(
+          ffmpegBin,
+          args,
+          { timeout: 60_000, maxBuffer: 4 * 1024 * 1024 },
+          (err, _stdout, stderr) => {
+            if (err) {
+              const tail = String(stderr || '').trim().split(/\r?\n/).slice(-3).join(' | ');
+              reject(new Error(tail || err.message || 'FFmpeg exited with an error'));
+            } else {
+              resolve();
+            }
           },
         );
       });
       const mp4Buf = await fs.promises.readFile(outPath);
-      if (!mp4Buf.length) {
+      if (mp4Buf.length < 256) {
         res.status(500).json({ error: 'Converted MP4 was empty.' });
         return;
       }
       res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Disposition', 'attachment; filename="ball-run-replay.mp4"');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cache-Control', 'no-store');
       res.send(mp4Buf);
     } catch (err) {
-      console.error('MP4 conversion failed:', err instanceof Error ? err.message : err);
-      res.status(500).json({ error: 'MP4 conversion failed.' });
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('MP4 conversion failed:', msg);
+      res.status(500).json({ error: `MP4 conversion failed: ${msg.slice(0, 180)}` });
     } finally {
       activeMp4Conversions = Math.max(0, activeMp4Conversions - 1);
       fs.promises.unlink(inPath).catch(() => {});
@@ -3340,6 +3365,26 @@ interface ServerMarketOffer extends MarketplaceOffer {
 
 const onlineUsers = new Map<string, string>();
 const socketSessionTokens = new Map<string, string>();
+const socketPlayerScreen = new Map<string, string>();
+
+function isPlayerBusyInGame(socketId: string): boolean {
+  const screen = socketPlayerScreen.get(socketId);
+  if (screen === 'single' || screen === 'multi') return true;
+  for (const lobby of raceLobbies.values()) {
+    if (lobby.players.has(socketId)) return true;
+  }
+  const mg = socketMiniGameTable.get(socketId);
+  if (mg && (mg.role === 'heads' || mg.role === 'tails')) {
+    const tbl = miniGameTables.get(mg.tableId);
+    if (tbl && tbl.status !== 'open') return true;
+  }
+  return false;
+}
+
+function isUsernameBusyInGame(username: string): boolean {
+  const targets = findSocketsByUsername(username);
+  return targets.some(sid => isPlayerBusyInGame(sid));
+}
 const socketIps = new Map<string, string>();
 const onlinePlaytimeSeconds = new Map<string, number>();
 const onlineMinuteAccSeconds = new Map<string, number>();
@@ -5097,24 +5142,34 @@ botsEngine = createBotsEngine({
   syncUserIntoLiveWorld,
   broadcastRoomCounts,
   getOnlineRealPlayers: () => {
-    const out: Array<{ socketId: string; username: string; location: string }> = [];
+    const out: Array<{ socketId: string; username: string; location: string; busy: boolean }> = [];
     for (const s of io.sockets.sockets.values()) {
       const uname = (s as typeof s & { username?: string }).username;
       if (!uname || isBotSocketId(s.id)) continue;
+      const screen = socketPlayerScreen.get(s.id) || '';
+      const busy = isPlayerBusyInGame(s.id);
       const mt = marketTraders.get(s.id);
       const mp = miniGamePlazaPlayers.get(s.id);
-      const location = mt
-        ? MARKET_SECTOR_DISPLAY[mt.sectorId]
-        : mp
-          ? `${MINIGAME_DISPLAY[mp.gameKind]} Plaza`
-          : 'Online';
-      out.push({ socketId: s.id, username: uname, location });
+      const location =
+        screen === 'single'
+          ? 'Singleplayer Run'
+          : screen === 'multi'
+            ? 'Multiplayer Race'
+            : mt
+              ? MARKET_SECTOR_DISPLAY[mt.sectorId]
+              : mp
+                ? `${MINIGAME_DISPLAY[mp.gameKind]} Plaza`
+                : 'Online';
+      out.push({ socketId: s.id, username: uname, location, busy });
     }
     return out;
   },
   createSmartBotRaceInvite: (bot, targetUsername, roomId) => {
     const targets = findSocketsByUsername(targetUsername);
     if (targets.length === 0) return { error: `${targetUsername} is offline.` };
+    if (isUsernameBusyInGame(targetUsername)) {
+      return { error: `${targetUsername} is currently playing a game.` };
+    }
     const inviteId = `inv_${crypto.randomBytes(4).toString('hex')}`;
     const targetRoomId = (
       roomId && raceLobbies.has(roomId as RaceLobbyId)
@@ -8935,10 +8990,17 @@ io.on('connection', socket => {
     io.to('bidding').emit('bidding:state', r.state);
   });
 
+  socket.on('player:activity', (payload: { screen?: string }) => {
+    const screen = String(payload?.screen || '').trim().toLowerCase().slice(0, 32);
+    if (screen) socketPlayerScreen.set(socket.id, screen);
+    else socketPlayerScreen.delete(socket.id);
+  });
+
   socket.on('disconnect', () => {
     const leavingUsername = onlineUsers.get(socket.id);
     onlineUsers.delete(socket.id);
     socketSessionTokens.delete(socket.id);
+    socketPlayerScreen.delete(socket.id);
     socketIps.delete(socket.id);
     if (biddingUsers.delete(socket.id)) {
       io.to('bidding').emit('bidding:state', store.getBiddingState(biddingUsers.size));

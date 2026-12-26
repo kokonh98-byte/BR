@@ -143,6 +143,18 @@ export default function App() {
   const [pendingRaceInvite, setPendingRaceInvite] = useState<{ targetUsername: string; roomId: RaceLobbyId } | null>(null);
   const [pendingMiniInvite, setPendingMiniInvite] = useState<{ targetUsername: string; gameKind: MiniGameKind; inviteId?: string } | null>(null);
 
+  const screenRef = useRef(screen);
+  useEffect(() => {
+    screenRef.current = screen;
+    if (screen === 'single' || screen === 'multi') {
+      setIncomingRaceInvite(null);
+      setIncomingMiniInvite(null);
+    }
+    if (socket?.connected) {
+      socket.emit('player:activity', { screen });
+    }
+  }, [screen, socket]);
+
   // Room-scoped /gc-item challenge modal & post-trade Trust/Scam prompt modal
   const [activeGiveaway, setActiveGiveaway] = useState<GiveawayChallengePayload | null>(null);
   const [giveawayError, setGiveawayError] = useState('');
@@ -409,6 +421,7 @@ export default function App() {
     s.on('connect', () => {
       if (disposed) return;
       s.emit('auth', token);
+      s.emit('player:activity', { screen: screenRef.current });
       void refreshFriendBadgesRef.current(token, true);
     });
     s.on('catalog:sync', (data: Partial<CatalogSyncPayload>) => {
@@ -519,6 +532,7 @@ export default function App() {
       showToastRef.current('Entered Private Race Lobby!');
     });
     s.on('race:invite_incoming', (inv: PrivateRaceInvitePayload) => {
+      if (screenRef.current === 'single' || screenRef.current === 'multi') return;
       sound.powerup();
       setIncomingRaceInvite(inv);
       setUnreadNavCount(c => c + 1);
@@ -554,6 +568,7 @@ export default function App() {
       if (d?.byUsername) showToastRef.current(`${d.byUsername} cancelled the 1v1 Race invite.`);
     });
     s.on('minigame:invite_incoming', (inv: MiniGameInvitePayload) => {
+      if (screenRef.current === 'single' || screenRef.current === 'multi') return;
       sound.powerup();
       setIncomingMiniInvite(inv);
       setUnreadNavCount(c => c + 1);
@@ -894,50 +909,6 @@ export default function App() {
           onCustomLevelVerified={handleCustomLevelVerified}
           onExit={handleExitGameCanvas}
         />
-        {incomingRaceInvite && (
-          <div className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop-in">
-            <div className="w-full max-w-sm rounded-2xl bg-slate-900 border-[3px] border-emerald-400 p-5 text-white text-center shadow-2xl space-y-3 animate-modal-spring-in">
-              <div className="flex justify-center">
-                <SkinThumb skinId={incomingRaceInvite.hostSkin} size={52} />
-              </div>
-              <h3 className="font-display text-xl font-bold text-emerald-300 flex items-center justify-center gap-2">
-                <Swords className="w-5 h-5" />
-                <span>Private Race Invite!</span>
-              </h3>
-              <p className="text-sm text-slate-200">
-                <strong className="text-amber-300">{incomingRaceInvite.hostUsername}</strong> (Lv.
-                {incomingRaceInvite.hostLevel}) invited you to a Private Running Lobby!
-              </p>
-              <div className="flex gap-2.5 pt-1">
-                <button
-                  onClick={() => {
-                    socket?.emit('race:invite_decline', {
-                      roomId: incomingRaceInvite.roomId,
-                      hostUsername: incomingRaceInvite.hostUsername,
-                    });
-                    setIncomingRaceInvite(null);
-                  }}
-                  className="flex-1 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 font-display font-bold text-sm cursor-pointer"
-                >
-                  Decline
-                </button>
-                <button
-                  onClick={() => {
-                    const inv = incomingRaceInvite;
-                    setIncomingRaceInvite(null);
-                    socket?.emit('race:invite_accept', {
-                      roomId: inv.roomId,
-                      hostUsername: inv.hostUsername,
-                    });
-                  }}
-                  className="arcade-btn flex-1 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 border-2 border-slate-950 text-slate-950 font-display font-extrabold text-sm cursor-pointer"
-                >
-                  Join Race
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
         {toast && (
           <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-full bg-slate-950/95 border-2 border-amber-400 text-amber-300 font-display text-sm font-bold shadow-2xl">
             {toast}

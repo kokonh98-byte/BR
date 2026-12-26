@@ -129,7 +129,7 @@ export interface BotsEngineDeps {
   pushUpdatedUserToSockets: (username: string, pubUser?: UserProfile) => void;
   syncUserIntoLiveWorld: (username: string) => void;
   broadcastRoomCounts: () => void;
-  getOnlineRealPlayers?: () => Array<{ socketId: string; username: string; location: string }>;
+  getOnlineRealPlayers?: () => Array<{ socketId: string; username: string; location: string; busy?: boolean }>;
   createSmartBotRaceInvite?: (bot: SmartBotConfig, targetUsername: string, roomId: string) => { ok?: boolean; error?: string };
 }
 
@@ -1792,6 +1792,9 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     const online = getOnlineRealPlayers?.() || [];
     const targetSockets = online.filter(p => p.username.toLowerCase() === cleanTarget.toLowerCase());
     if (targetSockets.length === 0) return { error: `${cleanTarget} is not currently online.` };
+    if (targetSockets.some(p => p.busy)) {
+      return { error: `${targetSockets[0].username} is currently in a game.` };
+    }
     const actualName = targetSockets[0].username;
 
     if (kind === 'race') {
@@ -4585,7 +4588,9 @@ export function createBotsEngine(deps: BotsEngineDeps) {
         // 7. Respectful autonomous invites to real online players (per-player 2.5 min cooldown)
         const realPlayers = getOnlineRealPlayers?.() || [];
         if (realPlayers.length > 0 && fleet.length > 0 && now - lastSmartInviteAt > 65_000 && Math.random() < 0.32) {
-          const eligiblePlayers = realPlayers.filter(p => (smartBotInviteCooldown.get(p.username.toLowerCase()) || 0) < now);
+          const eligiblePlayers = realPlayers.filter(
+            p => !p.busy && (smartBotInviteCooldown.get(p.username.toLowerCase()) || 0) < now,
+          );
           if (eligiblePlayers.length > 0) {
             const target = pickRandom(eligiblePlayers);
             const inviter = pickRandom(fleet);

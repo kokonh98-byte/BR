@@ -1,13 +1,19 @@
 import { Check, Copy, Download, Film, RefreshCw, Share2, X } from 'lucide-react';
 import { useState } from 'react';
 import { useSpringClose } from '../hooks/useSpringClose';
-import { convertClipToMp4, type RecordedReplay } from '../utils/gameRecorder';
+import {
+  convertClipToMp4,
+  downloadReplayBlob,
+  ensureVideoFileName,
+  type RecordedReplay,
+} from '../utils/gameRecorder';
 import { sound } from '../utils/sound';
 import { updateGalleryReplayClip } from '../utils/videoGalleryDb';
 
 interface ReplayShareModalProps {
   replay: RecordedReplay;
   convertingMp4?: boolean;
+  mp4Error?: string;
   token?: string;
   onReplayUpdated?: (clip: RecordedReplay) => void;
   onClose: () => void;
@@ -16,6 +22,7 @@ interface ReplayShareModalProps {
 export function ReplayShareModal({
   replay,
   convertingMp4 = false,
+  mp4Error = '',
   token,
   onReplayUpdated,
   onClose,
@@ -63,16 +70,11 @@ export function ReplayShareModal({
 
   const handleDownload = () => {
     sound.click();
-    const a = document.createElement('a');
-    a.href = replay.url;
-    a.download = replay.fileName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    const savedName = downloadReplayBlob(replay.blob, replay.fileName, replay.format);
     setShareNote(
       replay.format === 'mp4'
-        ? 'MP4 saved! Ready to upload directly to Facebook, TikTok, or Instagram.'
-        : 'Video saved! You can also tap Convert to MP4 for wider social media compatibility.',
+        ? `Saved ${savedName}! Ready to upload directly to Facebook, TikTok, or Instagram.`
+        : `Saved ${savedName}. Tap Convert to MP4 for universal Facebook & mobile compatibility.`,
     );
   };
 
@@ -82,12 +84,12 @@ export function ReplayShareModal({
     setManualConverting(true);
     setShareNote('Converting clip to universal H.264 MP4...');
     try {
-      const mp4Blob = await convertClipToMp4(replay.blob, token);
+      const { blob: mp4Blob, error } = await convertClipToMp4(replay.blob, token);
       if (!mp4Blob) {
-        setShareNote('MP4 conversion is temporarily unavailable — try downloading or retrying in a moment.');
+        setShareNote(error || 'MP4 conversion failed — please try again shortly.');
         return;
       }
-      const mp4Name = replay.fileName.replace(/\.webm$/i, '.mp4');
+      const mp4Name = ensureVideoFileName(replay.fileName, 'mp4');
       const mp4Url = URL.createObjectURL(mp4Blob);
       if (replay.galleryId) {
         await updateGalleryReplayClip(replay.galleryId, {
@@ -106,7 +108,7 @@ export function ReplayShareModal({
         codecLabel: 'MP4 · H.264',
         fileName: mp4Name,
       });
-      setShareNote('Converted to universal H.264 MP4! Ready for Facebook & mobile sharing.');
+      setShareNote(`Converted to ${mp4Name} (H.264 MP4)! Ready for Facebook & mobile sharing.`);
     } finally {
       setManualConverting(false);
     }
@@ -126,7 +128,8 @@ export function ReplayShareModal({
 
   const handleNativeShare = async () => {
     sound.click();
-    const file = new File([replay.blob], replay.fileName, { type: replay.mimeType });
+    const safeFileName = ensureVideoFileName(replay.fileName, replay.format);
+    const file = new File([replay.blob], safeFileName, { type: replay.format === 'mp4' ? 'video/mp4' : 'video/webm' });
     try {
       if (navigator.canShare?.({ files: [file] })) {
         await navigator.share({
@@ -277,15 +280,17 @@ export function ReplayShareModal({
               </a>
             ))}
           </div>
-          {shareNote && (
+          {shareNote ? (
             <p className="text-xs font-bold text-emerald-300 pt-1">{shareNote}</p>
-          )}
+          ) : mp4Error && replay.format === 'webm' && !isConverting ? (
+            <p className="text-xs font-bold text-amber-300 pt-1">{mp4Error}</p>
+          ) : null}
           <p className="text-[11px] text-slate-400 pt-0.5">
             {replay.format === 'mp4'
-              ? 'Universal H.264 MP4 — ready to upload directly to Facebook, Reels, TikTok, or WhatsApp!'
+              ? 'Note: Facebook link buttons only share the game URL. To post the actual video clip on Facebook/Reels, tap Download .MP4 above and upload it (or use Share Clip on mobile).'
               : isConverting
                 ? 'Automatically converting to universal H.264 MP4 in the background...'
-                : 'Tip: Saved in your Profile Video Gallery. Use Convert to MP4 for Facebook & mobile uploads!'}
+                : 'Tip: Saved in your Profile Video Gallery. Tap Convert to MP4, then Download .MP4 to upload directly to Facebook & mobile apps.'}
           </p>
         </div>
       </div>

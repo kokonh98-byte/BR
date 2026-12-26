@@ -1,7 +1,11 @@
 import { Check, Copy, Download, Film, Play, RefreshCw, Share2, Trash2, X } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { useSpringClose } from '../hooks/useSpringClose';
-import { convertClipToMp4 } from '../utils/gameRecorder';
+import {
+  convertClipToMp4,
+  downloadReplayBlob,
+  ensureVideoFileName,
+} from '../utils/gameRecorder';
 import { sound } from '../utils/sound';
 import {
   clearGalleryReplays,
@@ -101,15 +105,12 @@ export function VideoGalleryModal({ username, token, onClose }: VideoGalleryModa
 
   const handleDownload = (clip: StoredReplayClip) => {
     sound.click();
-    const url = URL.createObjectURL(clip.blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = clip.fileName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-    setNote(`Downloaded ${clip.fileName} (${clip.format.toUpperCase()}).`);
+    const savedName = downloadReplayBlob(clip.blob, clip.fileName, clip.format);
+    setNote(
+      clip.format === 'mp4'
+        ? `Downloaded ${savedName} (MP4) — ready to upload directly to Facebook!`
+        : `Downloaded ${savedName} (WebM). Use MP4 button to convert for Facebook & mobile.`,
+    );
   };
 
   const buildCaption = (clip: StoredReplayClip) =>
@@ -121,7 +122,8 @@ export function VideoGalleryModal({ username, token, onClose }: VideoGalleryModa
     sound.click();
     const caption = buildCaption(clip);
     const pageUrl = typeof window !== 'undefined' ? window.location.origin : '';
-    const file = new File([clip.blob], clip.fileName, { type: clip.mimeType });
+    const safeName = ensureVideoFileName(clip.fileName, clip.format);
+    const file = new File([clip.blob], safeName, { type: clip.format === 'mp4' ? 'video/mp4' : 'video/webm' });
     try {
       if (navigator.canShare?.({ files: [file] })) {
         await navigator.share({ title: 'Ball Run Replay', text: caption, files: [file] });
@@ -158,12 +160,12 @@ export function VideoGalleryModal({ username, token, onClose }: VideoGalleryModa
     setConvertingId(clip.id);
     setNote('Converting clip to universal H.264 MP4...');
     try {
-      const mp4Blob = await convertClipToMp4(clip.blob, token);
+      const { blob: mp4Blob, error } = await convertClipToMp4(clip.blob, token);
       if (!mp4Blob) {
-        setNote('Could not convert to MP4 right now — try again shortly.');
+        setNote(error || 'Could not convert to MP4 right now — try again shortly.');
         return;
       }
-      const mp4Name = clip.fileName.replace(/\.webm$/i, '.mp4');
+      const mp4Name = ensureVideoFileName(clip.fileName, 'mp4');
       const updated = await updateGalleryReplayClip(clip.id, {
         blob: mp4Blob,
         mimeType: 'video/mp4',
@@ -352,7 +354,7 @@ export function VideoGalleryModal({ username, token, onClose }: VideoGalleryModa
               <Film className="w-10 h-10 text-slate-600 mx-auto" />
               <div className="font-display text-lg font-bold text-slate-300">No recorded clips yet</div>
               <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                Press the <span className="text-rose-300 font-bold">REC</span> button in the top-right corner during any Singleplayer or Multiplayer run. Finished clips are saved here automatically!
+                Every Singleplayer run and Multiplayer race is recorded automatically and saved here when it ends!
               </p>
             </div>
           ) : (
@@ -430,6 +432,18 @@ export function VideoGalleryModal({ username, token, onClose }: VideoGalleryModa
                           <Download className="w-3 h-3" />
                           <span>Save</span>
                         </button>
+                        {clip.format === 'webm' && token && (
+                          <button
+                            type="button"
+                            disabled={convertingId === clip.id}
+                            onClick={() => void handleConvertClipToMp4(clip)}
+                            title="Convert to universal MP4"
+                            className="px-2 py-1.5 rounded-lg bg-amber-500/90 hover:bg-amber-400 text-slate-950 text-[10px] font-extrabold flex items-center justify-center gap-1 cursor-pointer transition disabled:opacity-60"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${convertingId === clip.id ? 'animate-spin' : ''}`} />
+                            <span>{convertingId === clip.id ? '...' : 'MP4'}</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => void handleNativeShare(clip)}

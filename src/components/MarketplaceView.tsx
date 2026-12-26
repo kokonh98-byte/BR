@@ -399,12 +399,14 @@ export function MarketplaceView({
     [enabledCats],
   );
   const visibleOffers = useMemo(() => {
-    if (allCatsEnabled) return offers;
-    return offers.filter(o => {
+    const present = new Set(traders.map(tr => tr.username.toLowerCase()));
+    const inRoom = present.size > 0 ? offers.filter(o => present.has(o.makerUsername.toLowerCase())) : offers;
+    if (allCatsEnabled) return inRoom;
+    return inRoom.filter(o => {
       const cats = getOfferMatchingCategories(o);
       return cats.some(c => enabledCats[c]);
     });
-  }, [offers, enabledCats, allCatsEnabled]);
+  }, [offers, traders, enabledCats, allCatsEnabled]);
   const busyTraderSet = useMemo(() => {
     const s = new Set<string>();
     for (const o of offers) {

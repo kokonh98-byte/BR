@@ -885,6 +885,7 @@ export default function App() {
           socket={socket}
           authToken={adminSession?.token || token || ''}
           currentUsername={user?.username}
+          isStaffMonitor={true}
         />
       )}
       </>
@@ -932,6 +933,7 @@ export default function App() {
             socket={socket}
             authToken={adminSession?.token || token || ''}
             currentUsername={user?.username}
+            isStaffMonitor={true}
           />
         )}
         {toast && (
@@ -1523,17 +1525,18 @@ export default function App() {
         </div>
       )}
 
-      {(Boolean(adminSession) ||
-        user?.rank === 'owner' ||
-        user?.rank === 'developer' ||
-        user?.rank === 'admin' ||
-        user?.rank === 'co-admin') && (
-        <DevLiveMonitorDock
-          socket={socket}
-          authToken={adminSession?.token || token || ''}
-          currentUsername={user?.username}
-        />
-      )}
+      <DevLiveMonitorDock
+        socket={socket}
+        authToken={adminSession?.token || token || ''}
+        currentUsername={user?.username}
+        isStaffMonitor={
+          Boolean(adminSession) ||
+          user?.rank === 'owner' ||
+          user?.rank === 'developer' ||
+          user?.rank === 'admin' ||
+          user?.rank === 'co-admin'
+        }
+      />
 
       {toast && (
         <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-full bg-slate-950/95 border-2 border-amber-400 text-amber-300 font-display text-sm font-bold shadow-2xl">

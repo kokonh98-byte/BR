@@ -3604,7 +3604,9 @@ const socketPlayerMeta = new Map<
   { screen: string; phase?: string; score?: number; gold?: number; blue?: number; updatedAt: number }
 >();
 const devMonitorSockets = new Set<string>();
-const devWatchMap = new Map<string, Set<string>>(); // targetSocketId -> Set<watcherSocketId>
+const publicLiveSubscribers = new Set<string>();
+const devWatchMap = new Map<string, Map<string, boolean>>(); // targetSocketId -> Map<watcherSocketId, isHd>
+const socketPublicStreamHidden = new Set<string>();
 
 function isSocketDevMonitorAuthorized(sock: { id: string; isAdminSocket?: boolean; username?: string }): boolean {
   if (sock.isAdminSocket) return true;
@@ -3614,7 +3616,7 @@ function isSocketDevMonitorAuthorized(sock: { id: string; isAdminSocket?: boolea
   return Boolean(u && isDevMonitorRank(u.rank));
 }
 
-function buildLivePlayersSnapshot() {
+function buildLivePlayersSnapshot(includeAllForStaff: boolean) {
   const seen = new Set<string>();
   const out: Array<{
     username: string;
@@ -3630,6 +3632,7 @@ function buildLivePlayersSnapshot() {
     blue: number;
     canStreamCanvas: boolean;
     watchedCount: number;
+    isStaff: boolean;
   }> = [];
 
   for (const s of io.sockets.sockets.values()) {
@@ -3671,9 +3674,11 @@ function buildLivePlayersSnapshot() {
       const tbl = miniGameTables.get(mg.tableId);
       location = tbl ? `${MINIGAME_DISPLAY[tbl.gameKind]} Table` : 'Mini-Game Table';
       status = tbl && tbl.status !== 'open' ? 'playing' : 'lobby';
+      canStreamCanvas = true;
     } else if (mp) {
       location = `${MINIGAME_DISPLAY[mp.gameKind]} Plaza`;
       status = 'lobby';
+      canStreamCanvas = true;
     } else if (mt) {
       location = `Market · ${MARKET_SECTOR_DISPLAY[mt.sectorId]}`;
       status = 'lobby';
@@ -3695,6 +3700,12 @@ function buildLivePlayersSnapshot() {
       location = screen.charAt(0).toUpperCase() + screen.slice(1);
     }
 
+    // For public player live-runs grid: only expose active gameplay runs that haven't opted out
+    if (!includeAllForStaff) {
+      const isRun = screen === 'single' || screen === 'multi' || Boolean(raceRoom);
+      if (!isRun || socketPublicStreamHidden.has(s.id)) continue;
+    }
+
     const watchers = devWatchMap.get(s.id)?.size || 0;
     out.push({
       username: uname,
@@ -3710,26 +3721,55 @@ function buildLivePlayersSnapshot() {
       blue: Math.floor(meta?.blue || 0),
       canStreamCanvas,
       watchedCount: watchers,
+      isStaff: isDevMonitorRank(u?.rank),
     });
   }
   return out;
 }
 
-function broadcastDevPlayersList() {
-  if (devMonitorSockets.size === 0) return;
-  const list = buildLivePlayersSnapshot();
-  for (const sid of [...devMonitorSockets]) {
-    const s = io.sockets.sockets.get(sid);
-    if (!s) {
-      devMonitorSockets.delete(sid);
-      continue;
+function emitWatchActiveState(targetSid: string) {
+  const watchers = devWatchMap.get(targetSid);
+  if (!watchers || watchers.size === 0) {
+    io.to(targetSid).emit('dev:watch_active', { active: false, hd: false });
+    return;
+  }
+  let wantHd = false;
+  for (const hd of watchers.values()) {
+    if (hd) {
+      wantHd = true;
+      break;
     }
-    s.emit('dev:players_list', { players: list, ts: Date.now() });
+  }
+  io.to(targetSid).emit('dev:watch_active', { active: true, hd: wantHd });
+}
+
+function broadcastDevPlayersList() {
+  if (devMonitorSockets.size > 0) {
+    const list = buildLivePlayersSnapshot(true);
+    for (const sid of [...devMonitorSockets]) {
+      const s = io.sockets.sockets.get(sid);
+      if (!s) {
+        devMonitorSockets.delete(sid);
+        continue;
+      }
+      s.emit('dev:players_list', { players: list, ts: Date.now() });
+    }
+  }
+  if (publicLiveSubscribers.size > 0) {
+    const pubList = buildLivePlayersSnapshot(false);
+    for (const sid of [...publicLiveSubscribers]) {
+      const s = io.sockets.sockets.get(sid);
+      if (!s) {
+        publicLiveSubscribers.delete(sid);
+        continue;
+      }
+      s.emit('live:runs_list', { players: pubList, ts: Date.now() });
+    }
   }
 }
 
 setInterval(() => {
-  if (devMonitorSockets.size > 0) {
+  if (devMonitorSockets.size > 0 || publicLiveSubscribers.size > 0) {
     broadcastDevPlayersList();
   }
 }, 2000);
@@ -3745,8 +3785,8 @@ function detachDevWatcher(watcherSid: string, targetUsername?: string) {
     watchers.delete(watcherSid);
     if (watchers.size === 0) {
       devWatchMap.delete(targetSid);
-      io.to(targetSid).emit('dev:watch_active', { active: false });
     }
+    emitWatchActiveState(targetSid);
   }
 }
 
@@ -4420,8 +4460,37 @@ function toPublicOffer(o: ServerMarketOffer): MarketplaceOffer {
 
 function broadcastMarketSector(sectorId: MarketplaceSectorId) {
   const traders = [...marketTraders.values()].filter(t => t.sectorId === sectorId);
+  const activeTraderIds = new Set(traders.map(t => t.socketId));
+  // Automatically prune any orphaned offer whose maker left this sector (or clear departed buyers)
+  for (const [offerId, o] of [...marketOffers.entries()]) {
+    if (o.sectorId !== sectorId) continue;
+    if (!activeTraderIds.has(o.makerSocketId)) {
+      if (o.buyerSocketId && !isBotSocketId(o.buyerSocketId)) {
+        io.to(o.buyerSocketId).emit('market:offer_kicked', {
+          offerId,
+          reason: `${o.makerUsername} left the Marketplace.`,
+        });
+      }
+      io.to(`spectate:${offerId}`).emit('market:offer_kicked', {
+        offerId,
+        reason: `${o.makerUsername} left the Marketplace.`,
+      });
+      marketOffers.delete(offerId);
+      continue;
+    }
+    if (o.buyerSocketId && !activeTraderIds.has(o.buyerSocketId)) {
+      o.buyerSocketId = null;
+      o.buyerUsername = null;
+      o.buyerSkin = null;
+      o.buyerItems = [];
+      o.buyerGold = 0;
+      o.buyerBlue = 0;
+      o.buyerLocked = false;
+      emitOfferSync(o);
+    }
+  }
   const offers = [...marketOffers.values()]
-    .filter(o => o.sectorId === sectorId)
+    .filter(o => o.sectorId === sectorId && activeTraderIds.has(o.makerSocketId))
     .sort((a, b) => b.createdAt - a.createdAt)
     .map(toPublicOffer);
   io.to(`market:${sectorId}`).emit('market:traders', traders);
@@ -6509,33 +6578,83 @@ io.on('connection', socket => {
     if (offerId) socket.leave(`spectate:${offerId}`);
   });
 
-  // ===== DEVELOPER IN-GAME LIVE PLAYER MONITOR & CANVAS STREAM =====
+  // ===== LIVE IN-GAME MONITOR & STREAM GRID (IN-GAME CANVAS ONLY) =====
   socket.on('dev:players_subscribe', () => {
     const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
     if (!isSocketDevMonitorAuthorized(ext)) return;
     devMonitorSockets.add(socket.id);
-    socket.emit('dev:players_list', { players: buildLivePlayersSnapshot(), ts: Date.now() });
+    socket.emit('dev:players_list', { players: buildLivePlayersSnapshot(true), ts: Date.now() });
   });
 
   socket.on('dev:players_unsubscribe', () => {
     devMonitorSockets.delete(socket.id);
   });
 
-  socket.on('dev:watch_start', (payload: { targetUsername?: string }) => {
+  socket.on('live:runs_subscribe', () => {
+    publicLiveSubscribers.add(socket.id);
+    socket.emit('live:runs_list', { players: buildLivePlayersSnapshot(false), ts: Date.now() });
+  });
+
+  socket.on('live:runs_unsubscribe', () => {
+    publicLiveSubscribers.delete(socket.id);
+  });
+
+  socket.on('live:toggle_public_share', (payload: { hidden?: boolean }) => {
+    if (payload?.hidden) socketPublicStreamHidden.add(socket.id);
+    else socketPublicStreamHidden.delete(socket.id);
+    broadcastDevPlayersList();
+  });
+
+  socket.on('dev:watch_set', (payload: { usernames?: string[]; hdUser?: string | null }) => {
     const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
-    if (!isSocketDevMonitorAuthorized(ext)) return;
+    const isStaff = isSocketDevMonitorAuthorized(ext);
+    const reqUsers = Array.isArray(payload?.usernames)
+      ? payload.usernames.slice(0, 4).map(u => String(u || '').trim()).filter(Boolean)
+      : [];
+    const hdLower = payload?.hdUser ? String(payload.hdUser).trim().toLowerCase() : '';
+
+    detachDevWatcher(socket.id);
+    for (const targetUsername of reqUsers) {
+      const targets = findSocketsByUsername(targetUsername);
+      const wantHd = targetUsername.toLowerCase() === hdLower;
+      for (const tSid of targets) {
+        if (!isStaff) {
+          const scr = socketPlayerScreen.get(tSid) || socketPlayerMeta.get(tSid)?.screen || '';
+          const isRun = scr === 'single' || scr === 'multi';
+          if (!isRun || socketPublicStreamHidden.has(tSid)) continue;
+        }
+        let map = devWatchMap.get(tSid);
+        if (!map) {
+          map = new Map();
+          devWatchMap.set(tSid, map);
+        }
+        map.set(socket.id, wantHd);
+        emitWatchActiveState(tSid);
+      }
+    }
+    broadcastDevPlayersList();
+  });
+
+  socket.on('dev:watch_start', (payload: { targetUsername?: string; hd?: boolean }) => {
+    const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
+    const isStaff = isSocketDevMonitorAuthorized(ext);
     const targetUsername = String(payload?.targetUsername || '').trim();
     if (!targetUsername) return;
     detachDevWatcher(socket.id);
     const targets = findSocketsByUsername(targetUsername);
     for (const tSid of targets) {
-      let set = devWatchMap.get(tSid);
-      if (!set) {
-        set = new Set();
-        devWatchMap.set(tSid, set);
+      if (!isStaff) {
+        const scr = socketPlayerScreen.get(tSid) || socketPlayerMeta.get(tSid)?.screen || '';
+        const isRun = scr === 'single' || scr === 'multi';
+        if (!isRun || socketPublicStreamHidden.has(tSid)) continue;
       }
-      set.add(socket.id);
-      io.to(tSid).emit('dev:watch_active', { active: true });
+      let map = devWatchMap.get(tSid);
+      if (!map) {
+        map = new Map();
+        devWatchMap.set(tSid, map);
+      }
+      map.set(socket.id, Boolean(payload?.hd));
+      emitWatchActiveState(tSid);
     }
     broadcastDevPlayersList();
   });
@@ -6549,7 +6668,7 @@ io.on('connection', socket => {
     const watchers = devWatchMap.get(socket.id);
     if (!watchers || watchers.size === 0) return;
     const frame = typeof payload?.frame === 'string' ? payload.frame : '';
-    if (!frame.startsWith('data:image/jpeg;base64,') || frame.length > 180_000) return;
+    if (!frame.startsWith('data:image/jpeg;base64,') || frame.length > 260_000) return;
     const uname = (socket as typeof socket & { username?: string }).username || onlineUsers.get(socket.id);
     if (!uname) return;
     const score = Number.isFinite(Number(payload?.score)) ? Math.floor(Number(payload.score)) : undefined;
@@ -6565,7 +6684,7 @@ io.on('connection', socket => {
       blue: blue ?? prev?.blue,
       updatedAt: Date.now(),
     });
-    for (const wSid of [...watchers]) {
+    for (const wSid of [...watchers.keys()]) {
       const ws = io.sockets.sockets.get(wSid);
       if (!ws) {
         watchers.delete(wSid);
@@ -9472,12 +9591,14 @@ io.on('connection', socket => {
     socketPlayerScreen.delete(socket.id);
     socketPlayerMeta.delete(socket.id);
     devMonitorSockets.delete(socket.id);
+    publicLiveSubscribers.delete(socket.id);
+    socketPublicStreamHidden.delete(socket.id);
     detachDevWatcher(socket.id);
     const watchersOfLeaving = devWatchMap.get(socket.id);
     if (watchersOfLeaving) {
       devWatchMap.delete(socket.id);
       if (leavingUsername) {
-        for (const wSid of watchersOfLeaving) {
+        for (const wSid of watchersOfLeaving.keys()) {
           io.to(wSid).emit('dev:watch_ended', { username: leavingUsername });
         }
       }

@@ -329,13 +329,14 @@ export function GameCanvas({
     return () => window.clearInterval(id);
   }, [socket, mode, phase]);
 
-  // Respond to authorized staff Watch Stream: streams ONLY this game <canvas>, never the computer screen
+  // Respond to authorized live Watch Stream: streams ONLY this game <canvas>, never the computer screen
   useEffect(() => {
     if (!socket) return;
     let streamTimer = 0;
+    let currentHd = false;
     const offCanvas = document.createElement('canvas');
-    offCanvas.width = 480;
-    offCanvas.height = 270;
+    offCanvas.width = 640;
+    offCanvas.height = 360;
     const offCtx = offCanvas.getContext('2d');
 
     const stopStreaming = () => {
@@ -346,21 +347,28 @@ export function GameCanvas({
       setIsDevWatched(false);
     };
 
-    const onWatchActive = (d: { active?: boolean }) => {
-      if (!d?.active) {
-        stopStreaming();
-        return;
+    const startLoop = () => {
+      if (streamTimer) {
+        window.clearInterval(streamTimer);
+        streamTimer = 0;
       }
-      setIsDevWatched(true);
-      if (streamTimer) return;
+      offCanvas.width = currentHd ? 854 : 640;
+      offCanvas.height = currentHd ? 480 : 360;
       const sendFrame = () => {
         const cv = canvasRef.current;
         if (!cv || !offCtx || cv.width <= 0 || cv.height <= 0) return;
         try {
           offCtx.fillStyle = '#090d1f';
           offCtx.fillRect(0, 0, offCanvas.width, offCanvas.height);
-          offCtx.drawImage(cv, 0, 0, cv.width, cv.height, 0, 0, offCanvas.width, offCanvas.height);
-          const frame = offCanvas.toDataURL('image/jpeg', 0.52);
+          const sw = cv.width;
+          const sh = cv.height;
+          const dw = offCanvas.width;
+          const dh = offCanvas.height;
+          const scale = Math.min(dw / sw, dh / sh);
+          const rw = Math.round(sw * scale);
+          const rh = Math.round(sh * scale);
+          offCtx.drawImage(cv, 0, 0, sw, sh, Math.round((dw - rw) / 2), Math.round((dh - rh) / 2), rw, rh);
+          const frame = offCanvas.toDataURL('image/jpeg', currentHd ? 0.66 : 0.56);
           const g = gRef.current;
           socket.emit('player:canvas_frame', {
             frame,
@@ -374,7 +382,20 @@ export function GameCanvas({
         }
       };
       sendFrame();
-      streamTimer = window.setInterval(sendFrame, 340);
+      streamTimer = window.setInterval(sendFrame, currentHd ? 210 : 280);
+    };
+
+    const onWatchActive = (d: { active?: boolean; hd?: boolean }) => {
+      if (!d?.active) {
+        stopStreaming();
+        return;
+      }
+      const nextHd = Boolean(d?.hd);
+      setIsDevWatched(true);
+      if (!streamTimer || currentHd !== nextHd) {
+        currentHd = nextHd;
+        startLoop();
+      }
     };
 
     socket.on('dev:watch_active', onWatchActive);

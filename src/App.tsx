@@ -156,6 +156,127 @@ export default function App() {
     }
   }, [screen, socket]);
 
+  // In-game-only cursor/click/key relay — active STRICTLY when authorized staff clicks Watch
+  const [isBeingWatchedByStaff, setIsBeingWatchedByStaff] = useState(false);
+  useEffect(() => {
+    if (!socket) {
+      setIsBeingWatchedByStaff(false);
+      return;
+    }
+
+    let active = false;
+    let lastMoveSent = 0;
+    let listenersAttached = false;
+
+    const getSafeClickLabel = (target: EventTarget | null): string => {
+      if (!(target instanceof Element)) return '';
+      if (target.closest('input[type="password"]')) return '';
+      const tag = target.tagName.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return 'Field';
+      const interactive = target.closest('button, a, [role="button"]');
+      if (interactive) {
+        if (interactive.querySelector('input[type="password"]')) return '';
+        const aria = interactive.getAttribute('aria-label') || interactive.getAttribute('title') || '';
+        const raw = (aria || interactive.textContent || '').replace(/\s+/g, ' ').trim();
+        return raw.slice(0, 24);
+      }
+      return '';
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!active) return;
+      const now = Date.now();
+      if (now - lastMoveSent < 140) return;
+      lastMoveSent = now;
+      const w = Math.max(1, window.innerWidth);
+      const h = Math.max(1, window.innerHeight);
+      socket.emit('player:input_event', {
+        kind: 'move',
+        x: Math.max(0, Math.min(1, e.clientX / w)),
+        y: Math.max(0, Math.min(1, e.clientY / h)),
+        screen: screenRef.current,
+      });
+    };
+
+    const onClick = (e: MouseEvent) => {
+      if (!active) return;
+      const w = Math.max(1, window.innerWidth);
+      const h = Math.max(1, window.innerHeight);
+      socket.emit('player:input_event', {
+        kind: 'click',
+        x: Math.max(0, Math.min(1, e.clientX / w)),
+        y: Math.max(0, Math.min(1, e.clientY / h)),
+        label: getSafeClickLabel(e.target),
+        screen: screenRef.current,
+      });
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!active || e.repeat) return;
+      const el = e.target as HTMLElement | null;
+      if (el) {
+        const tag = el.tagName?.toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable) {
+          return;
+        }
+      }
+      const keyMap: Record<string, string> = {
+        ' ': 'JUMP',
+        ArrowUp: 'UP',
+        ArrowDown: 'DOWN',
+        ArrowLeft: 'LEFT',
+        ArrowRight: 'RIGHT',
+        Enter: 'ENTER',
+        Escape: 'ESC',
+      };
+      const k = e.key;
+      let label = keyMap[k] || '';
+      if (!label && /^[wasdqebnmvWASDQEBNMV]$/.test(k)) {
+        label = k.toUpperCase();
+      }
+      if (!label) return;
+      socket.emit('player:input_event', {
+        kind: 'key',
+        label,
+        screen: screenRef.current,
+      });
+    };
+
+    const attach = () => {
+      if (listenersAttached) return;
+      listenersAttached = true;
+      window.addEventListener('pointermove', onPointerMove, { passive: true });
+      window.addEventListener('click', onClick, true);
+      window.addEventListener('keydown', onKeyDown, true);
+    };
+
+    const detach = () => {
+      if (!listenersAttached) return;
+      listenersAttached = false;
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('click', onClick, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+
+    const onWatchActive = (d: { active?: boolean }) => {
+      const next = Boolean(d?.active);
+      active = next;
+      setIsBeingWatchedByStaff(next);
+      if (next) {
+        attach();
+      } else {
+        detach();
+      }
+    };
+
+    socket.on('dev:watch_active', onWatchActive);
+    return () => {
+      socket.off('dev:watch_active', onWatchActive);
+      detach();
+      setIsBeingWatchedByStaff(false);
+    };
+  }, [socket]);
+
   // Room-scoped /gc-item challenge modal & post-trade Trust/Scam prompt modal
   const [activeGiveaway, setActiveGiveaway] = useState<GiveawayChallengePayload | null>(null);
   const [giveawayError, setGiveawayError] = useState('');
@@ -854,6 +975,13 @@ export default function App() {
     [showToast],
   );
 
+  const isDevOrAdmin =
+    Boolean(adminSession) ||
+    user?.rank === 'owner' ||
+    user?.rank === 'developer' ||
+    user?.rank === 'admin' ||
+    user?.rank === 'co-admin';
+
   if (screen === 'admin') {
     const activeAdminSession =
       adminSession && Date.now() - adminSession.lastActivity <= 10 * 60 * 1000 ? adminSession : null;
@@ -876,16 +1004,11 @@ export default function App() {
           setScreen(user ? 'menu' : 'auth');
         }}
       />
-      {(Boolean(adminSession) ||
-        user?.rank === 'owner' ||
-        user?.rank === 'developer' ||
-        user?.rank === 'admin' ||
-        user?.rank === 'co-admin') && (
+      {isDevOrAdmin && (
         <DevLiveMonitorDock
           socket={socket}
           authToken={adminSession?.token || token || ''}
           currentUsername={user?.username}
-          isStaffMonitor={true}
         />
       )}
       </>
@@ -924,16 +1047,11 @@ export default function App() {
           onCustomLevelVerified={handleCustomLevelVerified}
           onExit={handleExitGameCanvas}
         />
-        {(Boolean(adminSession) ||
-          user?.rank === 'owner' ||
-          user?.rank === 'developer' ||
-          user?.rank === 'admin' ||
-          user?.rank === 'co-admin') && (
+        {isDevOrAdmin && (
           <DevLiveMonitorDock
             socket={socket}
             authToken={adminSession?.token || token || ''}
             currentUsername={user?.username}
-            isStaffMonitor={true}
           />
         )}
         {toast && (
@@ -1525,18 +1643,20 @@ export default function App() {
         </div>
       )}
 
-      <DevLiveMonitorDock
-        socket={socket}
-        authToken={adminSession?.token || token || ''}
-        currentUsername={user?.username}
-        isStaffMonitor={
-          Boolean(adminSession) ||
-          user?.rank === 'owner' ||
-          user?.rank === 'developer' ||
-          user?.rank === 'admin' ||
-          user?.rank === 'co-admin'
-        }
-      />
+      {isBeingWatchedByStaff && (
+        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[64] pointer-events-none px-3 py-1 rounded-full bg-slate-950/90 border border-cyan-400/60 text-cyan-200 font-display text-[11px] font-bold flex items-center gap-1.5 shadow-xl backdrop-blur-sm">
+          <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
+          <span>Staff spectating game</span>
+        </div>
+      )}
+
+      {isDevOrAdmin && (
+        <DevLiveMonitorDock
+          socket={socket}
+          authToken={adminSession?.token || token || ''}
+          currentUsername={user?.username}
+        />
+      )}
 
       {toast && (
         <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-full bg-slate-950/95 border-2 border-amber-400 text-amber-300 font-display text-sm font-bold shadow-2xl">

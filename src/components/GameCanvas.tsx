@@ -125,7 +125,7 @@ interface Particle {
   maxLife: number;
   color: string;
   size: number;
-  kind?: 'text' | 'spark' | 'ring' | 'shard';
+  kind?: 'text' | 'spark' | 'ring' | 'shard' | 'glow' | 'glint';
   gravity?: number;
   ringMax?: number;
   text?: string;
@@ -331,7 +331,7 @@ export function GameCanvas({
     }
     const cv = canvasRef.current;
     if (!cv) return;
-    const rec = startGameVideoRecorder(cv, { mode, username: userRef.current.username });
+    const rec = startGameVideoRecorder(cv, { mode, username: userRef.current.username, token });
     if (!rec) return;
     recorderRef.current = rec;
     setRecordedReplay(prev => {
@@ -1054,6 +1054,42 @@ export function GameCanvas({
       kind: 'ring',
       ringMax,
     });
+  };
+
+  const spawnCoinShimmer = (x: number, y: number, isBlue: boolean) => {
+    const g = gRef.current;
+    // Soft expanding radial shimmering glow flash
+    g.particles.push({
+      x,
+      y,
+      vx: 0,
+      vy: -0.3,
+      life: 22,
+      maxLife: 22,
+      color: isBlue ? '#38bdf8' : '#fde047',
+      size: isBlue ? 20 : 16,
+      ringMax: isBlue ? 52 : 42,
+      kind: 'glow',
+    });
+    // Floating 4-point diamond star glints drifting gently upward
+    const glintCount = isBlue ? 6 : 5;
+    for (let i = 0; i < glintCount; i += 1) {
+      const a = -Math.PI / 2 + (Math.random() - 0.5) * 1.9;
+      const spd = 1.6 + Math.random() * 2.6;
+      const colors = isBlue ? ['#e0f2fe', '#38bdf8', '#c084fc'] : ['#fef9c3', '#fde047', '#f59e0b'];
+      g.particles.push({
+        x: x + (Math.random() - 0.5) * 14,
+        y: y + (Math.random() - 0.5) * 10,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd - 0.9,
+        life: 28 + Math.floor(Math.random() * 14),
+        maxLife: 42,
+        color: colors[i % colors.length],
+        size: (isBlue ? 7.5 : 6.2) + Math.random() * 3.5,
+        kind: 'glint',
+        gravity: 0.04,
+      });
+    }
   };
 
   const triggerJump = useCallback(() => {
@@ -1859,14 +1895,18 @@ export function GameCanvas({
             if (c.isBlue) {
               g.blue += 1 * mult;
               sound.coin(true);
-              spawnBurst(c.x, cy, '#38bdf8', 10, 'spark', 0.8);
-              spawnRing(c.x, cy, '#38bdf8', 32);
-              spawnPopup(c.x, cy - 16, `+${1 * mult} 💎`, '#38bdf8');
+              spawnCoinShimmer(c.x, cy, true);
+              spawnBurst(c.x, cy, '#38bdf8', 12, 'spark', 0.95);
+              spawnRing(c.x, cy, '#38bdf8', 38);
+              spawnRing(c.x, cy, '#c084fc', 54);
+              spawnPopup(c.x, cy - 18, `+${1 * mult} 💎`, '#7dd3fc');
             } else {
               g.gold += 1 * mult;
               sound.coin(false);
-              spawnBurst(c.x, cy, '#facc15', 8, 'spark', 0.7);
-              spawnPopup(c.x, cy - 16, `+${1 * mult}`, '#fde047');
+              spawnCoinShimmer(c.x, cy, false);
+              spawnBurst(c.x, cy, '#facc15', 10, 'spark', 0.85);
+              spawnRing(c.x, cy, '#fde047', 30);
+              spawnPopup(c.x, cy - 18, `+${1 * mult}`, '#fef08a');
             }
           }
         }
@@ -2312,7 +2352,33 @@ export function GameCanvas({
         const alpha = Math.max(0, p.life / p.maxLife);
         ctx.save();
         ctx.globalAlpha = alpha;
-        if (p.kind === 'ring') {
+        if (p.kind === 'glow') {
+          const progress = 1 - alpha;
+          const r = p.size + (p.ringMax || 42) * progress;
+          const glowGrad = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, r);
+          glowGrad.addColorStop(0, '#ffffff');
+          glowGrad.addColorStop(0.35, p.color);
+          glowGrad.addColorStop(1, 'rgba(255,255,255,0)');
+          ctx.globalAlpha = alpha * 0.82;
+          ctx.fillStyle = glowGrad;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (p.kind === 'glint') {
+          const twinkle = 0.65 + 0.35 * Math.sin(p.life * 0.9);
+          const s = p.size * (0.45 + 0.55 * alpha) * twinkle;
+          ctx.translate(p.x, p.y);
+          ctx.rotate((1 - alpha) * 1.4);
+          ctx.fillStyle = p.color;
+          ctx.beginPath();
+          ctx.moveTo(0, -s);
+          ctx.quadraticCurveTo(s * 0.22, -s * 0.22, s, 0);
+          ctx.quadraticCurveTo(s * 0.22, s * 0.22, 0, s);
+          ctx.quadraticCurveTo(-s * 0.22, s * 0.22, -s, 0);
+          ctx.quadraticCurveTo(-s * 0.22, -s * 0.22, 0, -s);
+          ctx.closePath();
+          ctx.fill();
+        } else if (p.kind === 'ring') {
           const progress = 1 - alpha;
           const r = p.size + (p.ringMax || 48) * progress;
           ctx.strokeStyle = p.color;
@@ -4341,8 +4407,20 @@ function drawOverheadBarrier(
 
 function drawCoin(ctx: CanvasRenderingContext2D, x: number, y: number, isBlue: boolean, tick: number) {
   ctx.save();
-  const squash = 0.65 + Math.abs(Math.cos(tick * 0.12)) * 0.35;
   ctx.translate(x, y);
+
+  // Subtle shimmering ambient glow halo on track
+  const pulse = 0.78 + 0.22 * Math.sin(tick * 0.14 + x * 0.05);
+  const haloR = (isBlue ? 24 : 21) * pulse;
+  const halo = ctx.createRadialGradient(0, 0, 4, 0, 0, haloR);
+  halo.addColorStop(0, isBlue ? 'rgba(56, 189, 248, 0.55)' : 'rgba(250, 204, 21, 0.52)');
+  halo.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(0, 0, haloR, 0, Math.PI * 2);
+  ctx.fill();
+
+  const squash = 0.65 + Math.abs(Math.cos(tick * 0.12)) * 0.35;
   ctx.scale(squash, 1);
 
   ctx.beginPath();
@@ -4358,6 +4436,16 @@ function drawCoin(ctx: CanvasRenderingContext2D, x: number, y: number, isBlue: b
   ctx.strokeStyle = isBlue ? '#bae6fd' : '#fef08a';
   ctx.lineWidth = 2;
   ctx.stroke();
+
+  // Traveling specular shimmer glint
+  const glintAlpha = Math.max(0, Math.sin(tick * 0.2 + x * 0.07));
+  if (glintAlpha > 0.25) {
+    ctx.globalAlpha = glintAlpha;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(-4, -5, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
   ctx.restore();
 }
 

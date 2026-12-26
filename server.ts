@@ -1,6 +1,8 @@
 import 'dotenv/config';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import express from 'express';
 import http from 'node:http';
 import path from 'node:path';
@@ -1706,6 +1708,75 @@ app.post('/api/second-chance', requireAuth, (req, res) => {
   pushUpdatedUserToSockets(user.username, r.user);
   res.json(r);
 });
+
+let activeMp4Conversions = 0;
+app.post(
+  '/api/replay/convert-mp4',
+  requireAuth,
+  express.raw({ type: ['video/webm', 'video/mp4', 'application/octet-stream'], limit: '45mb' }),
+  async (req, res) => {
+    const inputBuf = Buffer.isBuffer(req.body) ? req.body : null;
+    if (!inputBuf || inputBuf.length < 256) {
+      res.status(400).json({ error: 'Invalid or empty video payload.' });
+      return;
+    }
+    if (activeMp4Conversions >= 2) {
+      res.status(429).json({ error: 'Converter busy, please retry shortly.' });
+      return;
+    }
+    activeMp4Conversions += 1;
+    const tmpId = `ballrun-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+    const inPath = path.join(os.tmpdir(), `${tmpId}.webm`);
+    const outPath = path.join(os.tmpdir(), `${tmpId}.mp4`);
+    try {
+      await fs.promises.writeFile(inPath, inputBuf);
+      await new Promise<void>((resolve, reject) => {
+        execFile(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            inPath,
+            '-vf',
+            'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '24',
+            '-pix_fmt',
+            'yuv420p',
+            '-movflags',
+            '+faststart',
+            '-an',
+            outPath,
+          ],
+          { timeout: 45_000, maxBuffer: 4 * 1024 * 1024 },
+          err => {
+            if (err) reject(err);
+            else resolve();
+          },
+        );
+      });
+      const mp4Buf = await fs.promises.readFile(outPath);
+      if (!mp4Buf.length) {
+        res.status(500).json({ error: 'Converted MP4 was empty.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(mp4Buf);
+    } catch (err) {
+      console.error('MP4 conversion failed:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'MP4 conversion unavailable on server.' });
+    } finally {
+      activeMp4Conversions = Math.max(0, activeMp4Conversions - 1);
+      fs.promises.unlink(inPath).catch(() => {});
+      fs.promises.unlink(outPath).catch(() => {});
+    }
+  },
+);
 
 app.post('/api/score', requireAuth, (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;

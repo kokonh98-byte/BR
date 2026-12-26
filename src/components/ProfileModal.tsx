@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Coins,
+  Film,
   KeyRound,
   Landmark,
   Lock,
@@ -43,6 +44,8 @@ import {
   getTitleBadgeDef,
 } from '../data/titlesAndVictory';
 import { VictoryBurstBanner } from './ParticleEffects';
+import { VideoGalleryModal } from './VideoGalleryModal';
+import { countGalleryReplays } from '../utils/videoGalleryDb';
 
 export interface AvatarFrameDef {
   id: AvatarFrameId;
@@ -168,6 +171,8 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
   const [passFeedback, setPassFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const [, setCatTick] = useState(0);
+  const [showVideoGallery, setShowVideoGallery] = useState(false);
+  const [savedVideoCount, setSavedVideoCount] = useState(0);
   const allFrames = getAllAvatarFrameDefs();
   const activeFrame = getAvatarFrameDef(tab === 'customize' ? avatarFrame : user.avatarFrame);
   const skinDef = getSkinDef(user.skin);
@@ -178,6 +183,12 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
     const unsub = subscribeCatalog(() => setCatTick(t => t + 1));
     return unsub;
   }, []);
+
+  useEffect(() => {
+    if (!showVideoGallery) {
+      void countGalleryReplays(user.username).then(setSavedVideoCount);
+    }
+  }, [showVideoGallery, user.username]);
 
   const ownedAccessoriesCount = Object.values(user.ownedItems || {}).reduce(
     (sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0),
@@ -341,6 +352,22 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
             <KeyRound className="w-4 h-4" />
             <span>Change Password</span>
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              sound.click();
+              setShowVideoGallery(true);
+            }}
+            className="px-3.5 py-2 rounded-xl text-xs sm:text-sm font-display font-bold flex items-center gap-1.5 border cursor-pointer transition bg-fuchsia-500/15 text-fuchsia-200 border-fuchsia-400/40 hover:bg-fuchsia-500/30"
+          >
+            <Film className="w-4 h-4" />
+            <span>Video Gallery</span>
+            {savedVideoCount > 0 && (
+              <span className="px-1.5 py-0.2 rounded-full bg-fuchsia-400 text-slate-950 font-num text-[10px] font-black">
+                {savedVideoCount}
+              </span>
+            )}
+          </button>
         </div>
 
         {/* BODY */}
@@ -358,6 +385,7 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
                 height={104}
                 scale={0.76}
                 animated
+                customColors={tab === 'customize' ? customColors : user.customColors}
               />
             </div>
 
@@ -1152,6 +1180,12 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
           )}
         </div>
       </div>
+      {showVideoGallery && (
+        <VideoGalleryModal
+          username={user.username}
+          onClose={() => setShowVideoGallery(false)}
+        />
+      )}
     </div>
   );
 }

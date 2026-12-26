@@ -128,11 +128,22 @@ export function ReplayShareModal({ replay, onClose }: ReplayShareModalProps) {
             <Film className="w-5 h-5 text-slate-950" />
           </div>
           <div>
-            <h2 className="font-display text-xl sm:text-2xl font-extrabold text-white leading-tight">
-              Gameplay Replay Ready!
-            </h2>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="font-display text-xl sm:text-2xl font-extrabold text-white leading-tight">
+                Gameplay Replay Ready!
+              </h2>
+              <span
+                className={`px-2 py-0.5 rounded-md text-[10px] font-black uppercase ${
+                  replay.format === 'mp4'
+                    ? 'bg-emerald-500/20 border border-emerald-400/60 text-emerald-300'
+                    : 'bg-amber-500/20 border border-amber-400/60 text-amber-300'
+                }`}
+              >
+                {replay.codecLabel}
+              </span>
+            </div>
             <p className="text-xs font-semibold text-slate-300">
-              {modeLabel} · {replay.stats.score}m · {replay.durationSec}s · {(replay.blob.size / (1024 * 1024)).toFixed(1)} MB (saved only in RAM until you click Download)
+              {modeLabel} · {replay.stats.score}m · {replay.durationSec}s · {(replay.blob.size / (1024 * 1024)).toFixed(1)} MB · Saved to Profile Video Gallery
             </p>
           </div>
         </div>
@@ -202,7 +213,9 @@ export function ReplayShareModal({ replay, onClose }: ReplayShareModalProps) {
             <p className="text-xs font-bold text-emerald-300 pt-1">{shareNote}</p>
           )}
           <p className="text-[11px] text-slate-400 pt-0.5">
-            Tip: Download the video with Intro &amp; Outro and upload it directly to your Facebook post, Reel, or Story!
+            {replay.format === 'mp4'
+              ? 'Recorded as universal H.264 MP4 — ready to upload directly to Facebook, Reels, TikTok, or WhatsApp!'
+              : 'Tip: Saved in your Profile Video Gallery. Download and share to your favorite platform!'}
           </p>
         </div>
       </div>

@@ -54,6 +54,7 @@ import {
   type RecordedReplay,
   type ReplayEndStats,
 } from '../utils/gameRecorder';
+import { saveReplayToGallery } from '../utils/videoGalleryDb';
 import {
   TRACK_BASE_PLAYER_X,
   TRACK_FIRST_SPAWN_X,
@@ -295,6 +296,16 @@ export function GameCanvas({
       const clip = await rec.stop(endStats);
       recorderRef.current = null;
       if (clip) {
+        void saveReplayToGallery({
+          username: userRef.current.username,
+          blob: clip.blob,
+          mimeType: clip.mimeType,
+          format: clip.format,
+          fileName: clip.fileName,
+          durationSec: clip.durationSec,
+          thumbnailDataUrl: clip.thumbnailDataUrl,
+          stats: clip.stats,
+        });
         setRecordedReplay(prev => {
           if (prev?.url) URL.revokeObjectURL(prev.url);
           return clip;

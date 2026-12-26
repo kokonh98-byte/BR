@@ -1,3 +1,5 @@
+import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+
 export interface ReplayEndStats {
   mode: 'single' | 'multi';
   username: string;
@@ -13,8 +15,11 @@ export interface RecordedReplay {
   blob: Blob;
   url: string;
   mimeType: string;
+  format: 'mp4' | 'webm';
+  codecLabel: string;
   fileName: string;
   durationSec: number;
+  thumbnailDataUrl: string;
   stats: ReplayEndStats;
 }
 
@@ -24,17 +29,79 @@ export interface GameVideoRecorder {
   isRecording: () => boolean;
 }
 
-function pickSupportedMime(): { mimeType: string; ext: string } {
+interface SupportedCodecInfo {
+  codec: string;
+  hardware: boolean;
+}
+
+const MAX_BUFFER_BYTES = 48 * 1024 * 1024; // Safety cap (~48MB) to keep RAM smooth on long runs
+
+const H264_PROFILES = [
+  'avc1.42001f', // Baseline L3.1 (highest compatibility: FB, IG, WhatsApp, iOS, Android)
+  'avc1.42E01E', // Constrained Baseline L3.0
+  'avc1.4d001f', // Main L3.1
+  'avc1.64001f', // High L3.1
+];
+
+const cachedEncoderProbe = new Map<string, Promise<SupportedCodecInfo | null>>();
+
+function probeH264Encoder(width: number, height: number, bitrate: number, fps: number): Promise<SupportedCodecInfo | null> {
+  const key = `${width}x${height}@${fps}:${bitrate}`;
+  const existing = cachedEncoderProbe.get(key);
+  if (existing) return existing;
+
+  const p = (async (): Promise<SupportedCodecInfo | null> => {
+    if (typeof window === 'undefined' || typeof VideoEncoder === 'undefined' || typeof VideoFrame === 'undefined') {
+      return null;
+    }
+    for (const hardware of [true, false]) {
+      for (const codec of H264_PROFILES) {
+        try {
+          const res = await VideoEncoder.isConfigSupported({
+            codec,
+            width,
+            height,
+            bitrate,
+            framerate: fps,
+            hardwareAcceleration: hardware ? 'prefer-hardware' : 'prefer-software',
+            latencyMode: 'realtime',
+          });
+          if (res.supported) return { codec, hardware };
+        } catch {
+          // Try next profile
+        }
+      }
+    }
+    return null;
+  })();
+
+  cachedEncoderProbe.set(key, p);
+  return p;
+}
+
+// Warm up capability probe early so clicking REC starts instantaneously
+if (typeof window !== 'undefined') {
+  const warmMobile = window.innerWidth < 768 || /Mobi|Android/i.test(navigator.userAgent);
+  void probeH264Encoder(warmMobile ? 854 : 960, warmMobile ? 480 : 540, warmMobile ? 1_100_000 : 1_450_000, 24);
+}
+
+function pickMediaRecorderMime(): { mimeType: string; ext: 'mp4' | 'webm' } {
   if (typeof MediaRecorder === 'undefined') return { mimeType: '', ext: 'webm' };
-  const candidates = [
+  const candidates: Array<{ mimeType: string; ext: 'mp4' | 'webm' }> = [
     { mimeType: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4' },
+    { mimeType: 'video/mp4;codecs=avc1.42001f', ext: 'mp4' },
+    { mimeType: 'video/mp4;codecs=avc1', ext: 'mp4' },
     { mimeType: 'video/mp4', ext: 'mp4' },
     { mimeType: 'video/webm;codecs=vp8', ext: 'webm' },
     { mimeType: 'video/webm', ext: 'webm' },
     { mimeType: 'video/webm;codecs=vp9', ext: 'webm' },
   ];
   for (const c of candidates) {
-    if (MediaRecorder.isTypeSupported(c.mimeType)) return c;
+    try {
+      if (MediaRecorder.isTypeSupported(c.mimeType)) return c;
+    } catch {
+      // Continue
+    }
   }
   return { mimeType: '', ext: 'webm' };
 }
@@ -66,7 +133,6 @@ function drawIntroFrame(
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, w, h);
 
-  // Glowing orbs
   ctx.save();
   const r1 = ctx.createRadialGradient(w * 0.25, h * 0.28, 10, w * 0.25, h * 0.28, 340);
   r1.addColorStop(0, 'rgba(56,189,248,0.28)');
@@ -89,7 +155,6 @@ function drawIntroFrame(
   ctx.translate(w / 2, h / 2);
   ctx.scale(scale, scale);
 
-  // Top badge
   const badgeText = mode === 'multi' ? 'MULTIPLAYER RACE REPLAY' : 'SINGLEPLAYER RUN REPLAY';
   ctx.fillStyle = 'rgba(56,189,248,0.18)';
   ctx.strokeStyle = 'rgba(56,189,248,0.75)';
@@ -104,7 +169,6 @@ function drawIntroFrame(
   ctx.textBaseline = 'middle';
   ctx.fillText(badgeText, 0, -126);
 
-  // Title
   ctx.font = '900 92px system-ui, -apple-system, sans-serif';
   ctx.lineWidth = 10;
   ctx.strokeStyle = '#0f172a';
@@ -116,7 +180,6 @@ function drawIntroFrame(
   ctx.fillStyle = titleGrad;
   ctx.fillText('BALL RUN', 0, -34);
 
-  // Player pill
   ctx.fillStyle = 'rgba(15,23,42,0.85)';
   ctx.strokeStyle = 'rgba(250,204,21,0.7)';
   ctx.lineWidth = 2.5;
@@ -128,7 +191,6 @@ function drawIntroFrame(
   ctx.font = '800 28px system-ui, -apple-system, sans-serif';
   ctx.fillText(`RUNNER: ${username.toUpperCase()}`, 0, 74);
 
-  // Bottom bar
   ctx.fillStyle = 'rgba(255,255,255,0.65)';
   ctx.font = '700 18px system-ui, -apple-system, sans-serif';
   ctx.fillText('GET READY...', 0, 148);
@@ -178,7 +240,6 @@ function drawOutroFrame(
     h * 0.35,
   );
 
-  // Stat cards
   const cards = [
     { label: 'DISTANCE', val: `${stats.score.toLocaleString()} m`, color: '#38bdf8' },
     { label: 'GOLD COINS', val: `+${stats.gold.toLocaleString()}`, color: '#fbbf24' },
@@ -207,7 +268,6 @@ function drawOutroFrame(
     ctx.fillText(c.val, cx + cardW / 2, cardY + 86);
   });
 
-  // Footer CTA
   ctx.fillStyle = '#fde047';
   drawRoundedRect(ctx, w / 2 - 200, h * 0.74, 400, 62, 31);
   ctx.fill();
@@ -218,27 +278,68 @@ function drawOutroFrame(
   ctx.restore();
 }
 
+function makeWatermarkCanvas(username: string): HTMLCanvasElement {
+  const wm = document.createElement('canvas');
+  wm.width = 220;
+  wm.height = 32;
+  const wmCtx = wm.getContext('2d');
+  if (wmCtx) {
+    wmCtx.fillStyle = 'rgba(15,23,42,0.72)';
+    wmCtx.strokeStyle = 'rgba(255,255,255,0.28)';
+    wmCtx.lineWidth = 1.5;
+    drawRoundedRect(wmCtx, 1, 1, 218, 30, 15);
+    wmCtx.fill();
+    wmCtx.stroke();
+    wmCtx.fillStyle = '#fde047';
+    wmCtx.font = '800 12px system-ui, -apple-system, sans-serif';
+    wmCtx.textAlign = 'left';
+    wmCtx.textBaseline = 'middle';
+    const shortName = username.length > 16 ? `${username.slice(0, 15)}…` : username;
+    wmCtx.fillText(`BALL RUN · ${shortName}`, 12, 16);
+  }
+  return wm;
+}
+
+function captureThumbnail(comp: HTMLCanvasElement): string {
+  try {
+    const tc = document.createElement('canvas');
+    tc.width = 320;
+    tc.height = 180;
+    const tctx = tc.getContext('2d');
+    if (!tctx) return '';
+    tctx.drawImage(comp, 0, 0, comp.width, comp.height, 0, 0, tc.width, tc.height);
+    return tc.toDataURL('image/jpeg', 0.65);
+  } catch {
+    return '';
+  }
+}
+
 export function startGameVideoRecorder(
   sourceCanvas: HTMLCanvasElement,
   opts: { mode: 'single' | 'multi'; username: string },
 ): GameVideoRecorder | null {
-  if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined') {
-    return null;
-  }
+  if (typeof window === 'undefined') return null;
 
-  const isMobile = typeof window !== 'undefined' && (window.innerWidth < 768 || /Mobi|Android/i.test(navigator.userAgent));
+  const isMobile = window.innerWidth < 768 || /Mobi|Android/i.test(navigator.userAgent);
+  // Even dimensions required by H.264 encoders (divisible by 2; 960x540 & 854x480 are optimal)
   const outW = isMobile ? 854 : 960;
   const outH = isMobile ? 480 : 540;
   const targetFps = 24;
   const frameIntervalMs = Math.round(1000 / targetFps);
+  const bitrate = isMobile ? 1_100_000 : 1_450_000;
+
+  // Single pre-allocated compositor canvas reused across the entire recording session
   const comp = document.createElement('canvas');
   comp.width = outW;
   comp.height = outH;
   const ctx = comp.getContext('2d', { alpha: false });
-  if (!ctx || typeof comp.captureStream !== 'function') return null;
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'low';
 
-  // Logical 1280x720 scaling helper so intro/outro stay crisp at any output resolution
   const uiScale = outW / 1280;
+  const wm = makeWatermarkCanvas(opts.username);
+
   const drawScaledIntro = (p: number) => {
     ctx.save();
     ctx.scale(uiScale, uiScale);
@@ -252,53 +353,6 @@ export function startGameVideoRecorder(
     ctx.restore();
   };
 
-  // Pre-render subtle watermark badge once instead of stroking/filling text every frame
-  const wm = document.createElement('canvas');
-  wm.width = 220;
-  wm.height = 32;
-  const wmCtx = wm.getContext('2d');
-  if (wmCtx) {
-    wmCtx.fillStyle = 'rgba(15,23,42,0.68)';
-    wmCtx.strokeStyle = 'rgba(255,255,255,0.28)';
-    wmCtx.lineWidth = 1.5;
-    drawRoundedRect(wmCtx, 1, 1, 218, 30, 15);
-    wmCtx.fill();
-    wmCtx.stroke();
-    wmCtx.fillStyle = '#fde047';
-    wmCtx.font = '800 12px system-ui, -apple-system, sans-serif';
-    wmCtx.textAlign = 'left';
-    wmCtx.textBaseline = 'middle';
-    const shortName = opts.username.length > 16 ? `${opts.username.slice(0, 15)}…` : opts.username;
-    wmCtx.fillText(`BALL RUN · ${shortName}`, 12, 16);
-  }
-
-  const { mimeType, ext } = pickSupportedMime();
-  let stream: MediaStream;
-  try {
-    stream = comp.captureStream(targetFps);
-  } catch {
-    return null;
-  }
-
-  let recorder: MediaRecorder;
-  try {
-    const bitrate = isMobile ? 1_100_000 : 1_450_000;
-    recorder = mimeType
-      ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: bitrate })
-      : new MediaRecorder(stream, { videoBitsPerSecond: bitrate });
-  } catch {
-    try {
-      recorder = new MediaRecorder(stream);
-    } catch {
-      return null;
-    }
-  }
-
-  const chunks: BlobPart[] = [];
-  recorder.ondataavailable = e => {
-    if (e.data && e.data.size > 0) chunks.push(e.data);
-  };
-
   let stopped = false;
   let cancelled = false;
   let timerId = 0;
@@ -307,6 +361,10 @@ export function startGameVideoRecorder(
   let outroStartedAt = 0;
   let outroStats: ReplayEndStats | null = null;
   let stopResolve: ((res: RecordedReplay | null) => void) | null = null;
+  let thumbnailDataUrl = '';
+  let liveFramesDrawn = 0;
+
+  // Cached source-to-destination blit geometry (zero per-frame allocations)
   let lastSw = 0;
   let lastSh = 0;
   let dx = 0;
@@ -318,17 +376,14 @@ export function startGameVideoRecorder(
   const INTRO_MS = 1400;
   const OUTRO_MS = 2200;
 
-  const tickFrame = () => {
-    if (cancelled || stopped) return;
-    const now = performance.now();
-
+  const paintCurrentStage = (now: number): boolean => {
     if (stage === 'intro') {
       const p = (now - startedAt) / INTRO_MS;
       if (p < 1) {
         drawScaledIntro(p);
-      } else {
-        stage = 'live';
+        return false;
       }
+      stage = 'live';
     }
 
     if (stage === 'live') {
@@ -368,49 +423,293 @@ export function startGameVideoRecorder(
       } catch {
         // Ignore transient tainted canvas frame
       }
-      if (wmCtx) {
-        ctx.drawImage(wm, 14, outH - 44);
+      ctx.drawImage(wm, 14, outH - 44);
+      liveFramesDrawn += 1;
+      if (!thumbnailDataUrl && liveFramesDrawn === 6) {
+        thumbnailDataUrl = captureThumbnail(comp);
       }
+      return false;
     }
 
     if (stage === 'outro' && outroStats) {
       const p = (now - outroStartedAt) / OUTRO_MS;
       drawScaledOutro(Math.min(1, p), outroStats);
-      if (p >= 1 && !stopped) {
+      return p >= 1;
+    }
+
+    return false;
+  };
+
+  // Paint initial frame synchronously so the very first frame is crisp
+  drawScaledIntro(0.05);
+  thumbnailDataUrl = captureThumbnail(comp);
+
+  const resolveStop = (val: RecordedReplay | null) => {
+    const fn = stopResolve;
+    stopResolve = null;
+    if (fn) fn(val);
+  };
+
+  // Active backend callbacks set once encoder initializes
+  let onFrameEncoded: ((now: number, isDone: boolean) => void) | null = null;
+  let onCancelBackend: (() => void) | null = null;
+  let onFinishBackend: (() => void) | null = null;
+
+  const startLoop = () => {
+    if (cancelled || stopped) return;
+    timerId = window.setInterval(() => {
+      if (cancelled || stopped) return;
+      const now = performance.now();
+      const done = paintCurrentStage(now);
+      onFrameEncoded?.(now, done);
+      if (done && !stopped) {
         stopped = true;
         window.clearInterval(timerId);
-        try {
-          recorder.stop();
-        } catch {
-          stopResolve?.(null);
-          stopResolve = null;
-        }
+        onFinishBackend?.();
+      }
+    }, frameIntervalMs);
+  };
+
+  const makeFileName = (ext: 'mp4' | 'webm', score: number) => {
+    const safeName = opts.username.replace(/[^a-z0-9_-]/gi, '_') || 'player';
+    return `ball-run-${opts.mode}-${safeName}-${score}m.${ext}`;
+  };
+
+  // Prefer hardware WebCodecs H.264 -> universal .MP4 (Facebook / IG / TikTok / WhatsApp / iOS / Android)
+  void (async () => {
+    const h264 = await probeH264Encoder(outW, outH, bitrate, targetFps);
+    if (cancelled || stopped) return;
+
+    if (h264) {
+      try {
+        const target = new ArrayBufferTarget();
+        const muxer = new Muxer({
+          target,
+          video: {
+            codec: 'avc',
+            width: outW,
+            height: outH,
+          },
+          fastStart: 'in-memory',
+          firstTimestampBehavior: 'offset',
+        });
+
+        let encoderFailed = false;
+        let frameIndex = 0;
+        const frameDurationUs = Math.round(1_000_000 / targetFps);
+        const startUs = Math.round(performance.now() * 1000);
+
+        const encoder = new VideoEncoder({
+          output: (chunk, meta) => {
+            try {
+              muxer.addVideoChunk(chunk, meta);
+            } catch {
+              encoderFailed = true;
+            }
+          },
+          error: () => {
+            encoderFailed = true;
+          },
+        });
+
+        encoder.configure({
+          codec: h264.codec,
+          width: outW,
+          height: outH,
+          bitrate,
+          framerate: targetFps,
+          hardwareAcceleration: h264.hardware ? 'prefer-hardware' : 'prefer-software',
+          latencyMode: 'realtime',
+        });
+
+        const encodeOne = (now: number, keyFrame: boolean) => {
+          if (encoderFailed || encoder.state !== 'configured') return;
+          // Backpressure guard: skip frame if hardware encoder queue builds up (prevents stutter!)
+          if (encoder.encodeQueueSize > 3) return;
+          try {
+            const timestamp = Math.max(0, Math.round(now * 1000) - startUs);
+            const vf = new VideoFrame(comp, { timestamp, duration: frameDurationUs });
+            encoder.encode(vf, { keyFrame });
+            vf.close();
+            frameIndex += 1;
+          } catch {
+            // Skip frame safely
+          }
+        };
+
+        // Encode initial intro keyframe
+        encodeOne(performance.now(), true);
+
+        onFrameEncoded = (now: number) => {
+          if (encoderFailed) return;
+          encodeOne(now, frameIndex % (targetFps * 2) === 0);
+        };
+
+        onFinishBackend = () => {
+          void (async () => {
+            try {
+              if (!encoderFailed && encoder.state === 'configured') {
+                await encoder.flush();
+              }
+              if (encoder.state !== 'closed') encoder.close();
+              if (cancelled || !outroStats || target.buffer.byteLength === 0) {
+                stopResolve?.(null);
+                stopResolve = null;
+                return;
+              }
+              muxer.finalize();
+              const blob = new Blob([target.buffer], { type: 'video/mp4' });
+              const url = URL.createObjectURL(blob);
+              const durationSec = Math.max(1, Math.round((performance.now() - startedAt) / 1000));
+              stopResolve?.({
+                blob,
+                url,
+                mimeType: 'video/mp4',
+                format: 'mp4',
+                codecLabel: h264.hardware ? 'MP4 · H.264 (HW)' : 'MP4 · H.264',
+                fileName: makeFileName('mp4', outroStats.score),
+                durationSec,
+                thumbnailDataUrl: thumbnailDataUrl || captureThumbnail(comp),
+                stats: outroStats,
+              });
+              stopResolve = null;
+            } catch {
+              stopResolve?.(null);
+              stopResolve = null;
+            }
+          })();
+        };
+
+        onCancelBackend = () => {
+          try {
+            if (encoder.state !== 'closed') encoder.close();
+          } catch {
+            // Ignore
+          }
+        };
+
+        startLoop();
+        return;
+      } catch {
+        // Fall through to optimized MediaRecorder
       }
     }
-  };
 
-  recorder.onstop = () => {
-    window.clearInterval(timerId);
-    stream.getTracks().forEach(t => t.stop());
-    if (cancelled || !chunks.length || !outroStats) {
-      stopResolve?.(null);
-      stopResolve = null;
+    // Fallback: optimized MediaRecorder with captureStream(0) + manual requestFrame() & bounded chunk buffer
+    if (typeof MediaRecorder === 'undefined' || typeof comp.captureStream !== 'function') {
+      resolveStop(null);
       return;
     }
-    const finalMime = recorder.mimeType || mimeType || 'video/webm';
-    const blob = new Blob(chunks, { type: finalMime });
-    const url = URL.createObjectURL(blob);
-    const safeName = opts.username.replace(/[^a-z0-9_-]/gi, '_') || 'player';
-    const fileName = `ball-run-${opts.mode}-${safeName}-${outroStats.score}m.${ext}`;
-    const durationSec = Math.max(1, Math.round((performance.now() - startedAt) / 1000));
-    stopResolve?.({ blob, url, mimeType: finalMime, fileName, durationSec, stats: outroStats });
-    stopResolve = null;
-  };
 
-  // Paint initial intro frame before starting recorder so frame 0 is crisp
-  drawScaledIntro(0.05);
-  recorder.start(1500);
-  timerId = window.setInterval(tickFrame, frameIntervalMs);
+    const { mimeType, ext } = pickMediaRecorderMime();
+    let stream: MediaStream;
+    try {
+      // captureStream(0) prevents duplicate compositor captures between tick intervals
+      stream = comp.captureStream(0);
+    } catch {
+      try {
+        stream = comp.captureStream(targetFps);
+      } catch {
+        resolveStop(null);
+        return;
+      }
+    }
+
+    const videoTrack = stream.getVideoTracks()[0] as (MediaStreamTrack & { requestFrame?: () => void }) | undefined;
+
+    let recorder: MediaRecorder;
+    try {
+      recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: bitrate })
+        : new MediaRecorder(stream, { videoBitsPerSecond: bitrate });
+    } catch {
+      try {
+        recorder = new MediaRecorder(stream);
+      } catch {
+        stream.getTracks().forEach(t => t.stop());
+        resolveStop(null);
+        return;
+      }
+    }
+
+    // Bounded chunk buffer for smooth GC and low memory overhead
+    const chunks: BlobPart[] = [];
+    let bufferedBytes = 0;
+    recorder.ondataavailable = e => {
+      if (e.data && e.data.size > 0) {
+        if (bufferedBytes + e.data.size <= MAX_BUFFER_BYTES) {
+          chunks.push(e.data);
+          bufferedBytes += e.data.size;
+        } else if (chunks.length > 4) {
+          // Keep the header chunk [0] + drop oldest middle chunk to preserve valid container headers
+          const dropped = chunks.splice(1, 1)[0];
+          if (dropped instanceof Blob) bufferedBytes -= dropped.size;
+          chunks.push(e.data);
+          bufferedBytes += e.data.size;
+        }
+      }
+    };
+
+    recorder.onstop = () => {
+      window.clearInterval(timerId);
+      stream.getTracks().forEach(t => t.stop());
+      if (cancelled || !chunks.length || !outroStats) {
+        stopResolve?.(null);
+        stopResolve = null;
+        return;
+      }
+      const rawMime = (recorder.mimeType || mimeType || (ext === 'mp4' ? 'video/mp4' : 'video/webm')).toLowerCase();
+      const isMp4 = rawMime.includes('mp4') || ext === 'mp4';
+      const finalMime = isMp4 ? 'video/mp4' : 'video/webm';
+      const finalExt: 'mp4' | 'webm' = isMp4 ? 'mp4' : 'webm';
+      const blob = new Blob(chunks, { type: finalMime });
+      const url = URL.createObjectURL(blob);
+      const durationSec = Math.max(1, Math.round((performance.now() - startedAt) / 1000));
+      stopResolve?.({
+        blob,
+        url,
+        mimeType: finalMime,
+        format: finalExt,
+        codecLabel: isMp4 ? 'MP4 · H.264' : 'WebM · VP8',
+        fileName: makeFileName(finalExt, outroStats.score),
+        durationSec,
+        thumbnailDataUrl: thumbnailDataUrl || captureThumbnail(comp),
+        stats: outroStats,
+      });
+      stopResolve = null;
+    };
+
+    onFrameEncoded = () => {
+      try {
+        videoTrack?.requestFrame?.();
+      } catch {
+        // Ignore
+      }
+    };
+
+    onFinishBackend = () => {
+      try {
+        if (recorder.state !== 'inactive') recorder.stop();
+      } catch {
+        stopResolve?.(null);
+        stopResolve = null;
+      }
+    };
+
+    onCancelBackend = () => {
+      try {
+        if (recorder.state !== 'inactive') recorder.stop();
+      } catch {
+        // Ignore
+      }
+      stream.getTracks().forEach(t => t.stop());
+    };
+
+    // Larger 2000ms timeslice minimizes main-thread GC churn & improves inter-frame compression
+    recorder.start(2000);
+    videoTrack?.requestFrame?.();
+    startLoop();
+  })();
 
   return {
     isRecording: () => !stopped && !cancelled,
@@ -429,12 +728,7 @@ export function startGameVideoRecorder(
       cancelled = true;
       stopped = true;
       window.clearInterval(timerId);
-      try {
-        if (recorder.state !== 'inactive') recorder.stop();
-      } catch {
-        // Ignore
-      }
-      stream.getTracks().forEach(t => t.stop());
+      onCancelBackend?.();
       stopResolve?.(null);
       stopResolve = null;
     },

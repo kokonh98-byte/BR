@@ -1291,6 +1291,30 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       marketTraders.delete(sid);
       touchedMarket.add(oldMt.sectorId);
     }
+    // Close any open offer made by this bot in the old sector & vacate any buyer seat it held
+    for (const [offerId, offer] of [...marketOffers.entries()]) {
+      if (offer.sectorId === dest) continue;
+      if (offer.makerSocketId === sid) {
+        if (offer.buyerSocketId && !isBotSocketId(offer.buyerSocketId)) {
+          io.to(offer.buyerSocketId).emit('market:offer_kicked', {
+            offerId,
+            reason: `${offer.makerUsername} left the sector.`,
+          });
+        }
+        marketOffers.delete(offerId);
+        touchedMarket.add(offer.sectorId);
+      } else if (offer.buyerSocketId === sid) {
+        offer.buyerSocketId = null;
+        offer.buyerUsername = null;
+        offer.buyerSkin = null;
+        offer.buyerItems = [];
+        offer.buyerGold = 0;
+        offer.buyerBlue = 0;
+        offer.buyerLocked = false;
+        emitOfferSync(offer);
+        touchedMarket.add(offer.sectorId);
+      }
+    }
     const oldMp = miniGamePlazaPlayers.get(sid);
     if (oldMp) {
       miniGamePlazaPlayers.delete(sid);
@@ -1366,11 +1390,17 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     const touchedMarket = new Set<MarketplaceSectorId>();
     const touchedPlaza = new Set<MiniGameKind>();
 
-    // Cleanup deleted smart bots
+    // Cleanup deleted smart bots & any of their offers
     for (const [sid, mt] of marketTraders.entries()) {
       if (sid.startsWith('bot:smart:') && !activeIds.has(sid.slice('bot:smart:'.length))) {
         marketTraders.delete(sid);
         touchedMarket.add(mt.sectorId);
+      }
+    }
+    for (const [offerId, offer] of [...marketOffers.entries()]) {
+      if (offer.makerSocketId.startsWith('bot:smart:') && !activeIds.has(offer.makerSocketId.slice('bot:smart:'.length))) {
+        marketOffers.delete(offerId);
+        touchedMarket.add(offer.sectorId);
       }
     }
     for (const [sid, mp] of miniGamePlazaPlayers.entries()) {
@@ -1401,6 +1431,29 @@ export function createBotsEngine(deps: BotsEngineDeps) {
         if (oldMt) {
           marketTraders.delete(sid);
           touchedMarket.add(oldMt.sectorId);
+        }
+        // Moving to a mini-game plaza — close any lingering market offer owned by this bot
+        for (const [offerId, offer] of [...marketOffers.entries()]) {
+          if (offer.makerSocketId === sid) {
+            if (offer.buyerSocketId && !isBotSocketId(offer.buyerSocketId)) {
+              io.to(offer.buyerSocketId).emit('market:offer_kicked', {
+                offerId,
+                reason: `${offer.makerUsername} left the marketplace.`,
+              });
+            }
+            marketOffers.delete(offerId);
+            touchedMarket.add(offer.sectorId);
+          } else if (offer.buyerSocketId === sid) {
+            offer.buyerSocketId = null;
+            offer.buyerUsername = null;
+            offer.buyerSkin = null;
+            offer.buyerItems = [];
+            offer.buyerGold = 0;
+            offer.buyerBlue = 0;
+            offer.buyerLocked = false;
+            emitOfferSync(offer);
+            touchedMarket.add(offer.sectorId);
+          }
         }
         const curMp = miniGamePlazaPlayers.get(sid);
         if (!curMp || curMp.gameKind !== plazaKind || curMp.username !== botUser.username || curMp.skin !== (fresh?.skin || bot.skin)) {
@@ -4475,8 +4528,36 @@ export function createBotsEngine(deps: BotsEngineDeps) {
           }
         }
 
-        // 2. Rotate stale unjoined smart bot offers (>4 min old) so bots refresh listings naturally
+        // 2. Self-heal any orphaned bot offer whose maker is no longer in that sector, & rotate stale unjoined offers (>4 min)
         for (const o of [...marketOffers.values()]) {
+          if (isBotSocketId(o.makerSocketId)) {
+            const makerInSector = marketTraders.get(o.makerSocketId);
+            if (!makerInSector || makerInSector.sectorId !== o.sectorId) {
+              if (o.buyerSocketId && !isBotSocketId(o.buyerSocketId)) {
+                io.to(o.buyerSocketId).emit('market:offer_kicked', {
+                  offerId: o.offerId,
+                  reason: `${o.makerUsername} left the sector.`,
+                });
+              }
+              marketOffers.delete(o.offerId);
+              broadcastMarketSector(o.sectorId);
+              continue;
+            }
+          }
+          if (o.buyerSocketId && isBotSocketId(o.buyerSocketId)) {
+            const buyerInSector = marketTraders.get(o.buyerSocketId);
+            if (!buyerInSector || buyerInSector.sectorId !== o.sectorId) {
+              o.buyerSocketId = null;
+              o.buyerUsername = null;
+              o.buyerSkin = null;
+              o.buyerItems = [];
+              o.buyerGold = 0;
+              o.buyerBlue = 0;
+              o.buyerLocked = false;
+              emitOfferSync(o);
+              broadcastMarketSector(o.sectorId);
+            }
+          }
           if (
             o.makerSocketId.startsWith('bot:smart:') &&
             !o.buyerSocketId &&

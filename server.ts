@@ -1834,6 +1834,239 @@ app.post(
   },
 );
 
+// ===== SERVER-SYNCED IN-GAME REPLAY GALLERY (STAFF/DEVELOPER ACCESS) =====
+interface ServerReplayClipMeta {
+  id: string;
+  username: string;
+  mode: 'single' | 'multi';
+  score: number;
+  gold: number;
+  blue: number;
+  rank?: number;
+  won?: boolean;
+  label?: string;
+  durationSec: number;
+  format: 'mp4' | 'webm';
+  mimeType: string;
+  fileName: string;
+  storedFile: string;
+  sizeBytes: number;
+  createdAt: number;
+}
+
+const REPLAYS_DIR = path.join(UPLOADS_DIR, 'replays');
+const REPLAYS_INDEX_PATH = path.join(REPLAYS_DIR, 'index.json');
+const MAX_REPLAYS_PER_USER = 5;
+const MAX_REPLAYS_TOTAL = 40;
+fs.mkdirSync(REPLAYS_DIR, { recursive: true });
+
+function isDevMonitorRank(rank?: string | null): boolean {
+  return rank === 'owner' || rank === 'developer' || rank === 'admin' || rank === 'co-admin';
+}
+
+async function authorizeDevToken(tok: string): Promise<boolean> {
+  if (!tok) return false;
+  const admin = await store.adminByTokenAsync(tok);
+  if (admin && (admin.isMaster || isDevMonitorRank(admin.rank))) return true;
+  const u = await store.userByTokenAsync(tok);
+  if (u && isDevMonitorRank(u.rank)) return true;
+  return false;
+}
+
+async function requireDevOrAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const qTok = typeof req.query.token === 'string' ? req.query.token : '';
+  const tok = getBearer(req) || qTok;
+  if (await authorizeDevToken(tok)) {
+    next();
+    return;
+  }
+  res.status(403).json({ error: 'Developer or Admin authorization required.' });
+}
+
+function loadReplaysIndex(): ServerReplayClipMeta[] {
+  try {
+    if (!fs.existsSync(REPLAYS_INDEX_PATH)) return [];
+    const raw = JSON.parse(fs.readFileSync(REPLAYS_INDEX_PATH, 'utf8'));
+    return Array.isArray(raw) ? raw : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveReplaysIndex(items: ServerReplayClipMeta[]) {
+  try {
+    fs.writeFileSync(REPLAYS_INDEX_PATH, JSON.stringify(items), 'utf8');
+  } catch {
+    // Ignore disk write failure
+  }
+}
+
+app.post(
+  '/api/replays/upload',
+  requireAuth,
+  express.raw({ type: ['video/*', 'application/octet-stream'], limit: '25mb' }),
+  async (req, res) => {
+    const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+    const buf = Buffer.isBuffer(req.body) ? req.body : null;
+    if (!buf || buf.length < 256) {
+      res.status(400).json({ error: 'Invalid or empty replay video.' });
+      return;
+    }
+
+    const isMp4 = bufferLooksLikeMp4(buf);
+    const format: 'mp4' | 'webm' = isMp4 ? 'mp4' : 'webm';
+    const mimeType = isMp4 ? 'video/mp4' : 'video/webm';
+    const id = `rpl_${Date.now()}_${crypto.randomBytes(5).toString('hex')}`;
+    const storedFile = `${id}.${format}`;
+    const filePath = path.join(REPLAYS_DIR, storedFile);
+
+    const mode = req.query.mode === 'multi' ? 'multi' : 'single';
+    const score = Math.max(0, Math.floor(Number(req.query.score) || 0));
+    const gold = Math.max(0, Math.floor(Number(req.query.gold) || 0));
+    const blue = Math.max(0, Math.floor(Number(req.query.blue) || 0));
+    const durationSec = Math.max(1, Math.min(3600, Math.floor(Number(req.query.durationSec) || 1)));
+    const rankNum = Number(req.query.rank);
+    const rank = Number.isFinite(rankNum) && rankNum > 0 ? Math.floor(rankNum) : undefined;
+    const won = req.query.won === '1' || req.query.won === 'true';
+    const label = typeof req.query.label === 'string' ? req.query.label.slice(0, 40) : undefined;
+    const safeUser = user.username.replace(/[^a-z0-9_-]/gi, '_') || 'player';
+    const fileName = `ball-run-${mode}-${safeUser}-${score}m.${format}`;
+
+    try {
+      await fs.promises.writeFile(filePath, buf);
+      let index = loadReplaysIndex();
+      // If replacing a just-uploaded webm clip with its upgraded mp4 version
+      const replaceId = typeof req.query.replaceId === 'string' ? req.query.replaceId : '';
+      if (replaceId) {
+        const oldIdx = index.findIndex(
+          c => c.id === replaceId && c.username.toLowerCase() === user.username.toLowerCase(),
+        );
+        if (oldIdx >= 0) {
+          const old = index[oldIdx];
+          fs.promises.unlink(path.join(REPLAYS_DIR, path.basename(old.storedFile))).catch(() => {});
+          index.splice(oldIdx, 1);
+        }
+      }
+
+      const meta: ServerReplayClipMeta = {
+        id,
+        username: user.username,
+        mode,
+        score,
+        gold,
+        blue,
+        rank,
+        won,
+        label,
+        durationSec,
+        format,
+        mimeType,
+        fileName,
+        storedFile,
+        sizeBytes: buf.length,
+        createdAt: Date.now(),
+      };
+      index.unshift(meta);
+
+      // Trim per-player cap
+      const userCount = new Map<string, number>();
+      const kept: ServerReplayClipMeta[] = [];
+      for (const item of index) {
+        const k = item.username.toLowerCase();
+        const c = userCount.get(k) || 0;
+        if (c >= MAX_REPLAYS_PER_USER || kept.length >= MAX_REPLAYS_TOTAL) {
+          fs.promises.unlink(path.join(REPLAYS_DIR, path.basename(item.storedFile))).catch(() => {});
+          continue;
+        }
+        userCount.set(k, c + 1);
+        kept.push(item);
+      }
+      saveReplaysIndex(kept);
+      res.json({ ok: true, id: meta.id, format: meta.format });
+    } catch (err) {
+      fs.promises.unlink(filePath).catch(() => {});
+      console.error('Replay upload failed:', err instanceof Error ? err.message : err);
+      res.status(500).json({ error: 'Failed to store replay clip.' });
+    }
+  },
+);
+
+app.get('/api/dev/replays', requireDevOrAdmin, (req, res) => {
+  const filterUser = typeof req.query.username === 'string' ? req.query.username.trim().toLowerCase() : '';
+  const all = loadReplaysIndex();
+  const counts: Record<string, number> = {};
+  for (const c of all) {
+    const k = c.username;
+    counts[k] = (counts[k] || 0) + 1;
+  }
+  const clips = filterUser ? all.filter(c => c.username.toLowerCase() === filterUser) : all;
+  res.json({
+    clips: clips.map(({ storedFile: _sf, ...rest }) => rest),
+    playerCounts: counts,
+    totalCount: all.length,
+  });
+});
+
+app.get('/api/dev/replays/file/:id', requireDevOrAdmin, (req, res) => {
+  const rawId = String(req.params.id || '');
+  if (!/^[a-zA-Z0-9_-]+$/.test(rawId)) {
+    res.status(400).json({ error: 'Invalid replay id.' });
+    return;
+  }
+  const meta = loadReplaysIndex().find(c => c.id === rawId);
+  if (!meta) {
+    res.status(404).json({ error: 'Replay not found.' });
+    return;
+  }
+  const filePath = path.join(REPLAYS_DIR, path.basename(meta.storedFile));
+  if (!fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Replay file missing.' });
+    return;
+  }
+  const stat = fs.statSync(filePath);
+  const total = stat.size;
+  const range = req.headers.range;
+  res.setHeader('Content-Type', meta.mimeType || 'video/mp4');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Disposition', `inline; filename="${meta.fileName.replace(/"/g, '')}"`);
+  res.setHeader('Cache-Control', 'private, max-age=300');
+
+  if (range) {
+    const match = /bytes=(\d*)-(\d*)/.exec(range);
+    const start = match && match[1] ? Number(match[1]) : 0;
+    const end = match && match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+    if (start >= total || start > end || start < 0) {
+      res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+      return;
+    }
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+    res.setHeader('Content-Length', String(end - start + 1));
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+    return;
+  }
+  res.setHeader('Content-Length', String(total));
+  fs.createReadStream(filePath).pipe(res);
+});
+
+app.delete('/api/dev/replays/:id', requireDevOrAdmin, (req, res) => {
+  const rawId = String(req.params.id || '');
+  if (!/^[a-zA-Z0-9_-]+$/.test(rawId)) {
+    res.status(400).json({ error: 'Invalid replay id.' });
+    return;
+  }
+  const all = loadReplaysIndex();
+  const idx = all.findIndex(c => c.id === rawId);
+  if (idx < 0) {
+    res.status(404).json({ error: 'Replay not found.' });
+    return;
+  }
+  const [removed] = all.splice(idx, 1);
+  saveReplaysIndex(all);
+  fs.promises.unlink(path.join(REPLAYS_DIR, path.basename(removed.storedFile))).catch(() => {});
+  res.json({ ok: true });
+});
+
 app.post('/api/score', requireAuth, (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
   const r = store.reportScore(user.username, req.body || {});
@@ -3366,6 +3599,156 @@ interface ServerMarketOffer extends MarketplaceOffer {
 const onlineUsers = new Map<string, string>();
 const socketSessionTokens = new Map<string, string>();
 const socketPlayerScreen = new Map<string, string>();
+const socketPlayerMeta = new Map<
+  string,
+  { screen: string; phase?: string; score?: number; gold?: number; blue?: number; updatedAt: number }
+>();
+const devMonitorSockets = new Set<string>();
+const devWatchMap = new Map<string, Set<string>>(); // targetSocketId -> Set<watcherSocketId>
+
+function isSocketDevMonitorAuthorized(sock: { id: string; isAdminSocket?: boolean; username?: string }): boolean {
+  if (sock.isAdminSocket) return true;
+  const uname = sock.username || onlineUsers.get(sock.id);
+  if (!uname) return false;
+  const u = store.userByUsername(uname);
+  return Boolean(u && isDevMonitorRank(u.rank));
+}
+
+function buildLivePlayersSnapshot() {
+  const seen = new Set<string>();
+  const out: Array<{
+    username: string;
+    skin: string;
+    level: number;
+    rank: string;
+    screen: string;
+    location: string;
+    status: 'playing' | 'lobby' | 'idle';
+    phase: string;
+    score: number;
+    gold: number;
+    blue: number;
+    canStreamCanvas: boolean;
+    watchedCount: number;
+  }> = [];
+
+  for (const s of io.sockets.sockets.values()) {
+    const uname = (s as typeof s & { username?: string }).username || onlineUsers.get(s.id);
+    if (!uname || isBotSocketId(s.id)) continue;
+    const key = uname.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const u = store.userByUsername(uname);
+    const meta = socketPlayerMeta.get(s.id);
+    const screen = socketPlayerScreen.get(s.id) || meta?.screen || 'menu';
+    const mt = marketTraders.get(s.id);
+    const mp = miniGamePlazaPlayers.get(s.id);
+    const mg = socketMiniGameTable.get(s.id);
+    const wp = worldPlayers.get(s.id);
+    let raceRoom = '';
+    for (const [rid, lobby] of raceLobbies.entries()) {
+      if (lobby.players.has(s.id)) {
+        raceRoom = rid;
+        break;
+      }
+    }
+
+    let location = 'Main Menu';
+    let status: 'playing' | 'lobby' | 'idle' = 'idle';
+    let canStreamCanvas = false;
+
+    if (screen === 'single') {
+      location = meta?.score ? `Singleplayer · ${Math.floor(meta.score)}m` : 'Singleplayer Run';
+      status = meta?.phase === 'playing' || meta?.phase === 'countdown' ? 'playing' : 'lobby';
+      canStreamCanvas = true;
+    } else if (screen === 'multi' || raceRoom) {
+      const label = raceRoom ? (raceRoom.startsWith('private-') ? 'Private Race' : raceRoom) : 'Race Lobby';
+      location = meta?.score && meta?.phase === 'playing' ? `${label} · ${Math.floor(meta.score)}m` : label;
+      status = meta?.phase === 'playing' || meta?.phase === 'countdown' ? 'playing' : 'lobby';
+      canStreamCanvas = true;
+    } else if (mg) {
+      const tbl = miniGameTables.get(mg.tableId);
+      location = tbl ? `${MINIGAME_DISPLAY[tbl.gameKind]} Table` : 'Mini-Game Table';
+      status = tbl && tbl.status !== 'open' ? 'playing' : 'lobby';
+    } else if (mp) {
+      location = `${MINIGAME_DISPLAY[mp.gameKind]} Plaza`;
+      status = 'lobby';
+    } else if (mt) {
+      location = `Market · ${MARKET_SECTOR_DISPLAY[mt.sectorId]}`;
+      status = 'lobby';
+    } else if (wp) {
+      location = `Open World · ${wp.roomId}`;
+      status = 'lobby';
+    } else if (biddingUsers.has(s.id)) {
+      location = 'Auction House';
+      status = 'lobby';
+    } else if (screen === 'editor') {
+      location = 'Level Editor';
+    } else if (screen === 'browser') {
+      location = 'Custom Levels';
+    } else if (screen === 'inventory') {
+      location = 'Inventory';
+    } else if (screen === 'admin') {
+      location = 'Admin Panel';
+    } else if (screen && screen !== 'menu') {
+      location = screen.charAt(0).toUpperCase() + screen.slice(1);
+    }
+
+    const watchers = devWatchMap.get(s.id)?.size || 0;
+    out.push({
+      username: uname,
+      skin: u?.skin || 'default',
+      level: u?.level || 1,
+      rank: u?.rank || 'player',
+      screen,
+      location,
+      status,
+      phase: meta?.phase || '',
+      score: Math.floor(meta?.score || 0),
+      gold: Math.floor(meta?.gold || 0),
+      blue: Math.floor(meta?.blue || 0),
+      canStreamCanvas,
+      watchedCount: watchers,
+    });
+  }
+  return out;
+}
+
+function broadcastDevPlayersList() {
+  if (devMonitorSockets.size === 0) return;
+  const list = buildLivePlayersSnapshot();
+  for (const sid of [...devMonitorSockets]) {
+    const s = io.sockets.sockets.get(sid);
+    if (!s) {
+      devMonitorSockets.delete(sid);
+      continue;
+    }
+    s.emit('dev:players_list', { players: list, ts: Date.now() });
+  }
+}
+
+setInterval(() => {
+  if (devMonitorSockets.size > 0) {
+    broadcastDevPlayersList();
+  }
+}, 2000);
+
+function detachDevWatcher(watcherSid: string, targetUsername?: string) {
+  const lowerTarget = targetUsername ? targetUsername.toLowerCase() : '';
+  for (const [targetSid, watchers] of [...devWatchMap.entries()]) {
+    if (!watchers.has(watcherSid)) continue;
+    if (lowerTarget) {
+      const tName = (onlineUsers.get(targetSid) || '').toLowerCase();
+      if (tName !== lowerTarget) continue;
+    }
+    watchers.delete(watcherSid);
+    if (watchers.size === 0) {
+      devWatchMap.delete(targetSid);
+      io.to(targetSid).emit('dev:watch_active', { active: false });
+    }
+  }
+}
 
 function isPlayerBusyInGame(socketId: string): boolean {
   const screen = socketPlayerScreen.get(socketId);
@@ -6124,6 +6507,80 @@ io.on('connection', socket => {
   socket.on('admin:leave_spectate', (payload: { offerId?: string }) => {
     const offerId = String(payload?.offerId || '');
     if (offerId) socket.leave(`spectate:${offerId}`);
+  });
+
+  // ===== DEVELOPER IN-GAME LIVE PLAYER MONITOR & CANVAS STREAM =====
+  socket.on('dev:players_subscribe', () => {
+    const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
+    if (!isSocketDevMonitorAuthorized(ext)) return;
+    devMonitorSockets.add(socket.id);
+    socket.emit('dev:players_list', { players: buildLivePlayersSnapshot(), ts: Date.now() });
+  });
+
+  socket.on('dev:players_unsubscribe', () => {
+    devMonitorSockets.delete(socket.id);
+  });
+
+  socket.on('dev:watch_start', (payload: { targetUsername?: string }) => {
+    const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
+    if (!isSocketDevMonitorAuthorized(ext)) return;
+    const targetUsername = String(payload?.targetUsername || '').trim();
+    if (!targetUsername) return;
+    detachDevWatcher(socket.id);
+    const targets = findSocketsByUsername(targetUsername);
+    for (const tSid of targets) {
+      let set = devWatchMap.get(tSid);
+      if (!set) {
+        set = new Set();
+        devWatchMap.set(tSid, set);
+      }
+      set.add(socket.id);
+      io.to(tSid).emit('dev:watch_active', { active: true });
+    }
+    broadcastDevPlayersList();
+  });
+
+  socket.on('dev:watch_stop', (payload?: { targetUsername?: string }) => {
+    detachDevWatcher(socket.id, payload?.targetUsername);
+    broadcastDevPlayersList();
+  });
+
+  socket.on('player:canvas_frame', (payload: { frame?: string; phase?: string; score?: number; gold?: number; blue?: number }) => {
+    const watchers = devWatchMap.get(socket.id);
+    if (!watchers || watchers.size === 0) return;
+    const frame = typeof payload?.frame === 'string' ? payload.frame : '';
+    if (!frame.startsWith('data:image/jpeg;base64,') || frame.length > 180_000) return;
+    const uname = (socket as typeof socket & { username?: string }).username || onlineUsers.get(socket.id);
+    if (!uname) return;
+    const score = Number.isFinite(Number(payload?.score)) ? Math.floor(Number(payload.score)) : undefined;
+    const gold = Number.isFinite(Number(payload?.gold)) ? Math.floor(Number(payload.gold)) : undefined;
+    const blue = Number.isFinite(Number(payload?.blue)) ? Math.floor(Number(payload.blue)) : undefined;
+    const phase = typeof payload?.phase === 'string' ? payload.phase.slice(0, 24) : undefined;
+    const prev = socketPlayerMeta.get(socket.id);
+    socketPlayerMeta.set(socket.id, {
+      screen: prev?.screen || socketPlayerScreen.get(socket.id) || 'single',
+      phase: phase ?? prev?.phase,
+      score: score ?? prev?.score,
+      gold: gold ?? prev?.gold,
+      blue: blue ?? prev?.blue,
+      updatedAt: Date.now(),
+    });
+    for (const wSid of [...watchers]) {
+      const ws = io.sockets.sockets.get(wSid);
+      if (!ws) {
+        watchers.delete(wSid);
+        continue;
+      }
+      ws.emit('dev:canvas_frame', {
+        username: uname,
+        frame,
+        phase: phase || '',
+        score: score ?? 0,
+        gold: gold ?? 0,
+        blue: blue ?? 0,
+        ts: Date.now(),
+      });
+    }
   });
 
   socket.on('admin:offer_chat', (payload: { offerId?: string; text?: string }) => {
@@ -8990,17 +9447,41 @@ io.on('connection', socket => {
     io.to('bidding').emit('bidding:state', r.state);
   });
 
-  socket.on('player:activity', (payload: { screen?: string }) => {
-    const screen = String(payload?.screen || '').trim().toLowerCase().slice(0, 32);
-    if (screen) socketPlayerScreen.set(socket.id, screen);
-    else socketPlayerScreen.delete(socket.id);
-  });
+  socket.on(
+    'player:activity',
+    (payload: { screen?: string; phase?: string; score?: number; gold?: number; blue?: number }) => {
+      const screen = String(payload?.screen || '').trim().toLowerCase().slice(0, 32);
+      if (screen) socketPlayerScreen.set(socket.id, screen);
+      else socketPlayerScreen.delete(socket.id);
+      const prev = socketPlayerMeta.get(socket.id);
+      socketPlayerMeta.set(socket.id, {
+        screen: screen || prev?.screen || 'menu',
+        phase: typeof payload?.phase === 'string' ? payload.phase.slice(0, 24) : prev?.phase,
+        score: Number.isFinite(Number(payload?.score)) ? Math.floor(Number(payload.score)) : prev?.score,
+        gold: Number.isFinite(Number(payload?.gold)) ? Math.floor(Number(payload.gold)) : prev?.gold,
+        blue: Number.isFinite(Number(payload?.blue)) ? Math.floor(Number(payload.blue)) : prev?.blue,
+        updatedAt: Date.now(),
+      });
+    },
+  );
 
   socket.on('disconnect', () => {
     const leavingUsername = onlineUsers.get(socket.id);
     onlineUsers.delete(socket.id);
     socketSessionTokens.delete(socket.id);
     socketPlayerScreen.delete(socket.id);
+    socketPlayerMeta.delete(socket.id);
+    devMonitorSockets.delete(socket.id);
+    detachDevWatcher(socket.id);
+    const watchersOfLeaving = devWatchMap.get(socket.id);
+    if (watchersOfLeaving) {
+      devWatchMap.delete(socket.id);
+      if (leavingUsername) {
+        for (const wSid of watchersOfLeaving) {
+          io.to(wSid).emit('dev:watch_ended', { username: leavingUsername });
+        }
+      }
+    }
     socketIps.delete(socket.id);
     if (biddingUsers.delete(socket.id)) {
       io.to('bidding').emit('bidding:state', store.getBiddingState(biddingUsers.size));

@@ -51,6 +51,7 @@ import { ReplayShareModal } from './ReplayShareModal';
 import {
   convertClipToMp4,
   startGameVideoRecorder,
+  uploadReplayToServer,
   type GameVideoRecorder,
   type RecordedReplay,
   type ReplayEndStats,
@@ -301,12 +302,87 @@ export function GameCanvas({
   const [recordedReplay, setRecordedReplay] = useState<RecordedReplay | null>(null);
   const [showReplayModal, setShowReplayModal] = useState(false);
 
+  const [isDevWatched, setIsDevWatched] = useState(false);
+
   useEffect(() => {
     return () => {
       recorderRef.current?.cancel();
       recorderRef.current = null;
     };
   }, []);
+
+  // Live in-game telemetry for developer monitor dock (in-game stats only)
+  useEffect(() => {
+    if (!socket) return;
+    const sendMeta = () => {
+      const g = gRef.current;
+      socket.emit('player:activity', {
+        screen: mode,
+        phase: g.phase,
+        score: Math.floor(g.score || 0),
+        gold: Math.floor(g.gold || 0),
+        blue: Math.floor(g.blue || 0),
+      });
+    };
+    sendMeta();
+    const id = window.setInterval(sendMeta, 2000);
+    return () => window.clearInterval(id);
+  }, [socket, mode, phase]);
+
+  // Respond to authorized staff Watch Stream: streams ONLY this game <canvas>, never the computer screen
+  useEffect(() => {
+    if (!socket) return;
+    let streamTimer = 0;
+    const offCanvas = document.createElement('canvas');
+    offCanvas.width = 480;
+    offCanvas.height = 270;
+    const offCtx = offCanvas.getContext('2d');
+
+    const stopStreaming = () => {
+      if (streamTimer) {
+        window.clearInterval(streamTimer);
+        streamTimer = 0;
+      }
+      setIsDevWatched(false);
+    };
+
+    const onWatchActive = (d: { active?: boolean }) => {
+      if (!d?.active) {
+        stopStreaming();
+        return;
+      }
+      setIsDevWatched(true);
+      if (streamTimer) return;
+      const sendFrame = () => {
+        const cv = canvasRef.current;
+        if (!cv || !offCtx || cv.width <= 0 || cv.height <= 0) return;
+        try {
+          offCtx.fillStyle = '#090d1f';
+          offCtx.fillRect(0, 0, offCanvas.width, offCanvas.height);
+          offCtx.drawImage(cv, 0, 0, cv.width, cv.height, 0, 0, offCanvas.width, offCanvas.height);
+          const frame = offCanvas.toDataURL('image/jpeg', 0.52);
+          const g = gRef.current;
+          socket.emit('player:canvas_frame', {
+            frame,
+            phase: g.phase,
+            score: Math.floor(g.score || 0),
+            gold: Math.floor(g.gold || 0),
+            blue: Math.floor(g.blue || 0),
+          });
+        } catch {
+          // Ignore transient canvas capture error
+        }
+      };
+      sendFrame();
+      streamTimer = window.setInterval(sendFrame, 340);
+    };
+
+    socket.on('dev:watch_active', onWatchActive);
+    return () => {
+      socket.off('dev:watch_active', onWatchActive);
+      stopStreaming();
+    };
+  }, [socket]);
 
   const startAutoRecording = useCallback(() => {
     if (!autoRecordEnabledRef.current || autoRecordDisabledByUserRef.current) return;
@@ -357,6 +433,19 @@ export function GameCanvas({
     });
     setMp4ConvertError('');
 
+    // Sync replay clip to server in background so staff/developer replay galleries stay up to date
+    const uploadedIdPromise = token
+      ? uploadReplayToServer(
+          {
+            blob: readyClip.blob,
+            stats: readyClip.stats,
+            durationSec: readyClip.durationSec,
+            format: readyClip.format,
+          },
+          token,
+        )
+      : Promise.resolve(null);
+
     // If browser recorded WebM (e.g. Firefox), auto-upgrade to universal H.264 MP4 in the background
     if (readyClip.format === 'webm' && token) {
       setConvertingMp4(true);
@@ -377,6 +466,17 @@ export function GameCanvas({
               fileName: mp4Name,
             });
           }
+          const initialServerId = await uploadedIdPromise;
+          void uploadReplayToServer(
+            {
+              blob: mp4Blob,
+              stats: readyClip.stats,
+              durationSec: readyClip.durationSec,
+              format: 'mp4',
+            },
+            token,
+            initialServerId || undefined,
+          );
           setRecordedReplay(prev => {
             if (
               !prev ||
@@ -4323,6 +4423,13 @@ export function GameCanvas({
             </button>
           </div>
           </div>
+        </div>
+      )}
+
+      {isDevWatched && (
+        <div className="absolute bottom-2 left-2 z-20 px-2 py-0.5 rounded-full bg-cyan-950/85 border border-cyan-400/60 text-cyan-200 text-[10px] font-bold flex items-center gap-1.5 pointer-events-none">
+          <span className="w-1.5 h-1.5 rounded-full bg-cyan-300 animate-pulse" />
+          <span>Staff spectating game</span>
         </div>
       )}
 

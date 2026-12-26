@@ -228,6 +228,55 @@ export async function convertClipToMp4(inputBlob: Blob, token?: string): Promise
   return { blob: null, error: lastError };
 }
 
+/**
+ * Uploads a finished in-game replay clip to the server so staff/developer
+ * galleries can review it (bounded per-player cap enforced server-side).
+ */
+export async function uploadReplayToServer(
+  clip: {
+    blob: Blob;
+    stats: ReplayEndStats;
+    durationSec: number;
+    format: 'mp4' | 'webm';
+  },
+  token?: string,
+  replaceId?: string,
+): Promise<string | null> {
+  if (!token || clip.blob.size < 256 || clip.blob.size > 24 * 1024 * 1024) return null;
+  const params = new URLSearchParams({
+    mode: clip.stats.mode,
+    score: String(Math.max(0, Math.floor(clip.stats.score || 0))),
+    gold: String(Math.max(0, Math.floor(clip.stats.gold || 0))),
+    blue: String(Math.max(0, Math.floor(clip.stats.blue || 0))),
+    durationSec: String(Math.max(1, Math.floor(clip.durationSec || 1))),
+    won: clip.stats.won ? '1' : '0',
+  });
+  if (clip.stats.rank) params.set('rank', String(clip.stats.rank));
+  if (clip.stats.label) params.set('label', clip.stats.label);
+  if (replaceId) params.set('replaceId', replaceId);
+
+  const ctrl = new AbortController();
+  const tid = window.setTimeout(() => ctrl.abort(), 35_000);
+  try {
+    const res = await fetch(resolveServerUrl(`/api/replays/upload?${params.toString()}`), {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': clip.format === 'mp4' ? 'video/mp4' : 'video/webm',
+      },
+      body: clip.blob,
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return null;
+    const j = (await res.json()) as { id?: string };
+    return j?.id || null;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(tid);
+  }
+}
+
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
   x: number,

@@ -7,6 +7,7 @@ import { BiddingRoomView } from './components/BiddingRoomView';
 import { SkinThumb } from './components/CharacterPreview';
 import { DailyLuckySpinModal } from './components/DailyLuckySpinModal';
 import { DailyQuestsModal } from './components/DailyQuestsModal';
+import { DevLiveMonitorDock } from './components/DevLiveMonitorDock';
 import { FeatureModals } from './components/FeatureModals';
 import { FriendsModal } from './components/FriendsModal';
 import { GameCanvas } from './components/GameCanvas';
@@ -857,6 +858,7 @@ export default function App() {
     const activeAdminSession =
       adminSession && Date.now() - adminSession.lastActivity <= 10 * 60 * 1000 ? adminSession : null;
     return (
+      <>
       <AdminPanel
         playerToken={token}
         userRank={user?.rank}
@@ -874,6 +876,18 @@ export default function App() {
           setScreen(user ? 'menu' : 'auth');
         }}
       />
+      {(Boolean(adminSession) ||
+        user?.rank === 'owner' ||
+        user?.rank === 'developer' ||
+        user?.rank === 'admin' ||
+        user?.rank === 'co-admin') && (
+        <DevLiveMonitorDock
+          socket={socket}
+          authToken={adminSession?.token || token || ''}
+          currentUsername={user?.username}
+        />
+      )}
+      </>
     );
   }
 
@@ -909,6 +923,17 @@ export default function App() {
           onCustomLevelVerified={handleCustomLevelVerified}
           onExit={handleExitGameCanvas}
         />
+        {(Boolean(adminSession) ||
+          user?.rank === 'owner' ||
+          user?.rank === 'developer' ||
+          user?.rank === 'admin' ||
+          user?.rank === 'co-admin') && (
+          <DevLiveMonitorDock
+            socket={socket}
+            authToken={adminSession?.token || token || ''}
+            currentUsername={user?.username}
+          />
+        )}
         {toast && (
           <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-full bg-slate-950/95 border-2 border-amber-400 text-amber-300 font-display text-sm font-bold shadow-2xl">
             {toast}
@@ -1496,6 +1521,18 @@ export default function App() {
             Cancel
           </button>
         </div>
+      )}
+
+      {(Boolean(adminSession) ||
+        user?.rank === 'owner' ||
+        user?.rank === 'developer' ||
+        user?.rank === 'admin' ||
+        user?.rank === 'co-admin') && (
+        <DevLiveMonitorDock
+          socket={socket}
+          authToken={adminSession?.token || token || ''}
+          currentUsername={user?.username}
+        />
       )}
 
       {toast && (

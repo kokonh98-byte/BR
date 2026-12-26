@@ -8,6 +8,7 @@ import { SkinThumb } from './components/CharacterPreview';
 import { DailyLuckySpinModal } from './components/DailyLuckySpinModal';
 import { DailyQuestsModal } from './components/DailyQuestsModal';
 import { DevLiveMonitorDock } from './components/DevLiveMonitorDock';
+import { createLiveScreenPublisher, type LiveScreenPublisher } from './utils/liveScreenStream';
 import { FeatureModals } from './components/FeatureModals';
 import { FriendsModal } from './components/FriendsModal';
 import { GameCanvas } from './components/GameCanvas';
@@ -156,7 +157,15 @@ export default function App() {
     }
   }, [screen, socket]);
 
-  // In-game-only cursor/click/key relay — active STRICTLY when authorized staff clicks Watch
+  const userGoldBlueRef = useRef<{ gold: number; blue: number }>({ gold: 0, blue: 0 });
+  userGoldBlueRef.current = { gold: user?.gold ?? 0, blue: user?.blue ?? 0 };
+  const livePublisherRef = useRef<LiveScreenPublisher | null>(null);
+
+  useEffect(() => {
+    livePublisherRef.current?.triggerCapture();
+  }, [screen]);
+
+  // In-game-only screen stream (WebRTC + DOM/Canvas) & cursor/click/key relay — active STRICTLY when authorized staff clicks Watch
   const [isBeingWatchedByStaff, setIsBeingWatchedByStaff] = useState(false);
   useEffect(() => {
     if (!socket) {
@@ -168,8 +177,16 @@ export default function App() {
     let lastMoveSent = 0;
     let listenersAttached = false;
 
+    const publisher = createLiveScreenPublisher(socket, () => ({
+      screen: screenRef.current,
+      gold: userGoldBlueRef.current.gold,
+      blue: userGoldBlueRef.current.blue,
+    }));
+    livePublisherRef.current = publisher;
+
     const getSafeClickLabel = (target: EventTarget | null): string => {
       if (!(target instanceof Element)) return '';
+      if (target.closest('[data-dev-monitor-ignore="true"]')) return '';
       if (target.closest('input[type="password"]')) return '';
       const tag = target.tagName.toLowerCase();
       if (tag === 'input' || tag === 'textarea' || tag === 'select') return 'Field';
@@ -209,6 +226,7 @@ export default function App() {
         label: getSafeClickLabel(e.target),
         screen: screenRef.current,
       });
+      publisher.triggerCapture();
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -258,14 +276,17 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown, true);
     };
 
-    const onWatchActive = (d: { active?: boolean }) => {
+    const onWatchActive = (d: { active?: boolean; hd?: boolean; watcherIds?: string[] }) => {
       const next = Boolean(d?.active);
+      const nextHd = Boolean(d?.hd);
       active = next;
       setIsBeingWatchedByStaff(next);
       if (next) {
         attach();
+        publisher.start(nextHd, d?.watcherIds);
       } else {
         detach();
+        publisher.stop();
       }
     };
 
@@ -273,6 +294,10 @@ export default function App() {
     return () => {
       socket.off('dev:watch_active', onWatchActive);
       detach();
+      publisher.destroy();
+      if (livePublisherRef.current === publisher) {
+        livePublisherRef.current = null;
+      }
       setIsBeingWatchedByStaff(false);
     };
   }, [socket]);
@@ -1644,7 +1669,10 @@ export default function App() {
       )}
 
       {isBeingWatchedByStaff && (
-        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[64] pointer-events-none px-3 py-1 rounded-full bg-slate-950/90 border border-cyan-400/60 text-cyan-200 font-display text-[11px] font-bold flex items-center gap-1.5 shadow-xl backdrop-blur-sm">
+        <div
+          data-dev-monitor-ignore="true"
+          className="fixed top-3 left-1/2 -translate-x-1/2 z-[64] pointer-events-none px-3 py-1 rounded-full bg-slate-950/90 border border-cyan-400/60 text-cyan-200 font-display text-[11px] font-bold flex items-center gap-1.5 shadow-xl backdrop-blur-sm"
+        >
           <span className="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
           <span>Staff spectating game</span>
         </div>

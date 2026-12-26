@@ -3657,17 +3657,15 @@ function buildLivePlayersSnapshot() {
 
     let location = 'Main Menu';
     let status: 'playing' | 'lobby' | 'idle' = 'idle';
-    let canStreamCanvas = false;
+    const canStreamCanvas = true;
 
     if (screen === 'single') {
       location = meta?.score ? `Singleplayer · ${Math.floor(meta.score)}m` : 'Singleplayer Run';
       status = meta?.phase === 'playing' || meta?.phase === 'countdown' ? 'playing' : 'lobby';
-      canStreamCanvas = true;
     } else if (screen === 'multi' || raceRoom) {
       const label = raceRoom ? (raceRoom.startsWith('private-') ? 'Private Race' : raceRoom) : 'Race Lobby';
       location = meta?.score && meta?.phase === 'playing' ? `${label} · ${Math.floor(meta.score)}m` : label;
       status = meta?.phase === 'playing' || meta?.phase === 'countdown' ? 'playing' : 'lobby';
-      canStreamCanvas = true;
     } else if (mg) {
       const tbl = miniGameTables.get(mg.tableId);
       location = tbl ? `${MINIGAME_DISPLAY[tbl.gameKind]} Table` : 'Mini-Game Table';
@@ -3720,7 +3718,7 @@ function buildLivePlayersSnapshot() {
 function emitWatchActiveState(targetSid: string) {
   const watchers = devWatchMap.get(targetSid);
   if (!watchers || watchers.size === 0) {
-    io.to(targetSid).emit('dev:watch_active', { active: false, hd: false });
+    io.to(targetSid).emit('dev:watch_active', { active: false, hd: false, watcherIds: [] });
     return;
   }
   let wantHd = false;
@@ -3730,7 +3728,11 @@ function emitWatchActiveState(targetSid: string) {
       break;
     }
   }
-  io.to(targetSid).emit('dev:watch_active', { active: true, hd: wantHd });
+  io.to(targetSid).emit('dev:watch_active', {
+    active: true,
+    hd: wantHd,
+    watcherIds: [...watchers.keys()],
+  });
 }
 
 function broadcastDevPlayersList() {
@@ -6681,7 +6683,7 @@ io.on('connection', socket => {
     const watchers = devWatchMap.get(socket.id);
     if (!watchers || watchers.size === 0) return;
     const frame = typeof payload?.frame === 'string' ? payload.frame : '';
-    if (!frame.startsWith('data:image/jpeg;base64,') || frame.length > 260_000) return;
+    if (!frame.startsWith('data:image/jpeg;base64,') || frame.length > 420_000) return;
     const uname = (socket as typeof socket & { username?: string }).username || onlineUsers.get(socket.id);
     if (!uname) return;
     const score = Number.isFinite(Number(payload?.score)) ? Math.floor(Number(payload.score)) : undefined;
@@ -6690,7 +6692,7 @@ io.on('connection', socket => {
     const phase = typeof payload?.phase === 'string' ? payload.phase.slice(0, 24) : undefined;
     const prev = socketPlayerMeta.get(socket.id);
     socketPlayerMeta.set(socket.id, {
-      screen: prev?.screen || socketPlayerScreen.get(socket.id) || 'single',
+      screen: prev?.screen || socketPlayerScreen.get(socket.id) || 'menu',
       phase: phase ?? prev?.phase,
       score: score ?? prev?.score,
       gold: gold ?? prev?.gold,
@@ -6713,6 +6715,77 @@ io.on('connection', socket => {
         ts: Date.now(),
       });
     }
+  });
+
+  // ===== STRICTLY STAFF-VERIFIED WEBRTC LIVE SCREEN SIGNALING =====
+  socket.on('dev:webrtc_request', async (payload?: { token?: string; targetUsername?: string }) => {
+    const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
+    let allowed = isSocketDevMonitorAuthorized(ext);
+    if (!allowed && payload?.token) {
+      allowed = await authorizeDevToken(String(payload.token));
+      if (allowed) ext.isAdminSocket = true;
+    }
+    if (!allowed) return;
+    const targetUsername = String(payload?.targetUsername || '').trim();
+    if (!targetUsername) return;
+    const targets = findSocketsByUsername(targetUsername);
+    for (const tSid of targets) {
+      const watchers = devWatchMap.get(tSid);
+      if (!watchers || !watchers.has(socket.id)) continue;
+      io.to(tSid).emit('player:webrtc_request', {
+        watcherSid: socket.id,
+        hd: Boolean(watchers.get(socket.id)),
+      });
+    }
+  });
+
+  socket.on('player:webrtc_offer', (payload?: { watcherSid?: string; sdp?: unknown }) => {
+    const watcherSid = String(payload?.watcherSid || '').trim();
+    if (!watcherSid || !payload?.sdp || typeof payload.sdp !== 'object') return;
+    const watchers = devWatchMap.get(socket.id);
+    if (!watchers || !watchers.has(watcherSid)) return;
+    const ws = io.sockets.sockets.get(watcherSid);
+    if (!ws) {
+      watchers.delete(watcherSid);
+      return;
+    }
+    const uname = (socket as typeof socket & { username?: string }).username || onlineUsers.get(socket.id);
+    if (!uname) return;
+    ws.emit('dev:webrtc_offer', {
+      username: uname,
+      fromSid: socket.id,
+      sdp: payload.sdp,
+    });
+  });
+
+  socket.on('dev:webrtc_answer', async (payload?: { token?: string; targetSid?: string; sdp?: unknown }) => {
+    const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
+    let allowed = isSocketDevMonitorAuthorized(ext);
+    if (!allowed && payload?.token) {
+      allowed = await authorizeDevToken(String(payload.token));
+      if (allowed) ext.isAdminSocket = true;
+    }
+    if (!allowed) return;
+    const targetSid = String(payload?.targetSid || '').trim();
+    if (!targetSid || !payload?.sdp || typeof payload.sdp !== 'object') return;
+    const watchers = devWatchMap.get(targetSid);
+    if (!watchers || !watchers.has(socket.id)) return;
+    io.to(targetSid).emit('player:webrtc_answer', {
+      watcherSid: socket.id,
+      sdp: payload.sdp,
+    });
+  });
+
+  socket.on('webrtc:ice', (payload?: { toSid?: string; candidate?: unknown }) => {
+    const toSid = String(payload?.toSid || '').trim();
+    if (!toSid || !payload?.candidate || typeof payload.candidate !== 'object') return;
+    const isWatcherToTarget = Boolean(devWatchMap.get(toSid)?.has(socket.id));
+    const isTargetToWatcher = Boolean(devWatchMap.get(socket.id)?.has(toSid));
+    if (!isWatcherToTarget && !isTargetToWatcher) return;
+    io.to(toSid).emit('webrtc:ice', {
+      fromSid: socket.id,
+      candidate: payload.candidate,
+    });
   });
 
   socket.on('admin:offer_chat', (payload: { offerId?: string; text?: string }) => {

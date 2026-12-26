@@ -15,6 +15,13 @@ import { SkinThumb } from './CharacterPreview';
 import { DevReplayGalleryModal } from './DevReplayGalleryModal';
 import { sound } from '../utils/sound';
 
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ],
+};
+
 export interface DevLivePlayer {
   username: string;
   skin: string;
@@ -104,6 +111,49 @@ function getStageGradient(screen: string): string {
   }
 }
 
+function LiveVideoSurface({
+  stream,
+  onReadyChange,
+}: {
+  stream: MediaStream | null;
+  onReadyChange: (ready: boolean) => void;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || !stream) {
+      onReadyChange(false);
+      return;
+    }
+    if (el.srcObject !== stream) {
+      el.srcObject = stream;
+    }
+    const handleReady = () => onReadyChange(el.readyState >= 2 && el.videoWidth > 0);
+    el.addEventListener('loadeddata', handleReady);
+    el.addEventListener('playing', handleReady);
+    el.addEventListener('emptied', () => onReadyChange(false));
+    void el.play().catch(() => {});
+    handleReady();
+    return () => {
+      el.removeEventListener('loadeddata', handleReady);
+      el.removeEventListener('playing', handleReady);
+      onReadyChange(false);
+    };
+  }, [stream, onReadyChange]);
+
+  if (!stream) return null;
+  return (
+    <video
+      ref={videoRef}
+      autoPlay
+      playsInline
+      muted
+      className="w-full h-full object-contain bg-black"
+    />
+  );
+}
+
 export function DevLiveMonitorDock({
   socket,
   authToken,
@@ -116,6 +166,8 @@ export function DevLiveMonitorDock({
   const [fullscreenUser, setFullscreenUser] = useState<string | null>(null);
   const [framesMap, setFramesMap] = useState<Record<string, CanvasFramePayload>>({});
   const [inputsMap, setInputsMap] = useState<Record<string, TrackedPlayerInput>>({});
+  const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
+  const [rtcReadyMap, setRtcReadyMap] = useState<Record<string, boolean>>({});
   const [galleryUser, setGalleryUser] = useState<string | null>(null);
   const [nowTs, setNowTs] = useState<number>(() => Date.now());
 
@@ -124,9 +176,46 @@ export function DevLiveMonitorDock({
   const watchingRef = useRef<string[]>([]);
   const fullscreenRef = useRef<string | null>(null);
   const seqRef = useRef<number>(1);
+  const peersRef = useRef<Map<string, { pc: RTCPeerConnection; targetSid: string }>>(new Map());
+  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+
   authTokenRef.current = authToken;
   watchingRef.current = watchingUsers;
   fullscreenRef.current = fullscreenUser;
+
+  const closePeerForUser = (userKey: string) => {
+    const entry = peersRef.current.get(userKey);
+    if (entry) {
+      try {
+        entry.pc.onicecandidate = null;
+        entry.pc.ontrack = null;
+        entry.pc.onconnectionstatechange = null;
+        entry.pc.close();
+      } catch {
+        // ignore close error
+      }
+      pendingIceRef.current.delete(entry.targetSid);
+      peersRef.current.delete(userKey);
+    }
+    setRemoteStreams(prev => {
+      if (!prev[userKey]) return prev;
+      const copy = { ...prev };
+      delete copy[userKey];
+      return copy;
+    });
+    setRtcReadyMap(prev => {
+      if (!prev[userKey]) return prev;
+      const copy = { ...prev };
+      delete copy[userKey];
+      return copy;
+    });
+  };
+
+  const closeAllPeers = () => {
+    for (const key of [...peersRef.current.keys()]) {
+      closePeerForUser(key);
+    }
+  };
 
   // Periodic tick while watching so cursor dots & click ripples expire cleanly
   useEffect(() => {
@@ -135,7 +224,7 @@ export function DevLiveMonitorDock({
     return () => window.clearInterval(id);
   }, [watchingUsers.length, fullscreenUser]);
 
-  // Stable staff-only socket subscription (passes auth token to prevent auth race conditions)
+  // Stable staff-only socket subscription (WebRTC signaling + JPEG frame relay + live input overlay)
   useEffect(() => {
     if (!socket) return;
 
@@ -173,6 +262,89 @@ export function DevLiveMonitorDock({
       if (!d?.username || !d?.frame) return;
       const key = d.username.toLowerCase();
       setFramesMap(prev => ({ ...prev, [key]: d }));
+    };
+
+    const onWebRtcOffer = async (d: {
+      username?: string;
+      fromSid?: string;
+      sdp?: RTCSessionDescriptionInit;
+    }) => {
+      if (!d?.username || !d?.fromSid || !d?.sdp) return;
+      const key = d.username.toLowerCase();
+      const targetSid = d.fromSid;
+
+      closePeerForUser(key);
+
+      let pc: RTCPeerConnection;
+      try {
+        pc = new RTCPeerConnection(RTC_CONFIG);
+      } catch {
+        return;
+      }
+      peersRef.current.set(key, { pc, targetSid });
+
+      pc.ontrack = ev => {
+        const stream = ev.streams?.[0] || new MediaStream([ev.track]);
+        setRemoteStreams(prev => ({ ...prev, [key]: stream }));
+      };
+
+      pc.onicecandidate = ev => {
+        if (ev.candidate) {
+          socket.emit('webrtc:ice', {
+            toSid: targetSid,
+            candidate: ev.candidate.toJSON(),
+          });
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+          if (peersRef.current.get(key)?.pc === pc) {
+            closePeerForUser(key);
+          }
+        }
+      };
+
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
+        const queued = pendingIceRef.current.get(targetSid) || [];
+        pendingIceRef.current.delete(targetSid);
+        for (const c of queued) {
+          await pc.addIceCandidate(new RTCIceCandidate(c)).catch(() => {});
+        }
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        socket.emit('dev:webrtc_answer', {
+          token: authTokenRef.current || undefined,
+          targetSid,
+          sdp: answer,
+        });
+      } catch {
+        closePeerForUser(key);
+      }
+    };
+
+    const onIce = async (d: { fromSid?: string; candidate?: RTCIceCandidateInit }) => {
+      const fromSid = String(d?.fromSid || '');
+      if (!fromSid || !d?.candidate) return;
+      let match: RTCPeerConnection | null = null;
+      for (const entry of peersRef.current.values()) {
+        if (entry.targetSid === fromSid) {
+          match = entry.pc;
+          break;
+        }
+      }
+      if (!match || !match.remoteDescription) {
+        const arr = pendingIceRef.current.get(fromSid) || [];
+        arr.push(d.candidate);
+        pendingIceRef.current.set(fromSid, arr.slice(-20));
+        return;
+      }
+      try {
+        await match.addIceCandidate(new RTCIceCandidate(d.candidate));
+      } catch {
+        // ignore stale ICE candidate
+      }
     };
 
     const onInput = (d: PlayerInputPayload) => {
@@ -230,6 +402,7 @@ export function DevLiveMonitorDock({
     const onEnded = (d: { username?: string }) => {
       if (!d?.username) return;
       const key = d.username.toLowerCase();
+      closePeerForUser(key);
       setFramesMap(prev => {
         if (!prev[key]) return prev;
         const copy = { ...prev };
@@ -248,15 +421,20 @@ export function DevLiveMonitorDock({
     socket.on('connect', onConnect);
     socket.on('dev:players_list', onList);
     socket.on('dev:canvas_frame', onFrame);
+    socket.on('dev:webrtc_offer', onWebRtcOffer);
+    socket.on('webrtc:ice', onIce);
     socket.on('dev:player_input', onInput);
     socket.on('dev:watch_ended', onEnded);
 
     return () => {
+      closeAllPeers();
       socket.emit('dev:watch_stop');
       socket.emit('dev:players_unsubscribe');
       socket.off('connect', onConnect);
       socket.off('dev:players_list', onList);
       socket.off('dev:canvas_frame', onFrame);
+      socket.off('dev:webrtc_offer', onWebRtcOffer);
+      socket.off('webrtc:ice', onIce);
       socket.off('dev:player_input', onInput);
       socket.off('dev:watch_ended', onEnded);
     };
@@ -277,7 +455,7 @@ export function DevLiveMonitorDock({
     return () => window.clearInterval(retryId);
   }, [socket, authToken, players.length]);
 
-  // Sync desired watch list + HD fullscreen target whenever selection changes
+  // Sync desired watch list + HD fullscreen target + prune stale WebRTC peers
   useEffect(() => {
     if (!socket) return;
     const targetSet = new Set<string>(watchingUsers.slice(0, 4));
@@ -285,11 +463,26 @@ export function DevLiveMonitorDock({
       targetSet.add(fullscreenUser);
     }
     const list = [...targetSet].slice(0, 4);
+    const activeKeys = new Set(list.map(u => u.toLowerCase()));
+    for (const key of [...peersRef.current.keys()]) {
+      if (!activeKeys.has(key)) {
+        closePeerForUser(key);
+      }
+    }
     socket.emit('dev:watch_set', {
       token: authTokenRef.current || undefined,
       usernames: list,
       hdUser: fullscreenUser || null,
     });
+    for (const uname of list) {
+      const k = uname.toLowerCase();
+      if (!peersRef.current.has(k)) {
+        socket.emit('dev:webrtc_request', {
+          token: authTokenRef.current || undefined,
+          targetUsername: uname,
+        });
+      }
+    }
   }, [socket, watchingUsers, fullscreenUser, authToken]);
 
   // Keyboard Escape closes Fullscreen Theater
@@ -329,8 +522,9 @@ export function DevLiveMonitorDock({
     const candidates = [...players]
       .sort(
         (a, b) =>
-          Number(b.canStreamCanvas) - Number(a.canStreamCanvas) ||
-          Number(b.status === 'playing') - Number(a.status === 'playing'),
+          Number(b.status === 'playing') - Number(a.status === 'playing') ||
+          Number(a.username.toLowerCase() === currentUsername?.toLowerCase()) -
+            Number(b.username.toLowerCase() === currentUsername?.toLowerCase()),
       )
       .slice(0, 4)
       .map(p => p.username);
@@ -368,6 +562,7 @@ export function DevLiveMonitorDock({
 
   const stopAllWatching = () => {
     sound.click();
+    closeAllPeers();
     setWatchingUsers([]);
     setGridOpen(false);
     setFullscreenUser(null);
@@ -387,7 +582,6 @@ export function DevLiveMonitorDock({
 
     return (
       <div className="pointer-events-none absolute inset-0 overflow-hidden z-20">
-        {/* Live click ripples */}
         {ripples.map(r => (
           <div
             key={r.id}
@@ -411,7 +605,6 @@ export function DevLiveMonitorDock({
           </div>
         ))}
 
-        {/* Live in-game cursor position */}
         {showCursor && (
           <div
             className="absolute -translate-x-1 -translate-y-1 transition-all duration-100 ease-linear"
@@ -428,7 +621,6 @@ export function DevLiveMonitorDock({
           </div>
         )}
 
-        {/* Recent click / key action pills */}
         {actions.length > 0 && (
           <div
             className={`absolute ${
@@ -458,69 +650,102 @@ export function DevLiveMonitorDock({
     const key = username.toLowerCase();
     const frame = framesMap[key];
     const meta = players.find(p => p.username.toLowerCase() === key) || null;
-    const isFreshFrame = frame && nowTs - frame.ts < 8000;
+    const remoteStream = remoteStreams[key] || null;
+    const rtcReady = Boolean(rtcReadyMap[key]);
+    const isFreshFrame = Boolean(frame && nowTs - frame.ts < 12000);
+    const hasLiveVisual = rtcReady || isFreshFrame;
 
-    if (isFreshFrame && frame) {
-      return (
-        <div className="relative w-full h-full bg-black overflow-hidden">
+    return (
+      <div className="relative w-full h-full bg-black overflow-hidden">
+        {/* Background animated stage shown only while connecting for the first frame */}
+        {!hasLiveVisual && (
+          <div
+            className={`absolute inset-0 bg-gradient-to-br ${getStageGradient(meta?.screen || 'menu')} flex flex-col items-center justify-center p-4 text-center`}
+          >
+            <div className="absolute inset-0 opacity-20 bg-[radial-gradient(circle_at_30%_25%,rgba(56,189,248,0.6),transparent_50%),radial-gradient(circle_at_75%_75%,rgba(250,204,21,0.45),transparent_55%)]" />
+            <div className="relative z-10 flex flex-col items-center gap-2">
+              <div className="animate-bounce" style={{ animationDuration: '2.6s' }}>
+                <SkinThumb skinId={meta?.skin || 'default'} size={isFullscreen ? 88 : 52} />
+              </div>
+              <div className={`font-display font-extrabold text-white ${isFullscreen ? 'text-2xl' : 'text-sm'}`}>
+                {username}
+              </div>
+              <div
+                className={`px-2.5 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/50 text-cyan-200 font-bold ${
+                  isFullscreen ? 'text-sm' : 'text-[10px]'
+                }`}
+              >
+                {meta?.location || 'Online'}
+              </div>
+              <div className={`${isFullscreen ? 'text-xs' : 'text-[10px]'} text-slate-300/90 max-w-xs flex items-center gap-1.5`}>
+                <span className="w-2 h-2 rounded-full bg-cyan-400 animate-ping" />
+                <span>Connecting live screen stream...</span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Fallback JPEG frame layer (instant across all screens, even behind strict NAT) */}
+        {isFreshFrame && frame && (
           <img
             src={frame.frame}
-            alt={`${username} live game`}
-            className="w-full h-full object-contain bg-black"
+            alt={`${username} live screen`}
+            className={`absolute inset-0 w-full h-full object-contain bg-black transition-opacity duration-200 ${
+              rtcReady ? 'opacity-0 pointer-events-none' : 'opacity-100'
+            }`}
           />
-          {renderInputOverlay(username, isFullscreen)}
+        )}
+
+        {/* Low-latency WebRTC video layer (takes priority automatically once ready) */}
+        {remoteStream && (
+          <div
+            className={`absolute inset-0 w-full h-full transition-opacity duration-200 ${
+              rtcReady ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            }`}
+          >
+            <LiveVideoSurface
+              stream={remoteStream}
+              onReadyChange={ready =>
+                setRtcReadyMap(prev => (prev[key] === ready ? prev : { ...prev, [key]: ready }))
+              }
+            />
+          </div>
+        )}
+
+        {/* Live in-game cursor, click ripples, and key/action pills */}
+        {renderInputOverlay(username, isFullscreen)}
+
+        {/* Bottom live telemetry bar */}
+        {(meta || frame) && (
           <div
             className={`absolute bottom-2 left-2 right-2 z-10 flex items-center justify-between gap-2 bg-black/70 backdrop-blur-sm rounded-lg px-2.5 py-1 ${
               isFullscreen ? 'text-xs sm:text-sm' : 'text-[10px]'
             } font-bold`}
           >
-            <span className="text-sky-300 font-num">{frame.score.toLocaleString()}m</span>
-            <span className="text-amber-300 font-num">🪙 {frame.gold.toLocaleString()}</span>
-            <span className="text-indigo-300 font-num">💎 {frame.blue.toLocaleString()}</span>
-            <span className="text-emerald-300 uppercase tracking-wide">{frame.phase || 'live'}</span>
+            <span className="text-sky-300 font-num">
+              {((frame?.score ?? meta?.score) || 0).toLocaleString()}m
+            </span>
+            <span className="text-amber-300 font-num">
+              🪙 {((frame?.gold ?? meta?.gold) || 0).toLocaleString()}
+            </span>
+            <span className="text-indigo-300 font-num">
+              💎 {((frame?.blue ?? meta?.blue) || 0).toLocaleString()}
+            </span>
+            <span
+              className={`uppercase tracking-wide font-extrabold ${
+                rtcReady ? 'text-emerald-300' : isFreshFrame ? 'text-rose-300' : 'text-cyan-300'
+              }`}
+            >
+              {rtcReady ? 'P2P LIVE' : isFreshFrame ? 'LIVE' : 'SYNC'}
+            </span>
           </div>
-        </div>
-      );
-    }
-
-    // Animated visual in-game stage card for non-canvas rooms (with live cursor/click overlay!)
-    return (
-      <div
-        className={`relative w-full h-full bg-gradient-to-br ${getStageGradient(meta?.screen || 'menu')} flex flex-col items-center justify-center p-4 text-center overflow-hidden`}
-      >
-        <div className="absolute inset-0 opacity-20 bg-[radial-gradient(circle_at_30%_25%,rgba(56,189,248,0.6),transparent_50%),radial-gradient(circle_at_75%_75%,rgba(250,204,21,0.45),transparent_55%)]" />
-        <div className="relative z-10 flex flex-col items-center gap-2">
-          <div className="animate-bounce" style={{ animationDuration: '2.6s' }}>
-            <SkinThumb skinId={meta?.skin || 'default'} size={isFullscreen ? 96 : 56} />
-          </div>
-          <div className={`font-display font-extrabold text-white ${isFullscreen ? 'text-2xl' : 'text-sm'}`}>
-            {username}
-          </div>
-          <div
-            className={`px-2.5 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/50 text-cyan-200 font-bold ${
-              isFullscreen ? 'text-sm' : 'text-[10px]'
-            }`}
-          >
-            {meta?.location || 'Offline'}
-          </div>
-          <div className={`flex items-center gap-3 text-slate-200 font-num font-bold ${isFullscreen ? 'text-sm' : 'text-[10px]'}`}>
-            {meta && meta.score > 0 && <span className="text-sky-300">{meta.score}m</span>}
-            {meta && <span className="text-amber-300">🪙 {meta.gold}</span>}
-            {meta && <span className="text-indigo-300">💎 {meta.blue}</span>}
-          </div>
-          <div className={`${isFullscreen ? 'text-xs' : 'text-[9px]'} text-slate-300/80 max-w-xs`}>
-            {meta?.canStreamCanvas
-              ? 'Connecting to live game canvas...'
-              : 'Live cursor & clicks active in menus. Video starts automatically inside runs.'}
-          </div>
-        </div>
-        {renderInputOverlay(username, isFullscreen)}
+        )}
       </div>
     );
   };
 
   return (
-    <>
+    <div data-dev-monitor-ignore="true">
       {/* FLOATING BOTTOM-LEFT STAFF QUICK-ACCESS BUTTON (CLEAR OF LEADERBOARD & GAME HUD) */}
       <button
         type="button"
@@ -580,7 +805,7 @@ export function DevLiveMonitorDock({
 
           <div className="px-3 py-1.5 bg-cyan-500/10 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
             <span className="text-[10px] font-bold text-cyan-200/90 uppercase tracking-wider">
-              In-Game Only · Staff Only
+              All Screens · Staff Only
             </span>
             <button
               type="button"
@@ -742,7 +967,11 @@ export function DevLiveMonitorDock({
                 {renderVisualTile(uname, false)}
                 <div className="absolute top-1.5 left-1.5 right-1.5 z-30 flex items-center justify-between gap-1 pointer-events-none">
                   <div className="px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-sm flex items-center gap-1.5 min-w-0">
-                    <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full animate-pulse shrink-0 ${
+                        rtcReadyMap[uname.toLowerCase()] ? 'bg-emerald-400' : 'bg-rose-500'
+                      }`}
+                    />
                     <span className="font-display text-[10px] font-extrabold text-white truncate">
                       {uname}
                     </span>
@@ -791,13 +1020,17 @@ export function DevLiveMonitorDock({
         >
           <div className="px-4 py-2.5 bg-slate-900 border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
-              <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
+              <span
+                className={`w-2.5 h-2.5 rounded-full animate-pulse shrink-0 ${
+                  rtcReadyMap[fullscreenUser.toLowerCase()] ? 'bg-emerald-400' : 'bg-rose-500'
+                }`}
+              />
               <span className="font-display text-base sm:text-lg font-extrabold text-white truncate">
                 {fullscreenUser}
               </span>
               <span className="px-2 py-0.5 rounded-md bg-cyan-500/20 border border-cyan-400/50 text-cyan-200 text-[11px] font-bold truncate">
                 {players.find(p => p.username.toLowerCase() === fullscreenUser.toLowerCase())?.location ||
-                  'Offline'}
+                  'Online'}
               </span>
             </div>
 
@@ -869,6 +1102,6 @@ export function DevLiveMonitorDock({
           onClose={() => setGalleryUser(null)}
         />
       )}
-    </>
+    </div>
   );
 }

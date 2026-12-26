@@ -329,79 +329,16 @@ export function GameCanvas({
     return () => window.clearInterval(id);
   }, [socket, mode, phase]);
 
-  // Respond to authorized live Watch Stream: streams ONLY this game <canvas>, never the computer screen
+  // Track active staff spectate state for the subtle on-screen indicator (capture handled globally by liveScreenStream)
   useEffect(() => {
     if (!socket) return;
-    let streamTimer = 0;
-    let currentHd = false;
-    const offCanvas = document.createElement('canvas');
-    offCanvas.width = 640;
-    offCanvas.height = 360;
-    const offCtx = offCanvas.getContext('2d');
-
-    const stopStreaming = () => {
-      if (streamTimer) {
-        window.clearInterval(streamTimer);
-        streamTimer = 0;
-      }
-      setIsDevWatched(false);
+    const onWatchActive = (d: { active?: boolean }) => {
+      setIsDevWatched(Boolean(d?.active));
     };
-
-    const startLoop = () => {
-      if (streamTimer) {
-        window.clearInterval(streamTimer);
-        streamTimer = 0;
-      }
-      offCanvas.width = currentHd ? 854 : 640;
-      offCanvas.height = currentHd ? 480 : 360;
-      const sendFrame = () => {
-        const cv = canvasRef.current;
-        if (!cv || !offCtx || cv.width <= 0 || cv.height <= 0) return;
-        try {
-          offCtx.fillStyle = '#090d1f';
-          offCtx.fillRect(0, 0, offCanvas.width, offCanvas.height);
-          const sw = cv.width;
-          const sh = cv.height;
-          const dw = offCanvas.width;
-          const dh = offCanvas.height;
-          const scale = Math.min(dw / sw, dh / sh);
-          const rw = Math.round(sw * scale);
-          const rh = Math.round(sh * scale);
-          offCtx.drawImage(cv, 0, 0, sw, sh, Math.round((dw - rw) / 2), Math.round((dh - rh) / 2), rw, rh);
-          const frame = offCanvas.toDataURL('image/jpeg', currentHd ? 0.66 : 0.56);
-          const g = gRef.current;
-          socket.emit('player:canvas_frame', {
-            frame,
-            phase: g.phase,
-            score: Math.floor(g.score || 0),
-            gold: Math.floor(g.gold || 0),
-            blue: Math.floor(g.blue || 0),
-          });
-        } catch {
-          // Ignore transient canvas capture error
-        }
-      };
-      sendFrame();
-      streamTimer = window.setInterval(sendFrame, currentHd ? 210 : 280);
-    };
-
-    const onWatchActive = (d: { active?: boolean; hd?: boolean }) => {
-      if (!d?.active) {
-        stopStreaming();
-        return;
-      }
-      const nextHd = Boolean(d?.hd);
-      setIsDevWatched(true);
-      if (!streamTimer || currentHd !== nextHd) {
-        currentHd = nextHd;
-        startLoop();
-      }
-    };
-
     socket.on('dev:watch_active', onWatchActive);
     return () => {
       socket.off('dev:watch_active', onWatchActive);
-      stopStreaming();
+      setIsDevWatched(false);
     };
   }, [socket]);
 
@@ -2656,6 +2593,7 @@ export function GameCanvas({
     <div className="relative w-screen h-dvh overflow-hidden select-none">
       <canvas
         ref={canvasRef}
+        data-game-canvas="true"
         onPointerDown={() => {
           if (phase === 'playing') triggerJump();
         }}

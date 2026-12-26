@@ -132,7 +132,7 @@ export function ReplayShareModal({ replay, onClose }: ReplayShareModalProps) {
               Gameplay Replay Ready!
             </h2>
             <p className="text-xs font-semibold text-slate-300">
-              {modeLabel} · {replay.stats.score}m · {replay.durationSec}s clip (with Intro &amp; Outro)
+              {modeLabel} · {replay.stats.score}m · {replay.durationSec}s · {(replay.blob.size / (1024 * 1024)).toFixed(1)} MB (saved only in RAM until you click Download)
             </p>
           </div>
         </div>

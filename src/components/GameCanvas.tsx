@@ -275,19 +275,9 @@ export function GameCanvas({
   // Gameplay Video Recorder state
   const recorderRef = useRef<GameVideoRecorder | null>(null);
   const [isRecordingVideo, setIsRecordingVideo] = useState(false);
-  const [recSeconds, setRecSeconds] = useState(0);
   const [finishingVideo, setFinishingVideo] = useState(false);
   const [recordedReplay, setRecordedReplay] = useState<RecordedReplay | null>(null);
   const [showReplayModal, setShowReplayModal] = useState(false);
-
-  useEffect(() => {
-    if (!isRecordingVideo) {
-      setRecSeconds(0);
-      return;
-    }
-    const id = window.setInterval(() => setRecSeconds(s => s + 1), 1000);
-    return () => window.clearInterval(id);
-  }, [isRecordingVideo]);
 
   useEffect(() => {
     return () => {
@@ -2580,9 +2570,7 @@ export function GameCanvas({
             >
               <span className={`w-2 h-2 rounded-full ${isRecordingVideo ? 'bg-white' : 'bg-rose-500'}`} />
               <span className="font-num">
-                {isRecordingVideo
-                  ? `STOP ${Math.floor(recSeconds / 60)}:${String(recSeconds % 60).padStart(2, '0')}`
-                  : 'REC'}
+                {isRecordingVideo ? <RecordingTimerLabel /> : 'REC'}
               </span>
             </button>
           )}
@@ -4360,4 +4348,13 @@ function drawCoin(ctx: CanvasRenderingContext2D, x: number, y: number, isBlue: b
   ctx.lineWidth = 2;
   ctx.stroke();
   ctx.restore();
+}
+
+function RecordingTimerLabel() {
+  const [sec, setSec] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => setSec(s => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  return <>{`STOP ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`}</>;
 }

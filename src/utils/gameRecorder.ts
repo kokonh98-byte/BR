@@ -27,12 +27,11 @@ export interface GameVideoRecorder {
 function pickSupportedMime(): { mimeType: string; ext: string } {
   if (typeof MediaRecorder === 'undefined') return { mimeType: '', ext: 'webm' };
   const candidates = [
-    { mimeType: 'video/webm;codecs=vp9,opus', ext: 'webm' },
-    { mimeType: 'video/webm;codecs=vp8,opus', ext: 'webm' },
-    { mimeType: 'video/webm;codecs=vp9', ext: 'webm' },
+    { mimeType: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4' },
+    { mimeType: 'video/mp4', ext: 'mp4' },
     { mimeType: 'video/webm;codecs=vp8', ext: 'webm' },
     { mimeType: 'video/webm', ext: 'webm' },
-    { mimeType: 'video/mp4', ext: 'mp4' },
+    { mimeType: 'video/webm;codecs=vp9', ext: 'webm' },
   ];
   for (const c of candidates) {
     if (MediaRecorder.isTypeSupported(c.mimeType)) return c;
@@ -227,27 +226,66 @@ export function startGameVideoRecorder(
     return null;
   }
 
-  const outW = 1280;
-  const outH = 720;
+  const isMobile = typeof window !== 'undefined' && (window.innerWidth < 768 || /Mobi|Android/i.test(navigator.userAgent));
+  const outW = isMobile ? 854 : 960;
+  const outH = isMobile ? 480 : 540;
+  const targetFps = 24;
+  const frameIntervalMs = Math.round(1000 / targetFps);
   const comp = document.createElement('canvas');
   comp.width = outW;
   comp.height = outH;
-  const ctx = comp.getContext('2d');
+  const ctx = comp.getContext('2d', { alpha: false });
   if (!ctx || typeof comp.captureStream !== 'function') return null;
+
+  // Logical 1280x720 scaling helper so intro/outro stay crisp at any output resolution
+  const uiScale = outW / 1280;
+  const drawScaledIntro = (p: number) => {
+    ctx.save();
+    ctx.scale(uiScale, uiScale);
+    drawIntroFrame(ctx, 1280, 720, p, opts.mode, opts.username);
+    ctx.restore();
+  };
+  const drawScaledOutro = (p: number, s: ReplayEndStats) => {
+    ctx.save();
+    ctx.scale(uiScale, uiScale);
+    drawOutroFrame(ctx, 1280, 720, p, s);
+    ctx.restore();
+  };
+
+  // Pre-render subtle watermark badge once instead of stroking/filling text every frame
+  const wm = document.createElement('canvas');
+  wm.width = 220;
+  wm.height = 32;
+  const wmCtx = wm.getContext('2d');
+  if (wmCtx) {
+    wmCtx.fillStyle = 'rgba(15,23,42,0.68)';
+    wmCtx.strokeStyle = 'rgba(255,255,255,0.28)';
+    wmCtx.lineWidth = 1.5;
+    drawRoundedRect(wmCtx, 1, 1, 218, 30, 15);
+    wmCtx.fill();
+    wmCtx.stroke();
+    wmCtx.fillStyle = '#fde047';
+    wmCtx.font = '800 12px system-ui, -apple-system, sans-serif';
+    wmCtx.textAlign = 'left';
+    wmCtx.textBaseline = 'middle';
+    const shortName = opts.username.length > 16 ? `${opts.username.slice(0, 15)}…` : opts.username;
+    wmCtx.fillText(`BALL RUN · ${shortName}`, 12, 16);
+  }
 
   const { mimeType, ext } = pickSupportedMime();
   let stream: MediaStream;
   try {
-    stream = comp.captureStream(30);
+    stream = comp.captureStream(targetFps);
   } catch {
     return null;
   }
 
   let recorder: MediaRecorder;
   try {
+    const bitrate = isMobile ? 1_100_000 : 1_450_000;
     recorder = mimeType
-      ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 3_200_000 })
-      : new MediaRecorder(stream);
+      ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: bitrate })
+      : new MediaRecorder(stream, { videoBitsPerSecond: bitrate });
   } catch {
     try {
       recorder = new MediaRecorder(stream);
@@ -263,89 +301,96 @@ export function startGameVideoRecorder(
 
   let stopped = false;
   let cancelled = false;
-  let rafId = 0;
+  let timerId = 0;
   let stage: 'intro' | 'live' | 'outro' = 'intro';
   const startedAt = performance.now();
   let outroStartedAt = 0;
   let outroStats: ReplayEndStats | null = null;
   let stopResolve: ((res: RecordedReplay | null) => void) | null = null;
+  let lastSw = 0;
+  let lastSh = 0;
+  let dx = 0;
+  let dy = 0;
+  let dw = outW;
+  let dh = outH;
+  let needsLetterbox = false;
 
-  const INTRO_MS = 1500;
-  const OUTRO_MS = 2300;
+  const INTRO_MS = 1400;
+  const OUTRO_MS = 2200;
 
-  const drawFrame = () => {
-    if (cancelled) return;
+  const tickFrame = () => {
+    if (cancelled || stopped) return;
     const now = performance.now();
 
     if (stage === 'intro') {
       const p = (now - startedAt) / INTRO_MS;
       if (p < 1) {
-        drawIntroFrame(ctx, outW, outH, p, opts.mode, opts.username);
+        drawScaledIntro(p);
       } else {
         stage = 'live';
       }
     }
 
     if (stage === 'live') {
-      ctx.fillStyle = '#090d1f';
-      ctx.fillRect(0, 0, outW, outH);
       const sw = sourceCanvas.width || outW;
       const sh = sourceCanvas.height || outH;
-      const srcAspect = sw / sh;
-      const dstAspect = outW / outH;
-      let dw = outW;
-      let dh = outH;
-      let dx = 0;
-      let dy = 0;
-      if (srcAspect > dstAspect) {
-        dh = outW / srcAspect;
-        dy = (outH - dh) / 2;
-      } else {
-        dw = outH * srcAspect;
-        dx = (outW - dw) / 2;
+      if (sw !== lastSw || sh !== lastSh) {
+        lastSw = sw;
+        lastSh = sh;
+        const srcAspect = sw / sh;
+        const dstAspect = outW / outH;
+        if (Math.abs(srcAspect - dstAspect) < 0.02) {
+          dx = 0;
+          dy = 0;
+          dw = outW;
+          dh = outH;
+          needsLetterbox = false;
+        } else if (srcAspect > dstAspect) {
+          dw = outW;
+          dh = Math.round(outW / srcAspect);
+          dx = 0;
+          dy = Math.round((outH - dh) / 2);
+          needsLetterbox = true;
+        } else {
+          dh = outH;
+          dw = Math.round(outH * srcAspect);
+          dx = Math.round((outW - dw) / 2);
+          dy = 0;
+          needsLetterbox = true;
+        }
+      }
+      if (needsLetterbox) {
+        ctx.fillStyle = '#090d1f';
+        ctx.fillRect(0, 0, outW, outH);
       }
       try {
         ctx.drawImage(sourceCanvas, 0, 0, sw, sh, dx, dy, dw, dh);
       } catch {
         // Ignore transient tainted canvas frame
       }
-
-      // Subtle watermark pill
-      ctx.save();
-      ctx.fillStyle = 'rgba(15,23,42,0.62)';
-      ctx.strokeStyle = 'rgba(255,255,255,0.28)';
-      ctx.lineWidth = 1.5;
-      drawRoundedRect(ctx, 18, outH - 52, 240, 34, 17);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#fde047';
-      ctx.font = '800 14px system-ui, -apple-system, sans-serif';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(`BALL RUN · ${opts.username}`, 32, outH - 35);
-      ctx.restore();
+      if (wmCtx) {
+        ctx.drawImage(wm, 14, outH - 44);
+      }
     }
 
     if (stage === 'outro' && outroStats) {
       const p = (now - outroStartedAt) / OUTRO_MS;
-      drawOutroFrame(ctx, outW, outH, Math.min(1, p), outroStats);
+      drawScaledOutro(Math.min(1, p), outroStats);
       if (p >= 1 && !stopped) {
         stopped = true;
+        window.clearInterval(timerId);
         try {
           recorder.stop();
         } catch {
           stopResolve?.(null);
           stopResolve = null;
         }
-        return;
       }
     }
-
-    rafId = requestAnimationFrame(drawFrame);
   };
 
   recorder.onstop = () => {
-    cancelAnimationFrame(rafId);
+    window.clearInterval(timerId);
     stream.getTracks().forEach(t => t.stop());
     if (cancelled || !chunks.length || !outroStats) {
       stopResolve?.(null);
@@ -363,9 +408,9 @@ export function startGameVideoRecorder(
   };
 
   // Paint initial intro frame before starting recorder so frame 0 is crisp
-  drawIntroFrame(ctx, outW, outH, 0.05, opts.mode, opts.username);
-  recorder.start(250);
-  rafId = requestAnimationFrame(drawFrame);
+  drawScaledIntro(0.05);
+  recorder.start(1500);
+  timerId = window.setInterval(tickFrame, frameIntervalMs);
 
   return {
     isRecording: () => !stopped && !cancelled,
@@ -383,7 +428,7 @@ export function startGameVideoRecorder(
     cancel: () => {
       cancelled = true;
       stopped = true;
-      cancelAnimationFrame(rafId);
+      window.clearInterval(timerId);
       try {
         if (recorder.state !== 'inactive') recorder.stop();
       } catch {

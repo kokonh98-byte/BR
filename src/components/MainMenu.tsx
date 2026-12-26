@@ -44,6 +44,7 @@ export type ActiveModal =
   | 'missions'
   | 'leaderboard'
   | 'report'
+  | 'career'
   | 'settings';
 
 interface MainMenuProps {
@@ -119,13 +120,15 @@ export function MainMenu({
     const prev = prevCurrencyRef.current;
     const nextFloaters: Array<{ id: number; kind: 'gold' | 'blue'; text: string }> = [];
     const nextPop = { gold: 0, blue: 0 };
-    if (user.gold > prev.gold) {
+    if (user.gold !== prev.gold) {
+      const diff = user.gold - prev.gold;
       nextPop.gold = Date.now();
-      nextFloaters.push({ id: floaterSeqRef.current++, kind: 'gold', text: `+${user.gold - prev.gold} 🪙` });
+      nextFloaters.push({ id: floaterSeqRef.current++, kind: 'gold', text: `${diff > 0 ? '+' : ''}${diff} 🪙` });
     }
-    if (user.blue > prev.blue) {
+    if (user.blue !== prev.blue) {
+      const diff = user.blue - prev.blue;
       nextPop.blue = Date.now();
-      nextFloaters.push({ id: floaterSeqRef.current++, kind: 'blue', text: `+${user.blue - prev.blue} 💎` });
+      nextFloaters.push({ id: floaterSeqRef.current++, kind: 'blue', text: `${diff > 0 ? '+' : ''}${diff} 💎` });
     }
     prev.gold = user.gold;
     prev.blue = user.blue;
@@ -180,6 +183,7 @@ export function MainMenu({
         animTime: tick,
         running: false,
         jumping: hopRef.current > 0,
+        customColors: user.customColors,
       });
 
       ctx.restore();
@@ -298,7 +302,9 @@ export function MainMenu({
               .map(f => (
                 <span
                   key={f.id}
-                  className="animate-hud-float absolute -bottom-5 left-1/2 -translate-x-1/2 font-num text-xs font-extrabold text-sky-300 whitespace-nowrap pointer-events-none drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)]"
+                  className={`animate-hud-float absolute -bottom-5 left-1/2 -translate-x-1/2 font-num text-xs font-extrabold whitespace-nowrap pointer-events-none drop-shadow-[0_2px_4px_rgba(0,0,0,0.9)] ${
+                    f.text.startsWith('-') ? 'text-rose-400' : 'text-sky-300'
+                  }`}
                 >
                   {f.text}
                 </span>
@@ -610,14 +616,24 @@ export function MainMenu({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() => { sound.click(); onOpenModal('profile'); }}
-                className="mt-2 w-full py-1.5 rounded-xl bg-slate-950/55 hover:bg-slate-950/80 border border-white/20 text-[11px] font-display font-bold text-white flex items-center justify-center gap-1.5 cursor-pointer transition"
-              >
-                <UserIcon className="w-3.5 h-3.5 text-amber-300" />
-                <span>Profile, Customize &amp; Password</span>
-              </button>
+              <div className="mt-2 grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => { sound.click(); onOpenModal('profile'); }}
+                  className="py-1.5 px-2 rounded-xl bg-slate-950/55 hover:bg-slate-950/80 border border-white/20 text-[11px] font-display font-bold text-white flex items-center justify-center gap-1 cursor-pointer transition"
+                >
+                  <UserIcon className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span className="truncate">Profile</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { sound.click(); onOpenModal('career'); }}
+                  className="py-1.5 px-2 rounded-xl bg-slate-950/55 hover:bg-slate-950/80 border border-sky-400/35 text-[11px] font-display font-bold text-sky-200 flex items-center justify-center gap-1 cursor-pointer transition"
+                >
+                  <span className="text-xs leading-none">📊</span>
+                  <span className="truncate">Career Stats</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

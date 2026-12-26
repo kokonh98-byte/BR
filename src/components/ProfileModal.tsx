@@ -22,7 +22,7 @@ import {
   subscribeCatalog,
   xpForNextLevel,
 } from '../data/catalog';
-import type { AvatarFrameId, CustomAvatarFrameDef, UserProfile } from '../types/game';
+import type { AvatarFrameId, CustomAvatarFrameDef, CustomSkinColors, UserProfile } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { CharacterPreview } from './CharacterPreview';
@@ -152,6 +152,12 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
   const [equippedTitle, setEquippedTitle] = useState<string>(user.equippedTitle || 'rookie');
   const [victoryAnim, setVictoryAnim] = useState<string>(user.victoryAnim || 'confetti_crown');
   const [previewVictoryId, setPreviewVictoryId] = useState<string | null>(null);
+  const [customColors, setCustomColors] = useState<CustomSkinColors>({
+    enabled: Boolean(user.customColors?.enabled),
+    primary: user.customColors?.primary || '#38bdf8',
+    secondary: user.customColors?.secondary || '#a855f7',
+    glow: user.customColors?.glow || '#22d3ee',
+  });
   const [savingCustom, setSavingCustom] = useState(false);
   const [customFeedback, setCustomFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -195,7 +201,7 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
       const res = await apiFetch<{ user: UserProfile }>('/api/profile/customize', {
         method: 'POST',
         token,
-        body: { bio, avatarFrame, favoritePet, equippedTitle, victoryAnim },
+        body: { bio, avatarFrame, favoritePet, equippedTitle, victoryAnim, customColors },
       });
       if (res.user) {
         onUserUpdate(res.user);
@@ -912,6 +918,117 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
                     />
                   </div>
                 )}
+              </div>
+
+              {/* CUSTOM SKIN COLOR GRADIENT PICKER */}
+              <div className="rounded-2xl bg-slate-950/60 border border-slate-800 p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-display font-bold text-cyan-300">
+                    <Palette className="w-4 h-4" />
+                    <span>Custom Runner Color Gradient</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      sound.click();
+                      setCustomColors(prev => ({ ...prev, enabled: !prev.enabled }));
+                    }}
+                    className={`px-3 py-1 rounded-full text-[11px] font-extrabold border cursor-pointer transition ${
+                      customColors.enabled
+                        ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                        : 'bg-slate-900 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    {customColors.enabled ? 'ENABLED ✓' : 'OFF (Default)'}
+                  </button>
+                </div>
+
+                <div className="flex flex-col sm:flex-row items-center gap-4">
+                  <div className="shrink-0 rounded-2xl bg-slate-900/90 border border-slate-700/80 p-2 flex flex-col items-center">
+                    <CharacterPreview
+                      skinId={user.skin}
+                      equipped={user.equipped}
+                      dogId={favoritePet !== 'none' ? favoritePet : user.dog?.equipped}
+                      width={120}
+                      height={128}
+                      scale={1.02}
+                      animated
+                      customColors={customColors}
+                    />
+                    <span className="text-[10px] font-bold text-slate-400 mt-1">Live Preview</span>
+                  </div>
+
+                  <div className="flex-1 w-full space-y-3">
+                    <div className="grid grid-cols-3 gap-2">
+                      <label className="flex flex-col gap-1 bg-slate-900/80 border border-slate-800 rounded-xl p-2 cursor-pointer">
+                        <span className="text-[10px] font-bold text-slate-400 uppercase">Top</span>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="color"
+                            value={customColors.primary}
+                            onChange={e => setCustomColors(p => ({ ...p, enabled: true, primary: e.target.value }))}
+                            className="w-7 h-7 rounded cursor-pointer bg-transparent border-0"
+                          />
+                          <span className="font-num text-[10px] text-white/80 uppercase">{customColors.primary}</span>
+                        </div>
+                      </label>
+                      <label className="flex flex-col gap-1 bg-slate-900/80 border border-slate-800 rounded-xl p-2 cursor-pointer">
+                        <span className="text-[10px] font-bold text-slate-400 uppercase">Bottom</span>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="color"
+                            value={customColors.secondary}
+                            onChange={e => setCustomColors(p => ({ ...p, enabled: true, secondary: e.target.value }))}
+                            className="w-7 h-7 rounded cursor-pointer bg-transparent border-0"
+                          />
+                          <span className="font-num text-[10px] text-white/80 uppercase">{customColors.secondary}</span>
+                        </div>
+                      </label>
+                      <label className="flex flex-col gap-1 bg-slate-900/80 border border-slate-800 rounded-xl p-2 cursor-pointer">
+                        <span className="text-[10px] font-bold text-slate-400 uppercase">Glow</span>
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="color"
+                            value={customColors.glow || '#22d3ee'}
+                            onChange={e => setCustomColors(p => ({ ...p, enabled: true, glow: e.target.value }))}
+                            className="w-7 h-7 rounded cursor-pointer bg-transparent border-0"
+                          />
+                          <span className="font-num text-[10px] text-white/80 uppercase">{customColors.glow || '#22d3ee'}</span>
+                        </div>
+                      </label>
+                    </div>
+
+                    <div>
+                      <div className="text-[10px] font-bold text-slate-400 uppercase mb-1.5">Quick Presets</div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {[
+                          { name: 'Cyber', p: '#22d3ee', s: '#a855f7', g: '#38bdf8' },
+                          { name: 'Sunset', p: '#fde047', s: '#f43f5e', g: '#fb923c' },
+                          { name: 'Toxic', p: '#bef264', s: '#059669', g: '#4ade80' },
+                          { name: 'Royal', p: '#fbbf24', s: '#4f46e5', g: '#facc15' },
+                          { name: 'Frost', p: '#f0f9ff', s: '#0284c7', g: '#7dd3fc' },
+                          { name: 'Void', p: '#e879f9', s: '#0f172a', g: '#c084fc' },
+                        ].map(pr => (
+                          <button
+                            key={pr.name}
+                            type="button"
+                            onClick={() => {
+                              sound.click();
+                              setCustomColors({ enabled: true, primary: pr.p, secondary: pr.s, glow: pr.g });
+                            }}
+                            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-white/15 text-[11px] font-bold text-white cursor-pointer"
+                          >
+                            <span
+                              className="w-3.5 h-3.5 rounded-full border border-white/40"
+                              style={{ background: `linear-gradient(135deg, ${pr.p}, ${pr.s})` }}
+                            />
+                            <span>{pr.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
 
               {/* SHORT BIO */}

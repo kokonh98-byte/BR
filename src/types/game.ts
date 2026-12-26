@@ -321,6 +321,13 @@ export function hasAnyCommandPermission(
   );
 }
 
+export interface CustomSkinColors {
+  enabled?: boolean;
+  primary: string;
+  secondary: string;
+  glow?: string;
+}
+
 export interface UserProfile {
   playerId?: number;
   username: string;
@@ -339,6 +346,7 @@ export interface UserProfile {
   favoritePet?: string;
   equippedTitle?: string;
   victoryAnim?: string;
+  customColors?: CustomSkinColors;
   muted?: boolean;
   mutedUntil?: number;
   gold: number;

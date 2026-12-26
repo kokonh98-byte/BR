@@ -5,12 +5,14 @@ import {
   MYSTERY_PACK_IMAGE_URL,
   POWERUP_INFO,
   applyCatalogState,
+  getEffectiveAvatarFrames,
   getEffectiveBgs,
   getEffectiveItems,
   getEffectiveMysteryPacks,
   getEffectiveSkins,
   getItemCount,
   getPackCategoryColor,
+  isUserFrameOwned,
   subscribeCatalog,
 } from '../data/catalog';
 import type {
@@ -38,12 +40,13 @@ interface ShopModalProps {
 
 type ShopMode = 'normal' | 'prem';
 type CurrencyFilter = 'all' | 'gold' | 'blue';
-type ShopTab = 'all' | 'pack' | 'skin' | OutfitCategory | 'bg' | 'powerup';
+type ShopTab = 'all' | 'pack' | 'skin' | 'frame' | OutfitCategory | 'bg' | 'powerup';
 
 const TABS: Array<{ id: ShopTab; label: string }> = [
   { id: 'all', label: 'All' },
   { id: 'pack', label: 'Mystery Packs' },
   { id: 'skin', label: 'Skins' },
+  { id: 'frame', label: 'Avatar Frames' },
   { id: 'head', label: 'Headwear' },
   { id: 'eyes', label: 'Eyes' },
   { id: 'mouth', label: 'Mouth' },
@@ -163,6 +166,28 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
     }
   }
 
+  async function buyOrEquipFrame(frameId: string, owned: boolean) {
+    try {
+      const res = owned
+        ? await apiFetch<{ user: UserProfile }>('/api/profile/customize', {
+            method: 'POST',
+            token,
+            body: { avatarFrame: frameId },
+          })
+        : await apiFetch<{ user: UserProfile }>('/api/frames/buy', {
+            method: 'POST',
+            token,
+            body: { frameId },
+          });
+      if (owned) sound.click();
+      else sound.buy();
+      onUserUpdate(res.user);
+      flash(owned ? 'Avatar Frame equipped!' : 'Avatar Frame unlocked & equipped!');
+    } catch (err) {
+      flash(err instanceof Error ? err.message : 'Unable to purchase frame');
+    }
+  }
+
   async function startStripeCheckout(item: PremShopItem) {
     if (checkoutBusy) return;
     setCheckoutBusy(true);
@@ -221,6 +246,7 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
   const effectiveItems = getEffectiveItems();
   const effectiveBgs = getEffectiveBgs();
   const effectivePacks = getEffectiveMysteryPacks(false);
+  const effectiveFrames = getEffectiveAvatarFrames();
 
   const showSection = (id: ShopTab) => tab === 'all' || tab === id;
   const isPrem = shopMode === 'prem';
@@ -228,7 +254,13 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
   const hasVisiblePacks = showSection('pack') && effectivePacks.some(p => {
     if (p.notForSale) return false;
     const eff = resolvePrice('pack', p.id, p.price, p.currency);
-    return eff.price > 0 && matchesCurrency(eff.currency);
+    return eff.price >= 0 && matchesCurrency(eff.currency);
+  });
+
+  const hasVisibleFrames = showSection('frame') && effectiveFrames.some(f => {
+    if (f.id === 'classic' || f.notForSale) return false;
+    const eff = resolvePrice('frame', f.id, f.price, f.currency);
+    return eff.price >= 0 && matchesCurrency(eff.currency);
   });
 
   const hasVisibleOutfit = (['head', 'eyes', 'mouth', 'neck', 'hands', 'shoes', 'wings'] as OutfitCategory[]).some(cat => {
@@ -243,17 +275,17 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
   const hasVisibleSkins = showSection('skin') && effectiveSkins.some(s => {
     if (s.notForSale) return false;
     const eff = resolvePrice('skin', s.id, s.price, s.currency);
-    return eff.price > 0 && matchesCurrency(eff.currency);
+    return eff.price >= 0 && matchesCurrency(eff.currency);
   });
 
   const hasVisibleBgs = showSection('bg') && effectiveBgs.some(bg => {
     if (bg.notForSale) return false;
     const eff = resolvePrice('bg', bg.id, bg.price, bg.currency);
-    return eff.price > 0 && matchesCurrency(eff.currency);
+    return eff.price >= 0 && matchesCurrency(eff.currency);
   });
 
   const hasVisiblePowerups = showSection('powerup') && matchesCurrency('gold');
-  const nothingVisible = !hasVisiblePacks && !hasVisibleOutfit && !hasVisibleSkins && !hasVisibleBgs && !hasVisiblePowerups;
+  const nothingVisible = !hasVisiblePacks && !hasVisibleFrames && !hasVisibleOutfit && !hasVisibleSkins && !hasVisibleBgs && !hasVisiblePowerups;
 
   return (
     <div
@@ -478,6 +510,95 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
                                   className="arcade-btn px-3.5 py-1.5 rounded-lg border-2 border-slate-950 bg-[#22c55e] hover:bg-emerald-400 text-white font-display text-sm font-bold cursor-pointer whitespace-nowrap"
                                 >
                                   Buy Pack
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+              {/* Avatar Frames */}
+              {showSection('frame') &&
+                (() => {
+                  const list = effectiveFrames.filter(f => {
+                    if (f.id === 'classic' || f.notForSale) return false;
+                    const eff = resolvePrice('frame', f.id, f.price, f.currency);
+                    return eff.price >= 0 && matchesCurrency(eff.currency);
+                  });
+                  if (list.length === 0) return null;
+                  return (
+                    <div>
+                      <h3 className="text-xs font-extrabold uppercase tracking-wider mb-1.5 px-1 text-cyan-300">
+                        Avatar Frames ({list.length})
+                      </h3>
+                      <div className="space-y-2">
+                        {list.map(frame => {
+                          const eff = resolvePrice('frame', frame.id, frame.price, frame.currency);
+                          const owned = isUserFrameOwned(user, frame.id);
+                          const equipped = user.avatarFrame === frame.id;
+                          const rarityMeta = getRarityMeta(frame.rarity || 'rare');
+                          return (
+                            <div
+                              key={frame.id}
+                              className={`flex items-center justify-between gap-3 bg-[#242c3b]/95 rounded-2xl p-2.5 border-2 shadow text-white ${rarityMeta.borderClass} ${rarityMeta.glowClass} ${rarityMeta.shineClass}`}
+                            >
+                              <div className="relative z-10 flex items-center gap-3 min-w-0">
+                                <div
+                                  className={`w-11 h-11 rounded-xl bg-slate-900 flex items-center justify-center shrink-0 overflow-hidden ${frame.ringClass || ''}`}
+                                  style={
+                                    !frame.ringClass
+                                      ? {
+                                          border: `3px solid ${frame.borderColor || '#38bdf8'}`,
+                                          boxShadow: frame.glowColor ? `0 0 12px ${frame.glowColor}` : undefined,
+                                        }
+                                      : undefined
+                                  }
+                                >
+                                  {frame.imageUrl ? (
+                                    <img src={frame.imageUrl} alt={frame.name} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                                  ) : (
+                                    <span className="font-display text-sm font-black text-white/90">🖼️</span>
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <div className="font-display text-base font-bold truncate flex items-center gap-1.5">
+                                    <span className="truncate">{frame.name}</span>
+                                    {frame.badgeText && (
+                                      <span className="px-1.5 py-0.5 rounded bg-slate-950/80 border border-cyan-400/50 text-[9px] font-black text-cyan-200 uppercase">
+                                        {frame.badgeText}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className={`text-[11px] font-bold ${rarityMeta.textClass}`}>
+                                    {rarityMeta.label} · {frame.desc || 'Custom Avatar Frame'}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                {!owned && (
+                                  <span
+                                    className={`flex items-center gap-1 font-num text-sm font-bold ${
+                                      eff.currency === 'blue' ? 'text-sky-300' : 'text-amber-300'
+                                    }`}
+                                  >
+                                    {eff.currency === 'blue' ? '💎' : '🪙'} {eff.price}
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => buyOrEquipFrame(frame.id, owned)}
+                                  className={`arcade-btn px-3.5 py-1.5 rounded-lg border-2 border-slate-950 font-display text-sm font-bold cursor-pointer whitespace-nowrap ${
+                                    equipped
+                                      ? 'bg-sky-500 text-white'
+                                      : owned
+                                        ? 'bg-slate-600 text-white'
+                                        : 'bg-[#22c55e] text-white'
+                                  }`}
+                                >
+                                  {equipped ? 'Equipped' : owned ? 'Equip' : 'Buy'}
                                 </button>
                               </div>
                             </div>
@@ -859,11 +980,25 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
                   </div>
                 </div>
               </div>
-              {stripeConfig && !stripeConfig.enabled && (
-                <span className="px-2.5 py-1 rounded-lg bg-rose-500/20 border border-rose-400 text-rose-200 text-xs font-bold">
-                  Checkout Paused
-                </span>
-              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    sound.tab();
+                    setShopMode('normal');
+                    setCurrencyFilter('blue');
+                    setTab('all');
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/60 text-sky-200 font-display text-xs font-bold cursor-pointer"
+                >
+                  💎 Browse Blue Coins Shop
+                </button>
+                {stripeConfig && !stripeConfig.enabled && (
+                  <span className="px-2.5 py-1 rounded-lg bg-rose-500/20 border border-rose-400 text-rose-200 text-xs font-bold">
+                    Checkout Paused
+                  </span>
+                )}
+              </div>
             </div>
 
             {activeSession && (

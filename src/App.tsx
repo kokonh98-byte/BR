@@ -12,6 +12,7 @@ import { FriendsModal } from './components/FriendsModal';
 import { GameCanvas } from './components/GameCanvas';
 import { GiveawayChallengeModal } from './components/GiveawayChallengeModal';
 import { GlobalLeaderboardModal } from './components/GlobalLeaderboardModal';
+import { CareerStatsModal } from './components/CareerStatsModal';
 import { InventoryScreen } from './components/InventoryScreen';
 import { LevelBrowser } from './components/LevelBrowser';
 import { LevelEditor } from './components/LevelEditor';
@@ -1238,6 +1239,13 @@ export default function App() {
         />
       )}
 
+      {activeModal === 'career' && (
+        <CareerStatsModal
+          user={user}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
       {activeModal &&
         activeModal !== 'profile' &&
         activeModal !== 'friends' &&
@@ -1245,7 +1253,8 @@ export default function App() {
         activeModal !== 'shop' &&
         activeModal !== 'leaderboard' &&
         activeModal !== 'missions' &&
-        activeModal !== 'luckySpin' && (
+        activeModal !== 'luckySpin' &&
+        activeModal !== 'career' && (
           <FeatureModals
             modal={activeModal}
             user={user}

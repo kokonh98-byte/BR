@@ -55,6 +55,7 @@ import {
   DEFAULT_MYSTERY_PACKS,
   DOGS,
   getCrewBoostMeta,
+  getEffectiveAvatarFrames,
   getEffectiveBgs,
   getEffectiveItems,
   getEffectiveMysteryPacks,
@@ -459,7 +460,7 @@ export function AdminPanel({
 
   // Studio: Catalog Filter
   const [catalogSearch, setCatalogSearch] = useState('');
-  const [catalogFilter, setCatalogFilter] = useState<'all' | 'skin' | 'bg' | OutfitCategory>('all');
+  const [catalogFilter, setCatalogFilter] = useState<'all' | 'skin' | 'bg' | 'frame' | OutfitCategory>('all');
 
   // IP Bans, Recent Registration Detail, Player Logs & Match Log Filters
   const [bannedIps, setBannedIps] = useState<IpBanEntry[]>([]);
@@ -1380,6 +1381,11 @@ export function AdminPanel({
 
   function handleLoadItemIntoEditor(kind: string, id: string) {
     const ov = stats?.customPrices[`${kind}:${id}`];
+    if (kind === 'frame') {
+      setTab('avatar-frames');
+      flash('Opened Avatar Frames studio to edit this frame.');
+      return;
+    }
     if (kind === 'skin') {
       const s = getEffectiveSkins().find(x => x.id === id);
       if (!s) return;
@@ -1800,6 +1806,16 @@ export function AdminPanel({
       color: b.skyBottom,
       notForSale: Boolean(b.notForSale),
     })),
+    ...getEffectiveAvatarFrames().map(f => ({
+      kind: 'frame',
+      id: f.id,
+      name: f.name,
+      price: f.price,
+      currency: f.currency,
+      rarity: (f.rarity || 'rare') as Rarity,
+      color: f.borderColor || '#38bdf8',
+      notForSale: Boolean(f.notForSale),
+    })),
     ...OUTFIT_CATEGORIES.flatMap(cat =>
       effectiveItems[cat].map(it => ({
         kind: cat,
@@ -1910,6 +1926,27 @@ export function AdminPanel({
           title={dog?.name || id}
         >
           🐕
+        </div>
+      );
+    }
+    if ((kind as string) === 'frame') {
+      const f = getEffectiveAvatarFrames().find(x => x.id === id);
+      return (
+        <div
+          style={{
+            width: size,
+            height: size,
+            borderColor: f?.borderColor || '#38bdf8',
+            boxShadow: f?.glowColor ? `0 0 10px ${f.glowColor}` : undefined,
+          }}
+          className={`rounded-lg bg-slate-800 border-2 flex items-center justify-center overflow-hidden shrink-0 ${f?.ringClass || ''}`}
+          title={f?.name || id}
+        >
+          {f?.imageUrl ? (
+            <img src={f.imageUrl} alt={f.name} className="w-full h-full object-cover" />
+          ) : (
+            <span className="text-xs">🖼️</span>
+          )}
         </div>
       );
     }
@@ -3755,12 +3792,13 @@ export function AdminPanel({
                   />
                   <select
                     value={catalogFilter}
-                    onChange={e => setCatalogFilter(e.target.value as 'all' | 'skin' | 'bg' | OutfitCategory)}
+                    onChange={e => setCatalogFilter(e.target.value as 'all' | 'skin' | 'bg' | 'frame' | OutfitCategory)}
                     className="px-3 py-1.5 rounded-lg bg-slate-950/80 border border-white/20 text-white uppercase"
                   >
                     <option value="all">ALL</option>
                     <option value="skin">SKINS</option>
                     <option value="bg">BACKGROUNDS</option>
+                    <option value="frame">AVATAR FRAMES</option>
                     {OUTFIT_CATEGORIES.map(c => (
                       <option key={c} value={c}>{c}</option>
                     ))}
@@ -3779,7 +3817,7 @@ export function AdminPanel({
                   )
                   .map(item => {
                     const key = `${item.kind}:${item.id}`;
-                    const protectedDefault = key === 'skin:stick_white' || key === 'bg:default';
+                    const protectedDefault = key === 'skin:stick_white' || key === 'bg:default' || key === 'frame:classic';
                     const ownedCount = stats?.ownershipCounts[key] || 0;
                     const ov = stats?.customPrices[key];
                     const effPrice = ov ? ov.price : item.price;
@@ -7744,7 +7782,7 @@ export function AdminPanel({
                 className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-sm"
               >
                 <option value="gold">Gold Coins (Coins Shop)</option>
-                <option value="blue">Blue Coins (Prem Shop)</option>
+                <option value="blue">Blue Coins (TC)</option>
               </select>
             </div>
             <div className="flex gap-2 pt-1">

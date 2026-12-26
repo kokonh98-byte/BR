@@ -165,6 +165,9 @@ interface StoredUser extends UserProfile {
   favoritePet?: string;
   equippedTitle?: string;
   victoryAnim?: string;
+  customColors?: { enabled?: boolean; primary: string; secondary: string; glow?: string };
+  lastSecondChanceRunId?: string;
+  lastSecondChanceAt?: number;
   loginHistory?: LoginHistoryEntry[];
   registeredIp?: string;
   lastIp?: string;
@@ -1950,6 +1953,7 @@ export function toPublicUser(u: StoredUser): UserProfile {
     favoritePet: u.favoritePet || 'none',
     equippedTitle: u.equippedTitle || 'rookie',
     victoryAnim: u.victoryAnim || 'confetti_crown',
+    ...(u.customColors ? { customColors: u.customColors } : {}),
     muted: u.muted,
     mutedUntil: u.mutedUntil || 0,
     gold: u.gold,
@@ -4162,7 +4166,14 @@ export const store = {
 
   updateProfileCustomization(
     username: string,
-    payload: { bio?: string; avatarFrame?: AvatarFrameId; favoritePet?: string; equippedTitle?: string; victoryAnim?: string },
+    payload: {
+      bio?: string;
+      avatarFrame?: AvatarFrameId;
+      favoritePet?: string;
+      equippedTitle?: string;
+      victoryAnim?: string;
+      customColors?: { enabled?: boolean; primary?: string; secondary?: string; glow?: string };
+    },
   ) {
     const ukey = (username || '').toLowerCase();
     const u = db.users[ukey];
@@ -4201,6 +4212,16 @@ export const store = {
     }
     if (typeof payload.victoryAnim === 'string' && payload.victoryAnim.trim()) {
       u.victoryAnim = payload.victoryAnim.trim().slice(0, 32);
+    }
+    if (payload.customColors && typeof payload.customColors === 'object') {
+      const safeHex = (v: unknown, fb: string) =>
+        typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v.trim()) ? v.trim() : fb;
+      u.customColors = {
+        enabled: Boolean(payload.customColors.enabled),
+        primary: safeHex(payload.customColors.primary, '#ffffff'),
+        secondary: safeHex(payload.customColors.secondary, '#38bdf8'),
+        glow: safeHex(payload.customColors.glow, '#38bdf8'),
+      };
     }
 
     save(true);
@@ -4320,13 +4341,23 @@ export const store = {
     return { user: toPublicUser(u) };
   },
 
-  useSecondChance(username: string) {
+  useSecondChance(username: string, runId?: string) {
     const u = db.users[username.toLowerCase()];
     if (!u) return { error: 'User not found' };
     ensureUserShape(u);
+    const now = Date.now();
+    const cleanRunId = runId ? String(runId).trim().slice(0, 80) : '';
+    if (cleanRunId && u.lastSecondChanceRunId === cleanRunId) {
+      return { error: 'Second Chance already used in this run' };
+    }
+    if (!cleanRunId && u.lastSecondChanceAt && now - u.lastSecondChanceAt < 12000) {
+      return { error: 'Second Chance is on cooldown — finish your current run first' };
+    }
     if (u.blue < 1) return { error: 'Need 1 Blue Coin for Second Chance' };
     u.blue -= 1;
-    save();
+    u.lastSecondChanceAt = now;
+    if (cleanRunId) u.lastSecondChanceRunId = cleanRunId;
+    save(true);
     return { user: toPublicUser(u) };
   },
 
@@ -4394,6 +4425,7 @@ export const store = {
     const unlockedAchievements = addXpAndCheckAchievements(u, gainedXp);
 
     db.stats.totalGames += 1;
+    u.lastSecondChanceRunId = undefined;
     save();
     return {
       user: toPublicUser(u),
@@ -8739,15 +8771,18 @@ export const store = {
     const frameId = String(frameIdRaw || '').trim().toLowerCase();
     const frame = getEffectiveAvatarFrames().find(f => f.id === frameId);
     if (!frame) return { error: 'Avatar frame not found' };
-    if (frame.notForSale && frame.id !== 'classic') return { error: 'This frame is not currently for sale' };
+    const priceOv = db.customPrices?.[`frame:${frame.id}`];
+    const nfs = (db.notForSaleIds || []).includes(`frame:${frame.id}`) || Boolean(frame.notForSale);
+    if (nfs && frame.id !== 'classic') return { error: 'This frame is not currently for sale' };
     if (isUserFrameOwned(u, frame.id)) {
       u.avatarFrame = frame.id;
       save(true);
       void syncSingleUserImmediate(ukey, u);
       return { success: true, alreadyOwned: true, user: toPublicUser(u), frame };
     }
-    const price = Math.max(0, Math.floor(Number(frame.price) || 0));
-    if (frame.currency === 'blue') {
+    const price = Math.max(0, Math.floor(Number(priceOv ? priceOv.price : frame.price) || 0));
+    const currency = priceOv ? priceOv.currency : frame.currency;
+    if (currency === 'blue') {
       if (u.blue < price) return { error: `Need ${price} Blue Coins (TC) to unlock ${frame.name}.` };
       u.blue -= price;
     } else {

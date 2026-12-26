@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Coins,
   Eye,
+  Film,
   Lock,
   MessageCircle,
   Minus,
@@ -15,6 +16,7 @@ import {
   RotateCcw,
   Send,
   Swords,
+  Target,
   Trophy,
   UserPlus,
   Users,
@@ -45,6 +47,13 @@ import { ItemVisualTile } from './ItemVisualTile';
 import { StaffRankBadge, copyPlayerIdToClipboard } from './RankBadge';
 import { getTitleBadgeDef } from '../data/titlesAndVictory';
 import { VictoryBurstBanner } from './ParticleEffects';
+import { ReplayShareModal } from './ReplayShareModal';
+import {
+  startGameVideoRecorder,
+  type GameVideoRecorder,
+  type RecordedReplay,
+  type ReplayEndStats,
+} from '../utils/gameRecorder';
 import {
   TRACK_BASE_PLAYER_X,
   TRACK_FIRST_SPAWN_X,
@@ -253,6 +262,107 @@ export function GameCanvas({
   const spectateTargetIdRef = useRef<string | null>(null);
   const [intermissionInfo, setIntermissionInfo] = useState<IntermissionInfo | null>(null);
   const [intermissionSec, setIntermissionSec] = useState(5);
+
+  // Single-use Second Chance lock per run
+  const runIdRef = useRef<string>(`run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const secondChanceBusyRef = useRef(false);
+  const [secondChanceBusy, setSecondChanceBusy] = useState(false);
+
+  // Live Daily Quest HUD widget state
+  const [showQuestHud, setShowQuestHud] = useState(false);
+  const [claimingQuestId, setClaimingQuestId] = useState<string | null>(null);
+
+  // Gameplay Video Recorder state
+  const recorderRef = useRef<GameVideoRecorder | null>(null);
+  const [isRecordingVideo, setIsRecordingVideo] = useState(false);
+  const [recSeconds, setRecSeconds] = useState(0);
+  const [finishingVideo, setFinishingVideo] = useState(false);
+  const [recordedReplay, setRecordedReplay] = useState<RecordedReplay | null>(null);
+  const [showReplayModal, setShowReplayModal] = useState(false);
+
+  useEffect(() => {
+    if (!isRecordingVideo) {
+      setRecSeconds(0);
+      return;
+    }
+    const id = window.setInterval(() => setRecSeconds(s => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [isRecordingVideo]);
+
+  useEffect(() => {
+    return () => {
+      recorderRef.current?.cancel();
+      recorderRef.current = null;
+    };
+  }, []);
+
+  const stopRecordingWithStats = useCallback(async (endStats: ReplayEndStats) => {
+    const rec = recorderRef.current;
+    if (!rec || !rec.isRecording()) return;
+    setIsRecordingVideo(false);
+    setFinishingVideo(true);
+    try {
+      const clip = await rec.stop(endStats);
+      recorderRef.current = null;
+      if (clip) {
+        setRecordedReplay(prev => {
+          if (prev?.url) URL.revokeObjectURL(prev.url);
+          return clip;
+        });
+      }
+    } finally {
+      setFinishingVideo(false);
+    }
+  }, []);
+
+  const toggleRecordingVideo = useCallback(() => {
+    if (recorderRef.current && recorderRef.current.isRecording()) {
+      const g = gRef.current;
+      void stopRecordingWithStats({
+        mode,
+        username: userRef.current.username,
+        score: Math.floor(g.score),
+        gold: g.gold,
+        blue: g.blue,
+        label: 'HIGHLIGHT CLIP',
+      });
+      return;
+    }
+    const cv = canvasRef.current;
+    if (!cv) return;
+    const rec = startGameVideoRecorder(cv, { mode, username: userRef.current.username });
+    if (!rec) return;
+    recorderRef.current = rec;
+    setRecordedReplay(prev => {
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+    setIsRecordingVideo(true);
+    sound.click();
+  }, [mode, stopRecordingWithStats]);
+
+  const handleClaimQuestInHud = useCallback(
+    async (questId: string) => {
+      if (!token || claimingQuestId) return;
+      setClaimingQuestId(questId);
+      try {
+        const res = await apiFetch<{ user: UserProfile }>('/api/quests/claim', {
+          method: 'POST',
+          token,
+          body: { questId },
+        });
+        if (res.user) {
+          onUserUpdateRef.current(res.user);
+          sound.buy();
+        }
+      } catch {
+        sound.crash();
+      } finally {
+        setClaimingQuestId(null);
+      }
+    },
+    [token, claimingQuestId],
+  );
   const [podiumSec, setPodiumSec] = useState(10);
   const intermissionTimerRef = useRef<number | null>(null);
   const podiumTimerRef = useRef<number | null>(null);
@@ -486,6 +596,9 @@ export function GameCanvas({
   const beginCountdown = useCallback(
     (seed: number) => {
       clearCountdownTimers();
+      runIdRef.current = `run-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      secondChanceBusyRef.current = false;
+      setSecondChanceBusy(false);
       resetRunState(seed, true);
       gRef.current.phase = 'countdown';
       setPhase('countdown');
@@ -772,6 +885,16 @@ export function GameCanvas({
 
       gRef.current.phase = 'podium';
       setPhase('podium');
+      const meStanding = res.standings.find(s => s.id === socket.id);
+      void stopRecordingWithStats({
+        mode: 'multi',
+        username: userRef.current.username,
+        score: meStanding?.score ?? Math.floor(gRef.current.score),
+        gold: gRef.current.gold + (meStanding?.prizeGold || 0),
+        blue: gRef.current.blue,
+        rank: meStanding?.rank,
+        won: res.winnerId === socket.id,
+      });
       if (res.winnerId === socket.id) sound.victory();
       else sound.roundEnd();
     };
@@ -1050,6 +1173,15 @@ export function GameCanvas({
     const finalScore = lvl.lengthMeters;
     const finalGold = g.gold + 25;
     const finalBlue = g.blue;
+    void stopRecordingWithStats({
+      mode,
+      username: userRef.current.username,
+      score: finalScore,
+      gold: finalGold,
+      blue: finalBlue,
+      won: true,
+      label: 'LEVEL COMPLETE!',
+    });
     const elapsedMs = g.runStartMs > 0 ? Math.max(1500, Math.round(performance.now() - g.runStartMs)) : Math.max(1500, Math.round((g.tick / 60) * 1000));
     let gainedXp = Math.max(25, Math.floor(finalScore * 0.4));
     let unlocked: string[] = [];
@@ -1191,6 +1323,15 @@ export function GameCanvas({
 
     g.phase = 'failed';
     setPhase('failed');
+    void stopRecordingWithStats({
+      mode: 'single',
+      username: userRef.current.username,
+      score: finalScore,
+      gold: finalGold,
+      blue: finalBlue,
+      won: false,
+      label: 'RUN COMPLETE!',
+    });
 
     if (raceSubmittedRef.current) return;
     raceSubmittedRef.current = true;
@@ -1241,16 +1382,20 @@ export function GameCanvas({
   handleLevelCompleteRef.current = handleLevelComplete;
 
   const handleSecondChance = useCallback(async () => {
-    if (userRef.current.blue < 1) return;
+    const g = gRef.current;
+    if (g.usedSecondChance || secondChanceBusyRef.current || userRef.current.blue < 1) return;
+    secondChanceBusyRef.current = true;
+    setSecondChanceBusy(true);
     try {
       const res = await apiFetch<{ user: UserProfile }>('/api/second-chance', {
         method: 'POST',
         token,
+        body: { runId: runIdRef.current },
       });
       onUserUpdate(res.user);
       sound.powerup();
-      const g = gRef.current;
       g.usedSecondChance = true;
+      setFailStats(p => ({ ...p, usedSecondChance: true }));
       g.py = 90;
       g.vy = 6;
       g.jumpsUsed = 1;
@@ -1259,7 +1404,11 @@ export function GameCanvas({
       g.phase = 'playing';
       setPhase('playing');
     } catch {
-      // Ignore
+      g.usedSecondChance = true;
+      setFailStats(p => ({ ...p, usedSecondChance: true }));
+    } finally {
+      secondChanceBusyRef.current = false;
+      setSecondChanceBusy(false);
     }
   }, [token, onUserUpdate]);
 
@@ -2125,6 +2274,7 @@ export function GameCanvas({
             magnetActive: g.active.magnet > 0,
             speedActive: g.active.speed > 0,
             dashActive: g.active.dash > 0,
+            customColors: userRef.current.customColors,
           });
         }
 
@@ -2411,25 +2561,50 @@ export function GameCanvas({
         </div>
       )}
 
-      {/* TOP-RIGHT HUD: Pause + Speed Bar */}
+      {/* TOP-RIGHT HUD: Pause + Record + Quests + Speed Bar */}
       <div className="absolute top-2.5 right-2.5 sm:top-3.5 sm:right-4 z-10 flex flex-col items-end gap-1.5">
-        {mode === 'single' && (
-          <button
-            onClick={() => {
-              if (phase === 'playing') {
-                gRef.current.phase = 'paused';
-                setPhase('paused');
-              } else if (phase === 'paused') {
-                gRef.current.lastFrameMs = performance.now();
-                gRef.current.phase = 'playing';
-                setPhase('playing');
-              }
-            }}
-            className="arcade-btn w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-slate-950/75 backdrop-blur-md border border-white/25 text-white flex items-center justify-center shadow-lg cursor-pointer"
-          >
-            {phase === 'paused' ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
-          </button>
-        )}
+        <div className="flex items-center gap-1.5">
+          {(phase === 'playing' || phase === 'countdown' || phase === 'spectating') && (
+            <button
+              type="button"
+              onClick={e => {
+                e.stopPropagation();
+                toggleRecordingVideo();
+              }}
+              title={isRecordingVideo ? 'Stop Recording Replay' : 'Record Gameplay Video (with Intro & Outro)'}
+              className={`arcade-btn h-8 sm:h-9 px-2.5 rounded-full backdrop-blur-md border text-[10px] sm:text-[11px] font-display font-extrabold flex items-center gap-1.5 shadow-lg cursor-pointer ${
+                isRecordingVideo
+                  ? 'bg-rose-600/90 border-rose-200 text-white animate-pulse'
+                  : 'bg-slate-950/75 hover:bg-slate-900 border-white/25 text-rose-300'
+              }`}
+            >
+              <span className={`w-2 h-2 rounded-full ${isRecordingVideo ? 'bg-white' : 'bg-rose-500'}`} />
+              <span className="font-num">
+                {isRecordingVideo
+                  ? `STOP ${Math.floor(recSeconds / 60)}:${String(recSeconds % 60).padStart(2, '0')}`
+                  : 'REC'}
+              </span>
+            </button>
+          )}
+
+          {mode === 'single' && (
+            <button
+              onClick={() => {
+                if (phase === 'playing') {
+                  gRef.current.phase = 'paused';
+                  setPhase('paused');
+                } else if (phase === 'paused') {
+                  gRef.current.lastFrameMs = performance.now();
+                  gRef.current.phase = 'playing';
+                  setPhase('playing');
+                }
+              }}
+              className="arcade-btn w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-slate-950/75 backdrop-blur-md border border-white/25 text-white flex items-center justify-center shadow-lg cursor-pointer"
+            >
+              {phase === 'paused' ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+            </button>
+          )}
+        </div>
 
         <div className="w-20 sm:w-28 bg-slate-950/75 backdrop-blur-md border border-white/15 rounded-xl p-1.5 shadow-lg">
           <div className="text-[9px] sm:text-[10px] font-bold text-slate-200 text-center leading-none mb-1 uppercase tracking-wider">
@@ -2442,6 +2617,108 @@ export function GameCanvas({
             />
           </div>
         </div>
+
+        {/* COLLAPSIBLE LIVE DAILY QUESTS HUD */}
+        {(phase === 'playing' || phase === 'countdown' || phase === 'paused' || phase === 'spectating') && (() => {
+          const quests = user.dailyQuests?.quests || [];
+          if (!quests.length) return null;
+          const claimableCount = quests.filter(q => q.progress >= q.target && !q.claimed).length;
+          const claimedCount = quests.filter(q => q.claimed).length;
+          return (
+            <div className="flex flex-col items-end gap-1 pointer-events-auto">
+              <button
+                type="button"
+                onClick={e => {
+                  e.stopPropagation();
+                  sound.click();
+                  setShowQuestHud(v => !v);
+                }}
+                className={`relative px-2.5 py-1 rounded-full backdrop-blur-md border text-[10px] font-display font-extrabold flex items-center gap-1 shadow-lg cursor-pointer ${
+                  claimableCount > 0
+                    ? 'bg-amber-500/85 border-amber-200 text-slate-950 animate-pulse'
+                    : 'bg-slate-950/75 border-white/20 text-amber-200 hover:bg-slate-900'
+                }`}
+              >
+                <Target className="w-3 h-3" />
+                <span className="font-num">
+                  Quests {claimedCount}/{quests.length}
+                </span>
+                {claimableCount > 0 && (
+                  <span className="px-1 rounded-full bg-emerald-600 text-white text-[8px] font-black">
+                    +{claimableCount}
+                  </span>
+                )}
+              </button>
+
+              {showQuestHud && (
+                <div
+                  onClick={e => e.stopPropagation()}
+                  className="w-56 sm:w-64 max-h-56 overflow-y-auto game-scroll rounded-2xl bg-slate-950/92 backdrop-blur-md border border-amber-400/40 p-2.5 shadow-2xl space-y-2 text-left"
+                >
+                  <div className="flex items-center justify-between text-[10px] font-display font-extrabold uppercase tracking-wide text-amber-300">
+                    <span>Daily Quests</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowQuestHud(false)}
+                      className="text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                  {quests.map(q => {
+                    const liveAdd =
+                      q.claimed || (phase !== 'playing' && phase !== 'paused')
+                        ? 0
+                        : q.metric === 'distance'
+                          ? hud.score
+                          : q.metric === 'coins'
+                            ? hud.gold
+                            : q.metric === 'boxjumps'
+                              ? hud.boxjumps
+                              : q.metric === 'powerups'
+                                ? gRef.current.powerupsUsed
+                                : 0;
+                    const displayProg = Math.min(q.target, q.progress + liveAdd);
+                    const pct = q.target > 0 ? Math.min(100, Math.round((displayProg / q.target) * 100)) : 0;
+                    const canClaim = q.progress >= q.target && !q.claimed;
+                    return (
+                      <div key={q.id} className="rounded-xl bg-slate-900/90 border border-white/10 p-2 space-y-1">
+                        <div className="flex items-start justify-between gap-1.5">
+                          <span className="text-[10px] font-bold text-white leading-tight">{q.title}</span>
+                          {q.claimed ? (
+                            <span className="text-[9px] font-black text-emerald-400 shrink-0">✓</span>
+                          ) : canClaim ? (
+                            <button
+                              type="button"
+                              disabled={claimingQuestId === q.id}
+                              onClick={() => void handleClaimQuestInHud(q.id)}
+                              className="px-1.5 py-0.5 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display text-[9px] font-black shrink-0 cursor-pointer disabled:opacity-60"
+                            >
+                              {claimingQuestId === q.id ? '...' : 'Claim'}
+                            </button>
+                          ) : (
+                            <span className="font-num text-[9px] text-slate-300 shrink-0">
+                              {displayProg}/{q.target}
+                            </span>
+                          )}
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                          <div
+                            className={`h-full transition-all ${q.claimed || canClaim ? 'bg-emerald-400' : 'bg-gradient-to-r from-sky-400 to-amber-400'}`}
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <div className="text-[9px] font-num font-bold text-amber-300">
+                          +{q.rewardGold}🪙 {q.rewardBlue ? `+${q.rewardBlue}💎` : ''}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* COUNTDOWN BANNER */}
@@ -3614,7 +3891,23 @@ export function GameCanvas({
                 <div className="font-display text-xs sm:text-sm font-bold text-sky-300">
                   Returning to lobby in <span className="font-num text-amber-300">{podiumSec}s</span>...
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {(finishingVideo || recordedReplay) && (
+                    <button
+                      type="button"
+                      disabled={finishingVideo}
+                      onClick={() => {
+                        if (recordedReplay) {
+                          sound.click();
+                          setShowReplayModal(true);
+                        }
+                      }}
+                      className="arcade-btn px-3.5 py-2 rounded-xl bg-gradient-to-b from-rose-500 to-pink-600 border-2 border-slate-950 text-white font-display text-xs sm:text-sm font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-70"
+                    >
+                      <Film className="w-4 h-4" />
+                      <span>{finishingVideo ? 'Finalizing Video...' : 'Watch & Share Replay'}</span>
+                    </button>
+                  )}
                   <button
                     onClick={() => {
                       if (podiumTimerRef.current) {
@@ -3727,11 +4020,28 @@ export function GameCanvas({
             {!failStats.usedSecondChance && !isRaceWinner && (
               <button
                 onClick={handleSecondChance}
-                disabled={user.blue < 1}
+                disabled={user.blue < 1 || secondChanceBusy}
                 className="arcade-btn px-4 py-2.5 rounded-xl bg-gradient-to-b from-white to-slate-200 border-[3px] border-slate-900 text-slate-900 font-display text-base font-bold flex items-center gap-2 shadow-lg cursor-pointer disabled:opacity-50"
               >
                 <span className="w-4 h-4 rounded-full bg-sky-500 border border-slate-900 inline-block" />
-                <span>Second Chance (1)</span>
+                <span>{secondChanceBusy ? 'Reviving...' : 'Second Chance (1)'}</span>
+              </button>
+            )}
+
+            {(finishingVideo || recordedReplay) && (
+              <button
+                type="button"
+                disabled={finishingVideo}
+                onClick={() => {
+                  if (recordedReplay) {
+                    sound.click();
+                    setShowReplayModal(true);
+                  }
+                }}
+                className="arcade-btn px-4 py-2.5 rounded-xl bg-gradient-to-b from-rose-500 to-pink-600 border-[3px] border-slate-900 text-white font-display text-base font-bold flex items-center gap-2 shadow-lg cursor-pointer disabled:opacity-70"
+              >
+                <Film className="w-4 h-4" />
+                <span>{finishingVideo ? 'Finalizing...' : 'Watch & Share'}</span>
               </button>
             )}
 
@@ -3814,6 +4124,23 @@ export function GameCanvas({
               </button>
             )}
 
+            {(finishingVideo || recordedReplay) && (
+              <button
+                type="button"
+                disabled={finishingVideo}
+                onClick={() => {
+                  if (recordedReplay) {
+                    sound.click();
+                    setShowReplayModal(true);
+                  }
+                }}
+                className="arcade-btn px-5 py-2.5 rounded-xl bg-gradient-to-b from-rose-500 to-pink-600 border-[3px] border-slate-900 text-white font-display text-base font-bold flex items-center gap-2 shadow-lg cursor-pointer disabled:opacity-70"
+              >
+                <Film className="w-4 h-4" />
+                <span>{finishingVideo ? 'Finalizing...' : 'Watch & Share'}</span>
+              </button>
+            )}
+
             <button
               onClick={onExit}
               className="arcade-btn px-6 py-2.5 rounded-xl bg-gradient-to-b from-amber-300 to-amber-500 border-[3px] border-slate-900 text-slate-950 font-display text-base font-bold shadow-lg cursor-pointer"
@@ -3823,6 +4150,13 @@ export function GameCanvas({
           </div>
           </div>
         </div>
+      )}
+
+      {showReplayModal && recordedReplay && (
+        <ReplayShareModal
+          replay={recordedReplay}
+          onClose={() => setShowReplayModal(false)}
+        />
       )}
     </div>
   );

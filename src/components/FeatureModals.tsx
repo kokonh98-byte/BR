@@ -19,7 +19,7 @@ import type { ActiveModal } from './MainMenu';
 import { useSpringClose } from '../hooks/useSpringClose';
 
 interface FeatureModalsProps {
-  modal: Exclude<ActiveModal, null | 'friends' | 'crews' | 'shop' | 'leaderboard' | 'missions' | 'profile' | 'luckySpin'>;
+  modal: Exclude<ActiveModal, null | 'friends' | 'crews' | 'shop' | 'leaderboard' | 'missions' | 'profile' | 'luckySpin' | 'career'>;
   user: UserProfile;
   token: string;
   onUserUpdate: (u: UserProfile) => void;

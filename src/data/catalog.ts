@@ -1449,7 +1449,20 @@ export function getEffectiveAvatarFrames(): CustomAvatarFrameDef[] {
       });
     }
   }
-  return [...map.values()];
+  const out: CustomAvatarFrameDef[] = [];
+  for (const f of map.values()) {
+    const key = `frame:${f.id}`;
+    if (f.id !== 'classic' && runtimeDisabledIds.has(key)) continue;
+    const priceOv = runtimeCustomPrices[key];
+    const nfs = runtimeNotForSaleIds.has(key) || Boolean(f.notForSale);
+    out.push({
+      ...f,
+      price: priceOv ? priceOv.price : f.price,
+      currency: priceOv ? priceOv.currency : f.currency,
+      notForSale: nfs,
+    });
+  }
+  return out;
 }
 
 export function getCatalogAvatarFrame(frameId?: string | null): CustomAvatarFrameDef {

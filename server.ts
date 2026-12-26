@@ -1174,6 +1174,7 @@ app.post('/api/profile/customize', requireAuth, (req, res) => {
     favoritePet: typeof req.body?.favoritePet === 'string' ? req.body.favoritePet : undefined,
     equippedTitle: typeof req.body?.equippedTitle === 'string' ? req.body.equippedTitle : undefined,
     victoryAnim: typeof req.body?.victoryAnim === 'string' ? req.body.victoryAnim : undefined,
+    customColors: req.body?.customColors && typeof req.body.customColors === 'object' ? req.body.customColors : undefined,
   });
   if ('error' in r) {
     res.status(400).json(r);
@@ -1696,11 +1697,13 @@ app.get('/api/bidding', (_req, res) => {
 
 app.post('/api/second-chance', requireAuth, (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
-  const r = store.useSecondChance(user.username);
+  const runId = typeof req.body?.runId === 'string' ? req.body.runId.slice(0, 80) : undefined;
+  const r = store.useSecondChance(user.username, runId);
   if ('error' in r) {
     res.status(400).json(r);
     return;
   }
+  pushUpdatedUserToSockets(user.username, r.user);
   res.json(r);
 });
 

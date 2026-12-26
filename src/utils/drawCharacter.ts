@@ -1,5 +1,5 @@
 import { DOGS, getItemDef, getItemOffset, getSkinDef } from '../data/catalog';
-import type { EquippedOutfit, OutfitCategory } from '../types/game';
+import type { CustomSkinColors, EquippedOutfit, OutfitCategory } from '../types/game';
 
 const skinImageCache = new Map<string, HTMLImageElement>();
 
@@ -55,6 +55,7 @@ export interface DrawRunnerOptions {
   bartenderSuit?: boolean;
   bartenderBusy?: boolean;
   overrideItem?: OverrideItemPreview;
+  customColors?: CustomSkinColors;
 }
 
 function resolveSlot(
@@ -277,7 +278,16 @@ export function drawRunnerCharacter(
     ctx.restore();
   }
 
-  const bodyColor = '#ffffff';
+  const cc = opts.customColors;
+  const hasCustomGrad = Boolean(cc?.enabled && cc.primary && cc.secondary);
+  let bodyColor: string | CanvasGradient = '#ffffff';
+  if (hasCustomGrad && cc) {
+    const grad = ctx.createLinearGradient(0, isSliding ? -40 : -96, 0, isSliding ? -2 : -2);
+    grad.addColorStop(0, cc.primary);
+    grad.addColorStop(1, cc.secondary);
+    bodyColor = grad;
+  }
+  const bodyGlow = cc?.enabled && cc.glow ? cc.glow : '';
 
   if (isSliding) {
     // Low streamlined parkour slide pose (~28px tall clearance)
@@ -339,6 +349,11 @@ export function drawRunnerCharacter(
     drawNeckAccessory(ctx, -14, -19, opts.equipped.neck, opts.overrideItem);
 
     // Low head tucked safely under 28px clearance
+    if (bodyGlow) {
+      ctx.save();
+      ctx.shadowColor = bodyGlow;
+      ctx.shadowBlur = 12;
+    }
     ctx.fillStyle = bodyColor;
     ctx.strokeStyle = '#0f172a';
     ctx.lineWidth = 2.6;
@@ -346,6 +361,7 @@ export function drawRunnerCharacter(
     ctx.arc(-18, -24, 15, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
+    if (bodyGlow) ctx.restore();
 
     drawFaceAccessories(ctx, -15, -24, opts.equipped, opts.overrideItem);
     drawHeadAccessory(ctx, -18, -37, opts.equipped.head, opts.overrideItem);
@@ -360,9 +376,14 @@ export function drawRunnerCharacter(
 
   // Articulated Multi-Joint Leg & Arm Kinematics
   const runPhase = opts.running ? t * 0.28 : 0;
+  if (bodyGlow && !opts.bartenderSuit) {
+    ctx.save();
+    ctx.shadowColor = bodyGlow;
+    ctx.shadowBlur = 10;
+  }
   drawStickLimbs(
     ctx,
-    opts.bartenderSuit ? '#111827' : bodyColor,
+    opts.bartenderSuit ? '#111827' : (bodyColor as string),
     runPhase,
     Boolean(opts.running),
     Boolean(opts.jumping),
@@ -375,6 +396,7 @@ export function drawRunnerCharacter(
     opts.bartenderBusy,
     t,
   );
+  if (bodyGlow && !opts.bartenderSuit) ctx.restore();
 
   // Torso
   ctx.strokeStyle = '#0f172a';
@@ -425,6 +447,11 @@ export function drawRunnerCharacter(
   drawNeckAccessory(ctx, 0, -60, opts.equipped.neck, opts.overrideItem);
 
   // Head circle
+  if (bodyGlow && !opts.bartenderSuit) {
+    ctx.save();
+    ctx.shadowColor = bodyGlow;
+    ctx.shadowBlur = 14;
+  }
   ctx.fillStyle = bodyColor;
   ctx.strokeStyle = '#0f172a';
   ctx.lineWidth = 2.6;
@@ -432,6 +459,7 @@ export function drawRunnerCharacter(
   ctx.arc(0, -79, 17, 0, Math.PI * 2);
   ctx.fill();
   ctx.stroke();
+  if (bodyGlow && !opts.bartenderSuit) ctx.restore();
 
   if (opts.bartenderSuit) {
     // Bartender friendly eyes & sleek hair
@@ -530,7 +558,7 @@ function drawDrinkCup(ctx: CanvasRenderingContext2D, x: number, y: number, drink
 
 function drawStickLimbs(
   ctx: CanvasRenderingContext2D,
-  color: string,
+  color: string | CanvasGradient,
   runPhase: number,
   running: boolean,
   jumping: boolean,

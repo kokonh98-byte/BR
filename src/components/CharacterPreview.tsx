@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { getItemDef, getItemOffset, getSkinDef, subscribeCatalog } from '../data/catalog';
-import type { EquippedOutfit, OutfitCategory } from '../types/game';
+import type { CustomSkinColors, EquippedOutfit, OutfitCategory } from '../types/game';
 import { drawItemGlyph, drawRunnerCharacter, type OverrideItemPreview } from '../utils/drawCharacter';
 
 interface CharacterPreviewProps {
@@ -15,6 +15,7 @@ interface CharacterPreviewProps {
   animated?: boolean;
   running?: boolean;
   overrideItem?: OverrideItemPreview;
+  customColors?: CustomSkinColors;
   className?: string;
   onClick?: () => void;
 }
@@ -31,6 +32,7 @@ export function CharacterPreview({
   animated = true,
   running = false,
   overrideItem,
+  customColors,
   className = '',
   onClick,
 }: CharacterPreviewProps) {
@@ -70,6 +72,7 @@ export function CharacterPreview({
         animTime: tick,
         running,
         overrideItem,
+        customColors,
       });
       ctx.restore();
 
@@ -82,7 +85,7 @@ export function CharacterPreview({
     return () => {
       if (raf) cancelAnimationFrame(raf);
     };
-  }, [skinId, equipped, dogId, width, height, scale, panX, panY, animated, running, overrideItem, catTick]);
+  }, [skinId, equipped, dogId, width, height, scale, panX, panY, animated, running, overrideItem, customColors, catTick]);
 
   return (
     <canvas

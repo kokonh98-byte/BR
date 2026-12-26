@@ -337,6 +337,8 @@ export interface UserProfile {
   avatarFrame?: AvatarFrameId;
   ownedFrames?: string[];
   favoritePet?: string;
+  equippedTitle?: string;
+  victoryAnim?: string;
   muted?: boolean;
   mutedUntil?: number;
   gold: number;
@@ -698,6 +700,8 @@ export interface GlobalLeaderboardEntry {
   bestDistance: number;
   crewTag?: string;
   crewColor?: string;
+  equippedTitle?: string;
+  victoryAnim?: string;
 }
 
 export interface WeeklyCycleInfo {
@@ -996,6 +1000,11 @@ export interface TicTacToeBoardState {
   turn: 'heads' | 'tails';
   winLine: number[] | null;
   draw: boolean;
+  infinity?: boolean;
+  moveQueues?: {
+    heads: number[];
+    tails: number[];
+  };
 }
 
 export interface DotsAndBoxesBoardState {
@@ -1186,6 +1195,8 @@ export interface WorldPlayerState {
   scamPoints?: number;
   muted?: boolean;
   avatarFrame?: AvatarFrameId;
+  equippedTitle?: string;
+  victoryAnim?: string;
   roomId?: OpenWorldRoomId;
   x: number;
   y: number;

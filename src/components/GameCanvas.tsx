@@ -43,6 +43,8 @@ import { sound } from '../utils/sound';
 import { CharacterPreview } from './CharacterPreview';
 import { ItemVisualTile } from './ItemVisualTile';
 import { StaffRankBadge, copyPlayerIdToClipboard } from './RankBadge';
+import { getTitleBadgeDef } from '../data/titlesAndVictory';
+import { VictoryBurstBanner } from './ParticleEffects';
 import {
   TRACK_BASE_PLAYER_X,
   TRACK_FIRST_SPAWN_X,
@@ -222,7 +224,7 @@ export function GameCanvas({
 
   // Multiplayer room state
   const [lobbyPlayers, setLobbyPlayers] = useState<
-    Array<OpponentRunner & { ready: boolean; isHost?: boolean; totalPoints?: number }>
+    Array<OpponentRunner & { ready: boolean; isHost?: boolean; totalPoints?: number; equippedTitle?: string; victoryAnim?: string }>
   >([]);
   const [isPrivateLobby, setIsPrivateLobby] = useState(String(raceRoomId).startsWith('private-'));
   const [lobbyHostName, setLobbyHostName] = useState('');
@@ -1423,6 +1425,36 @@ export function GameCanvas({
 
         const curPlayerXPre = basePlayerX + g.pxOffset;
 
+        // Custom particle trail animations behind runner during high-speed power-ups
+        if (g.active.speed > 0 && Math.random() < 0.9) {
+          g.particles.push({
+            x: curPlayerXPre - 16,
+            y: groundY - g.py - 18 - Math.random() * 34,
+            vx: -5 - Math.random() * 3.5,
+            vy: (Math.random() - 0.5) * 1.4,
+            life: 14 + Math.floor(Math.random() * 8),
+            maxLife: 22,
+            color: Math.random() < 0.55 ? '#22d3ee' : '#e0f2fe',
+            size: 2.8 + Math.random() * 3,
+            kind: 'spark',
+            gravity: 0,
+          });
+        }
+        if (g.active.dash > 0) {
+          g.particles.push({
+            x: curPlayerXPre - 20,
+            y: groundY - g.py - 14 - Math.random() * 42,
+            vx: -6.5 - Math.random() * 4.5,
+            vy: (Math.random() - 0.5) * 1.8,
+            life: 15 + Math.floor(Math.random() * 10),
+            maxLife: 25,
+            color: Math.random() < 0.5 ? '#c084fc' : '#ffffff',
+            size: 3.4 + Math.random() * 3.4,
+            kind: 'spark',
+            gravity: 0,
+          });
+        }
+
         // Vertical physics
         const prevPy = g.py;
         const prevVy = g.vy;
@@ -1436,6 +1468,19 @@ export function GameCanvas({
           g.jumpsUsed = 0;
           g.flipDir = 0;
           g.flipAngle = 0;
+          const ry = groundY - g.py - 28;
+          g.particles.push({
+            x: curPlayerXPre - 22,
+            y: ry + (Math.random() - 0.5) * 14,
+            vx: -4.5 - Math.random() * 4,
+            vy: (Math.random() - 0.5) * 2.2,
+            life: 16 + Math.floor(Math.random() * 10),
+            maxLife: 26,
+            color: Math.random() < 0.45 ? '#facc15' : Math.random() < 0.7 ? '#f97316' : '#ef4444',
+            size: 4 + Math.random() * 4.5,
+            kind: 'spark',
+            gravity: -0.04,
+          });
         } else {
           g.vy -= 0.72 * dt;
           g.py += g.vy * dt;
@@ -2898,7 +2943,16 @@ export function GameCanvas({
                                 <span className="truncate">{p.username}</span>
                                 {isMe && <span className="text-[10px] text-sky-300">(You)</span>}
                               </button>
-                              <div className="flex items-center gap-1 text-[10px]">
+                              <div className="flex items-center gap-1 text-[10px] flex-wrap mt-0.5">
+                                {(() => {
+                                  const tb = getTitleBadgeDef(p.equippedTitle || (isMe ? user.equippedTitle : undefined));
+                                  return (
+                                    <span className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded border text-[9px] font-extrabold ${tb.badgeClass}`}>
+                                      <span>{tb.emoji}</span>
+                                      <span>{tb.label}</span>
+                                    </span>
+                                  );
+                                })()}
                                 {isWagerHost && (
                                   <span className="px-1.5 py-0.2 rounded bg-amber-500/25 text-amber-300 font-bold">
                                     WAGER HOST
@@ -3450,6 +3504,24 @@ export function GameCanvas({
                 <h2 className="font-display text-3xl sm:text-4xl font-black text-amber-300 text-outline">
                   🏆 {raceResult.winnerName} Wins!
                 </h2>
+                <div className="mt-2.5 max-w-md mx-auto">
+                  {(() => {
+                    const safeWinnerName = raceResult.winnerName || first?.username || 'Winner';
+                    const winnerLobby = lobbyPlayers.find(
+                      lp => lp.username.toLowerCase() === safeWinnerName.toLowerCase(),
+                    );
+                    const winAnimId =
+                      winnerLobby?.victoryAnim ||
+                      (safeWinnerName.toLowerCase() === user.username.toLowerCase() ? user.victoryAnim : undefined);
+                    return (
+                      <VictoryBurstBanner
+                        animId={winAnimId}
+                        winnerName={safeWinnerName}
+                        compact
+                      />
+                    );
+                  })()}
+                </div>
                 {raceResult.wagerWinnerName && (
                   <div className="mt-2 inline-block px-3.5 py-1.5 rounded-xl bg-emerald-500/20 border border-emerald-400 text-emerald-200 text-xs font-bold">
                     🎲 Wager Pot Winner: <strong>{raceResult.wagerWinnerName}</strong> (+{raceResult.wagerPotGold || 0}🪙{' '}

@@ -3064,23 +3064,62 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     const open = b.cells.map((v, i) => (v === null ? i : -1)).filter(i => i >= 0);
     if (open.length === 0) return null;
 
-    // Opening variety on totally empty board: center or corners (all optimal)
     if (open.length === 9) {
       const openings = [4, 0, 2, 6, 8];
       return openings[Math.floor(Math.random() * openings.length)];
     }
 
-    function checkWinner(cells: Array<'heads' | 'tails' | null>): 'heads' | 'tails' | 'draw' | null {
+    const qInit = {
+      heads: [...(b.moveQueues?.heads || [])],
+      tails: [...(b.moveQueues?.tails || [])],
+    };
+
+    function checkWinner(cells: Array<'heads' | 'tails' | null>): 'heads' | 'tails' | null {
       for (const line of TTT_LINES) {
         const [a, b1, c] = line;
         if (cells[a] && cells[a] === cells[b1] && cells[a] === cells[c]) return cells[a];
       }
-      if (cells.every(c => c !== null)) return 'draw';
       return null;
+    }
+
+    function simPlace(
+      cells: Array<'heads' | 'tails' | null>,
+      queues: { heads: number[]; tails: number[] },
+      role: 'heads' | 'tails',
+      idx: number,
+    ): { removed: number | null } {
+      let removed: number | null = null;
+      const q = queues[role];
+      if (q.length >= 3) {
+        const r = q.shift();
+        if (typeof r === 'number' && cells[r] === role) {
+          cells[r] = null;
+          removed = r;
+        }
+      }
+      q.push(idx);
+      cells[idx] = role;
+      return { removed };
+    }
+
+    function simUndo(
+      cells: Array<'heads' | 'tails' | null>,
+      queues: { heads: number[]; tails: number[] },
+      role: 'heads' | 'tails',
+      idx: number,
+      removed: number | null,
+    ) {
+      cells[idx] = null;
+      queues[role].pop();
+      if (removed !== null) {
+        queues[role].unshift(removed);
+        cells[removed] = role;
+      }
     }
 
     function minimax(
       cells: Array<'heads' | 'tails' | null>,
+      queues: { heads: number[]; tails: number[] },
       depth: number,
       isMaximizing: boolean,
       alpha: number,
@@ -3089,49 +3128,50 @@ export function createBotsEngine(deps: BotsEngineDeps) {
       const winner = checkWinner(cells);
       if (winner === botRole) return 20 - depth;
       if (winner === oppRole) return depth - 20;
-      if (winner === 'draw') return 0;
+      if (depth >= 4) return 0;
 
+      const role = isMaximizing ? botRole : oppRole;
       if (isMaximizing) {
         let best = -1000;
         for (let i = 0; i < 9; i++) {
           if (cells[i] === null) {
-            cells[i] = botRole;
-            const val = minimax(cells, depth + 1, false, alpha, beta);
-            cells[i] = null;
+            const { removed } = simPlace(cells, queues, role, i);
+            const val = minimax(cells, queues, depth + 1, false, alpha, beta);
+            simUndo(cells, queues, role, i, removed);
             if (val > best) best = val;
             if (best > alpha) alpha = best;
             if (beta <= alpha) break;
           }
         }
-        return best;
+        return best === -1000 ? 0 : best;
       } else {
         let best = 1000;
         for (let i = 0; i < 9; i++) {
           if (cells[i] === null) {
-            cells[i] = oppRole;
-            const val = minimax(cells, depth + 1, true, alpha, beta);
-            cells[i] = null;
+            const { removed } = simPlace(cells, queues, role, i);
+            const val = minimax(cells, queues, depth + 1, true, alpha, beta);
+            simUndo(cells, queues, role, i, removed);
             if (val < best) best = val;
             if (best < beta) beta = best;
             if (beta <= alpha) break;
           }
         }
-        return best;
+        return best === 1000 ? 0 : best;
       }
     }
 
     let bestScore = -1000;
     let bestMoves: number[] = [];
     const boardCopy = [...b.cells];
-    // Prefer center/corners when tied
+    const queuesCopy = { heads: [...qInit.heads], tails: [...qInit.tails] };
     const orderedOpen = [...open].sort((a, b2) => {
       const w = (idx: number) => (idx === 4 ? 3 : idx === 0 || idx === 2 || idx === 6 || idx === 8 ? 2 : 1);
       return w(b2) - w(a);
     });
     for (const idx of orderedOpen) {
-      boardCopy[idx] = botRole;
-      const score = minimax(boardCopy, 0, false, -1000, 1000);
-      boardCopy[idx] = null;
+      const { removed } = simPlace(boardCopy, queuesCopy, botRole, idx);
+      const score = minimax(boardCopy, queuesCopy, 0, false, -1000, 1000);
+      simUndo(boardCopy, queuesCopy, botRole, idx, removed);
       if (score > bestScore) {
         bestScore = score;
         bestMoves = [idx];
@@ -3558,28 +3598,27 @@ export function createBotsEngine(deps: BotsEngineDeps) {
     if (!myRole) return;
     const oppRole: 'heads' | 'tails' = myRole === 'heads' ? 'tails' : 'heads';
 
-    // --- 1) TIC-TAC-TOE ---
+    // --- 1) INFINITY TIC-TAC-TOE (FIFO 3 marks per player) ---
     if (table.gameKind === 'tictactoe' && table.tttBoard) {
       const b = table.tttBoard;
       if (b.turn !== myRole) return;
       const idx = pickTicTacToeMove(b, myRole);
-      if (idx === null) {
-        b.draw = true;
-        finishMiniGameTable(table, 'draw', '⭕❌ Tic-Tac-Toe ended in a Draw! Stakes returned.');
-        onMiniGameTableUpdated(table.tableId);
-        return;
+      if (idx === null) return;
+      if (!b.moveQueues) b.moveQueues = { heads: [], tails: [] };
+      b.infinity = true;
+      const q = b.moveQueues[myRole];
+      if (q.length >= 3) {
+        const removedIdx = q.shift();
+        if (typeof removedIdx === 'number' && b.cells[removedIdx] === myRole) {
+          b.cells[removedIdx] = null;
+        }
       }
+      q.push(idx);
       b.cells[idx] = myRole;
       const wonLine = TTT_LINES.find(line => line.every(i => b.cells[i] === myRole)) || null;
       if (wonLine) {
         b.winLine = wonLine;
-        finishMiniGameTable(table, myRole, `⭕❌ ${table[myRole].username} won Tic-Tac-Toe!`);
-        onMiniGameTableUpdated(table.tableId);
-        return;
-      }
-      if (b.cells.every(c => c !== null)) {
-        b.draw = true;
-        finishMiniGameTable(table, 'draw', '⭕❌ Tic-Tac-Toe ended in a Draw! Stakes returned.');
+        finishMiniGameTable(table, myRole, `∞⭕❌ ${table[myRole].username} won Infinity Tic-Tac-Toe!`);
         onMiniGameTableUpdated(table.tableId);
         return;
       }

@@ -20,6 +20,8 @@ import { drawScenery } from '../utils/drawScenery';
 import { getRarityMeta } from '../utils/rarity';
 import { sound } from '../utils/sound';
 import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
+import { ParticleTrailPreview } from './ParticleEffects';
+import { getItemTrailColors } from '../data/titlesAndVictory';
 
 interface InventoryScreenProps {
   user: UserProfile;
@@ -50,6 +52,7 @@ export function InventoryScreen({
   const bgRef = useRef<HTMLCanvasElement | null>(null);
   const [toast, setToast] = useState('');
   const [recycleOpen, setRecycleOpen] = useState(false);
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [catRev, setCatRev] = useState(0);
 
   useEffect(() => {
@@ -227,19 +230,26 @@ export function InventoryScreen({
               {ownedSkinsList.map(skin => {
                 const active = user.skin === skin.id;
                 const count = getItemCount(user, 'skin', skin.id);
+                const hoverKey = `skin:${skin.id}`;
                 return (
                   <button
                     key={skin.id}
                     title={`${skin.name}${skin.bonus ? ` · ${skin.bonus}` : ''}`}
+                    onMouseEnter={() => setHoveredKey(hoverKey)}
+                    onMouseLeave={() => setHoveredKey(prev => (prev === hoverKey ? null : prev))}
                     onClick={() => handleEquip('skin', skin.id)}
                     className={`relative w-12 h-12 rounded-2xl border-2 flex items-center justify-center shrink-0 transition-transform hover:scale-105 cursor-pointer overflow-hidden ${rarityTileClass(
                       skin.rarity,
                       active,
                     )}`}
                   >
+                    <ParticleTrailPreview
+                      active={hoveredKey === hoverKey}
+                      colors={getItemTrailColors(skin.name, skin.rarity, 'skin')}
+                    />
                     <SkinThumb skinId={skin.id} size={38} />
                     {count > 1 && (
-                      <span className="absolute bottom-0 right-0 px-1 bg-black/85 text-amber-300 font-num text-[10px] font-extrabold rounded-tl">
+                      <span className="absolute bottom-0 right-0 px-1 bg-black/85 text-amber-300 font-num text-[10px] font-extrabold rounded-tl z-20">
                         ×{count}
                       </span>
                     )}
@@ -375,19 +385,26 @@ export function InventoryScreen({
                         ownedCatItems.map(item => {
                           const active = equippedId === item.id;
                           const count = getItemCount(user, cat, item.id);
+                          const hoverKey = `${cat}:${item.id}`;
                           return (
                             <button
                               key={item.id}
                               title={`${item.name}${count > 1 ? ` (×${count})` : ''}${item.bonus ? ` (${item.bonus})` : ''}`}
+                              onMouseEnter={() => setHoveredKey(hoverKey)}
+                              onMouseLeave={() => setHoveredKey(prev => (prev === hoverKey ? null : prev))}
                               onClick={() => handleEquip(cat, active ? 'none' : item.id)}
-                              className={`relative w-12 h-12 rounded-2xl border-2 shrink-0 flex items-center justify-center transition-transform hover:scale-105 cursor-pointer ${rarityTileClass(
+                              className={`relative overflow-hidden w-12 h-12 rounded-2xl border-2 shrink-0 flex items-center justify-center transition-transform hover:scale-105 cursor-pointer ${rarityTileClass(
                                 item.rarity,
                                 active,
                               )}`}
                             >
+                              <ParticleTrailPreview
+                                active={hoveredKey === hoverKey}
+                                colors={getItemTrailColors(item.name, item.rarity, cat)}
+                              />
                               <ItemThumb category={cat} itemId={item.id} size={36} />
                               {count > 1 && (
-                                <span className="absolute -bottom-0.5 -right-0.5 px-1 bg-black/85 text-amber-300 font-num text-[10px] font-extrabold rounded-tl border border-slate-700 leading-tight">
+                                <span className="absolute -bottom-0.5 -right-0.5 px-1 bg-black/85 text-amber-300 font-num text-[10px] font-extrabold rounded-tl border border-slate-700 leading-tight z-20">
                                   ×{count}
                                 </span>
                               )}

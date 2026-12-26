@@ -5,6 +5,7 @@ import type { OutfitCategory, UserProfile } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { ItemThumb, SkinThumb } from './CharacterPreview';
+import { StreakCelebrationOverlay } from './ParticleEffects';
 import { useSpringClose } from '../hooks/useSpringClose';
 
 interface StreakStatusResponse {
@@ -409,16 +410,17 @@ export function DailyCheckInModal({ user, token, onUserUpdate, onClose }: DailyC
           )}
 
           {claimPopup && (
-            <div className="rounded-2xl bg-gradient-to-br from-emerald-900/90 via-slate-900 to-amber-900/80 border-[3px] border-amber-400 p-5 text-center shadow-2xl space-y-3 animate-fadeIn">
-              <div className="text-4xl">🎉</div>
-              <h3 className="font-display text-2xl font-extrabold text-amber-300">
+            <div className="relative overflow-hidden rounded-2xl bg-gradient-to-br from-emerald-900/90 via-slate-900 to-amber-900/80 border-[3px] border-amber-400 p-5 text-center shadow-2xl space-y-3 animate-modal-spring-in">
+              <StreakCelebrationOverlay active={Boolean(claimPopup)} />
+              <div className="relative z-10 text-4xl animate-bounce">🎉</div>
+              <h3 className="relative z-10 font-display text-2xl font-extrabold text-amber-300">
                 Day {claimPopup.day} Check-In Applied to Balance!
               </h3>
-              <div className="flex flex-wrap items-center justify-center gap-2 text-xs sm:text-sm font-num font-extrabold">
-                <span className="px-3 py-1 rounded-lg bg-amber-500/20 border border-amber-400 text-amber-300">
+              <div className="relative z-10 flex flex-wrap items-center justify-center gap-2 text-xs sm:text-sm font-num font-extrabold">
+                <span className="animate-hud-pill-bounce px-3 py-1 rounded-lg bg-amber-500/20 border border-amber-400 text-amber-300">
                   🪙 +{claimPopup.gold} Gold
                 </span>
-                <span className="px-3 py-1 rounded-lg bg-sky-500/20 border border-sky-400 text-sky-300">
+                <span className="animate-hud-pill-bounce px-3 py-1 rounded-lg bg-sky-500/20 border border-sky-400 text-sky-300">
                   💎 +{claimPopup.blue} Blue
                 </span>
                 {claimPopup.packs > 0 && (

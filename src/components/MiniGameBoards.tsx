@@ -8,7 +8,7 @@ import type {
 } from '../types/game';
 import { sound } from '../utils/sound';
 
-// ---------- 1) TIC-TAC-TOE 3x3 BOARD ----------
+// ---------- 1) INFINITY TIC-TAC-TOE 3x3 BOARD (MAX 3 MARKS PER PLAYER, FIFO) ----------
 export function TicTacToeBoard({
   board,
   myRole,
@@ -24,17 +24,25 @@ export function TicTacToeBoard({
 }) {
   const isMyTurn = myRole === board.turn && !board.winLine && !board.draw;
   const winSet = new Set(board.winLine || []);
-  const filledCount = board.cells.filter(Boolean).length;
-  const prevFilledRef = useRef(filledCount);
+  const headsQueue = board.moveQueues?.heads || [];
+  const tailsQueue = board.moveQueues?.tails || [];
+  const oldestHeads = headsQueue.length >= 3 ? headsQueue[0] : -1;
+  const oldestTails = tailsQueue.length >= 3 ? tailsQueue[0] : -1;
+  const prevTurnRef = useRef(board.turn);
   useEffect(() => {
-    if (filledCount > prevFilledRef.current) {
+    if (board.turn !== prevTurnRef.current) {
       sound.boardPlace();
     }
-    prevFilledRef.current = filledCount;
-  }, [filledCount]);
+    prevTurnRef.current = board.turn;
+  }, [board.turn]);
 
   return (
     <div className="flex flex-col items-center gap-2.5 py-1">
+      <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-fuchsia-500/20 border border-fuchsia-400/60 text-fuchsia-200 text-[10px] font-extrabold uppercase tracking-wider">
+        <span>∞</span>
+        <span>Infinity Mode · Max 3 Marks (4th removes oldest!)</span>
+      </div>
+
       <div className="flex flex-wrap items-center justify-center gap-2 text-xs font-bold">
         <span
           className={`px-2.5 py-1 rounded-full border ${
@@ -43,7 +51,7 @@ export function TicTacToeBoard({
               : 'bg-slate-900 text-amber-300 border-amber-500/40'
           }`}
         >
-          ❌ {headsName}
+          ❌ {headsName} <span className="font-num opacity-80">({headsQueue.length}/3)</span>
         </span>
         <span className="text-slate-400 font-display">VS</span>
         <span
@@ -53,13 +61,19 @@ export function TicTacToeBoard({
               : 'bg-slate-900 text-sky-300 border-sky-500/40'
           }`}
         >
-          ⭕ {tailsName}
+          ⭕ {tailsName} <span className="font-num opacity-80">({tailsQueue.length}/3)</span>
         </span>
       </div>
 
       <div className="grid grid-cols-3 gap-2 bg-slate-950/85 p-2.5 rounded-2xl border-2 border-emerald-400/50 shadow-xl">
         {board.cells.map((cell, idx) => {
           const isWin = winSet.has(idx);
+          const isNextOutHeads = !board.winLine && cell === 'heads' && idx === oldestHeads && board.turn === 'heads';
+          const isNextOutTails = !board.winLine && cell === 'tails' && idx === oldestTails && board.turn === 'tails';
+          const isFadingHeads = !board.winLine && cell === 'heads' && idx === oldestHeads;
+          const isFadingTails = !board.winLine && cell === 'tails' && idx === oldestTails;
+          const isNextOut = isNextOutHeads || isNextOutTails;
+          const isFading = isFadingHeads || isFadingTails;
           const canClick = isMyTurn && cell === null;
           return (
             <button
@@ -71,19 +85,26 @@ export function TicTacToeBoard({
                 sound.click();
                 onMove(idx);
               }}
-              className={`w-16 h-16 sm:w-20 sm:h-20 rounded-xl border-2 flex items-center justify-center font-display text-3xl sm:text-4xl font-black transition-transform ${
+              className={`relative w-16 h-16 sm:w-20 sm:h-20 rounded-xl border-2 flex items-center justify-center font-display text-3xl sm:text-4xl font-black transition-all ${
                 isWin
                   ? 'bg-emerald-500/35 border-amber-300 scale-105 shadow-[0_0_16px_rgba(251,191,36,0.5)]'
-                  : cell === 'heads'
-                    ? 'bg-amber-500/15 border-amber-400/60 text-amber-300'
-                    : cell === 'tails'
-                      ? 'bg-sky-500/15 border-sky-400/60 text-sky-300'
-                      : canClick
-                        ? 'bg-slate-900 hover:bg-slate-800 border-slate-700 hover:border-emerald-400 cursor-pointer'
-                        : 'bg-slate-900/70 border-slate-800 text-slate-600'
+                  : isNextOut
+                    ? 'bg-rose-500/15 border-rose-400/80 border-dashed text-rose-200 opacity-65 animate-pulse'
+                    : cell === 'heads'
+                      ? `bg-amber-500/15 border-amber-400/60 text-amber-300 ${isFading ? 'opacity-70' : ''}`
+                      : cell === 'tails'
+                        ? `bg-sky-500/15 border-sky-400/60 text-sky-300 ${isFading ? 'opacity-70' : ''}`
+                        : canClick
+                          ? 'bg-slate-900 hover:bg-slate-800 border-slate-700 hover:border-emerald-400 cursor-pointer'
+                          : 'bg-slate-900/70 border-slate-800 text-slate-600'
               }`}
             >
               {cell === 'heads' ? '✕' : cell === 'tails' ? '◯' : ''}
+              {isFading && !isWin && (
+                <span className="absolute bottom-0.5 inset-x-0 text-center text-[8px] font-black uppercase tracking-tight text-rose-300">
+                  {isNextOut ? 'Next Out' : 'Oldest'}
+                </span>
+              )}
             </button>
           );
         })}
@@ -92,10 +113,12 @@ export function TicTacToeBoard({
       <div className="text-xs font-display font-bold text-center">
         {board.winLine ? (
           <span className="text-amber-300">Winner Decided!</span>
-        ) : board.draw ? (
-          <span className="text-slate-300">Draw — Stakes Returned!</span>
         ) : isMyTurn ? (
-          <span className="text-emerald-300 animate-pulse">Your Turn — Click an empty square!</span>
+          <span className="text-emerald-300 animate-pulse">
+            {(myRole === 'heads' ? headsQueue.length : tailsQueue.length) >= 3
+              ? 'Your Turn — Your oldest mark vanishes on this move!'
+              : 'Your Turn — Click an empty square!'}
+          </span>
         ) : (
           <span className="text-slate-400">
             Waiting for {board.turn === 'heads' ? headsName : tailsName}...

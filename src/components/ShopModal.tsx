@@ -25,6 +25,8 @@ import { apiFetch } from '../utils/api';
 import { getRarityMeta } from '../utils/rarity';
 import { sound } from '../utils/sound';
 import { ItemThumb, SkinThumb } from './CharacterPreview';
+import { ParticleTrailPreview } from './ParticleEffects';
+import { getItemTrailColors } from '../data/titlesAndVictory';
 import { useSpringClose } from '../hooks/useSpringClose';
 
 interface ShopModalProps {
@@ -60,6 +62,7 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
   const [tab, setTab] = useState<ShopTab>('all');
   const [customPrices, setCustomPrices] = useState<Record<string, { price: number; currency: 'gold' | 'blue' }>>({});
   const [msg, setMsg] = useState('');
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [, setCatRev] = useState(0);
 
   // Prem Shop & Stripe state
@@ -506,11 +509,18 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
                           const equipped = user.skin === skin.id;
                           const count = getItemCount(user, 'skin', skin.id);
                           const rarityMeta = getRarityMeta(skin.rarity);
+                          const hoverKey = `skin:${skin.id}`;
                           return (
                             <div
                               key={skin.id}
-                              className={`flex items-center justify-between gap-3 bg-[#2a313d]/95 rounded-2xl p-2.5 border-2 shadow text-white ${rarityMeta.borderClass} ${rarityMeta.glowClass} ${rarityMeta.shineClass}`}
+                              onMouseEnter={() => setHoveredKey(hoverKey)}
+                              onMouseLeave={() => setHoveredKey(prev => (prev === hoverKey ? null : prev))}
+                              className={`relative overflow-hidden flex items-center justify-between gap-3 bg-[#2a313d]/95 rounded-2xl p-2.5 border-2 shadow text-white ${rarityMeta.borderClass} ${rarityMeta.glowClass} ${rarityMeta.shineClass}`}
                             >
+                              <ParticleTrailPreview
+                                active={hoveredKey === hoverKey}
+                                colors={getItemTrailColors(skin.name, skin.rarity, 'skin')}
+                              />
                               <div className="relative z-10 flex items-center gap-3 min-w-0">
                                 <div
                                   className={`relative w-11 h-11 rounded-xl bg-slate-200 border-2 ${rarityMeta.borderClass} flex items-center justify-center shrink-0 overflow-hidden`}
@@ -602,11 +612,18 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
                         const equipped = user.equipped[cat] === item.id;
                         const count = getItemCount(user, cat, item.id);
                         const rarityMeta = getRarityMeta(item.rarity);
+                        const hoverKey = `${cat}:${item.id}`;
                         return (
                           <div
                             key={item.id}
-                            className={`flex items-center justify-between gap-3 bg-[#2a313d]/95 rounded-2xl p-2.5 border-2 shadow text-white ${rarityMeta.borderClass} ${rarityMeta.glowClass} ${rarityMeta.shineClass}`}
+                            onMouseEnter={() => setHoveredKey(hoverKey)}
+                            onMouseLeave={() => setHoveredKey(prev => (prev === hoverKey ? null : prev))}
+                            className={`relative overflow-hidden flex items-center justify-between gap-3 bg-[#2a313d]/95 rounded-2xl p-2.5 border-2 shadow text-white ${rarityMeta.borderClass} ${rarityMeta.glowClass} ${rarityMeta.shineClass}`}
                           >
+                            <ParticleTrailPreview
+                              active={hoveredKey === hoverKey}
+                              colors={getItemTrailColors(item.name, item.rarity, cat)}
+                            />
                             <div className="relative z-10 flex items-center gap-3 min-w-0">
                               <div
                                 className={`relative w-11 h-11 rounded-xl bg-slate-200 border-2 ${rarityMeta.borderClass} flex items-center justify-center shrink-0`}

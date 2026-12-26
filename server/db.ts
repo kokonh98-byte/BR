@@ -163,6 +163,8 @@ interface StoredUser extends UserProfile {
   bio?: string;
   avatarFrame?: AvatarFrameId;
   favoritePet?: string;
+  equippedTitle?: string;
+  victoryAnim?: string;
   loginHistory?: LoginHistoryEntry[];
   registeredIp?: string;
   lastIp?: string;
@@ -1946,6 +1948,8 @@ export function toPublicUser(u: StoredUser): UserProfile {
     avatarFrame: u.avatarFrame || 'classic',
     ownedFrames: Array.isArray(u.ownedFrames) ? [...u.ownedFrames] : ['classic'],
     favoritePet: u.favoritePet || 'none',
+    equippedTitle: u.equippedTitle || 'rookie',
+    victoryAnim: u.victoryAnim || 'confetti_crown',
     muted: u.muted,
     mutedUntil: u.mutedUntil || 0,
     gold: u.gold,
@@ -4158,7 +4162,7 @@ export const store = {
 
   updateProfileCustomization(
     username: string,
-    payload: { bio?: string; avatarFrame?: AvatarFrameId; favoritePet?: string },
+    payload: { bio?: string; avatarFrame?: AvatarFrameId; favoritePet?: string; equippedTitle?: string; victoryAnim?: string },
   ) {
     const ukey = (username || '').toLowerCase();
     const u = db.users[ukey];
@@ -4191,6 +4195,12 @@ export const store = {
         u.favoritePet = nextPetId;
         u.dog.equipped = nextPetId;
       }
+    }
+    if (typeof payload.equippedTitle === 'string' && payload.equippedTitle.trim()) {
+      u.equippedTitle = payload.equippedTitle.trim().slice(0, 32);
+    }
+    if (typeof payload.victoryAnim === 'string' && payload.victoryAnim.trim()) {
+      u.victoryAnim = payload.victoryAnim.trim().slice(0, 32);
     }
 
     save(true);
@@ -4609,6 +4619,8 @@ export const store = {
           bestDistance: u.best || 0,
           crewTag: u.crewTag,
           crewColor: u.crewColor,
+          equippedTitle: u.equippedTitle || 'rookie',
+          victoryAnim: u.victoryAnim || 'confetti_crown',
         };
       });
 

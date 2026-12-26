@@ -47,6 +47,7 @@ import { drawDogCompanion, drawRunnerCharacter } from '../utils/drawCharacter';
 import { sound } from '../utils/sound';
 import { CharacterPreview, SkinThumb } from './CharacterPreview';
 import { ItemVisualTile } from './ItemVisualTile';
+import { VictoryBurstBanner } from './ParticleEffects';
 import {
   DotsAndBoxesBoard,
   MillsBoard,
@@ -71,7 +72,7 @@ interface MiniGamesRoomProps {
 
 const ROOM_META: Array<{ id: MiniGameKind; label: string; short: string; icon: string; desc: string }> = [
   { id: 'coinflip', label: 'CoinFlip Arena', short: 'CoinFlip', icon: '🪙', desc: '1v1 Heads vs Tails · Winner Takes All' },
-  { id: 'tictactoe', label: 'Tic-Tac-Toe 1v1', short: 'Tic-Tac-Toe', icon: '⭕', desc: 'Classic 3×3 Duel · Optional Stakes' },
+  { id: 'tictactoe', label: 'Infinity Tic-Tac-Toe', short: 'Tic-Tac-Toe', icon: '♾️', desc: 'Infinity 3×3 (Max 3 Marks) · Optional Stakes' },
   { id: 'dotsandboxes', label: 'Dots & Boxes', short: 'Dots & Boxes', icon: '🔲', desc: 'Claim Boxes 1v1 · Optional Stakes' },
   { id: 'mills', label: 'Mills (Morris)', short: 'Mills', icon: '♟️', desc: 'Nine Men’s Morris Strategy · Optional Stakes' },
   { id: 'rps', label: 'Rock Paper Scissors', short: 'RPS', icon: '✊', desc: 'Best of 3 (First to 2) · Optional Stakes' },
@@ -1540,8 +1541,13 @@ export function MiniGamesRoom({
                 )}
 
                 {activeTable.lastWinner && !activeTable.flipping && (
-                  <div className="mt-1 px-3 py-1 rounded-full bg-amber-400 border-2 border-slate-950 text-slate-950 font-display text-xs font-extrabold shadow">
-                    🏆 {activeTable.lastWinner} Won!
+                  <div className="mt-1 w-full max-w-xs">
+                    <VictoryBurstBanner
+                      animId={activeTable.lastWinner.toLowerCase() === user.username.toLowerCase() ? user.victoryAnim : 'confetti_crown'}
+                      winnerName={activeTable.lastWinner}
+                      subtitle="Match Winner!"
+                      compact
+                    />
                   </div>
                 )}
                 {activeTable.lastResult === 'draw' && !activeTable.flipping && (

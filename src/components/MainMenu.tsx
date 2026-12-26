@@ -29,6 +29,7 @@ import { sound } from '../utils/sound';
 import { CharacterPreview } from './CharacterPreview';
 import { getAvatarFrameDef } from './ProfileModal';
 import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
+import { getTitleBadgeDef } from '../data/titlesAndVictory';
 
 export type ActiveModal =
   | null
@@ -78,15 +79,41 @@ export function MainMenu({
   const [musicOn, setMusicOn] = useState(sound.musicEnabled);
   const [sfxOn, setSfxOn] = useState(sound.sfxEnabled);
   const [masterMuted, setMasterMuted] = useState(sound.masterMuted);
+  const [masterVol, setMasterVol] = useState(Math.round(sound.masterVolume * 100));
   const [musicVol, setMusicVol] = useState(Math.round(sound.musicVolume * 100));
   const [sfxVol, setSfxVol] = useState(Math.round(sound.sfxVolume * 100));
+  const [uiVol, setUiVol] = useState(Math.round(sound.uiVolume * 100));
   const [audioPanelOpen, setAudioPanelOpen] = useState(false);
+  const [menuSparks, setMenuSparks] = useState<Array<{ id: number; x: number; y: number; dx: number; dy: number; color: string; size: number }>>([]);
+  const sparkSeqRef = useRef(1);
   const [, setCatRev] = useState(0);
   const hopRef = useRef(0);
   const prevCurrencyRef = useRef({ gold: user.gold, blue: user.blue });
   const [menuHudPop, setMenuHudPop] = useState({ gold: 0, blue: 0 });
   const [menuFloaters, setMenuFloaters] = useState<Array<{ id: number; kind: 'gold' | 'blue'; text: string }>>([]);
   const floaterSeqRef = useRef(1);
+
+  const emitMenuBurst = (e: { clientX: number; clientY: number }, colors: string[], count = 8) => {
+    if (!e.clientX && !e.clientY) return;
+    const spawned = Array.from({ length: count }, (_, i) => {
+      const ang = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.45;
+      const dist = 26 + Math.random() * 34;
+      return {
+        id: sparkSeqRef.current++,
+        x: e.clientX,
+        y: e.clientY,
+        dx: Math.cos(ang) * dist,
+        dy: Math.sin(ang) * dist,
+        color: colors[i % colors.length],
+        size: 5 + Math.random() * 4,
+      };
+    });
+    setMenuSparks(prev => [...prev.slice(-36), ...spawned]);
+    const rm = new Set(spawned.map(s => s.id));
+    window.setTimeout(() => {
+      setMenuSparks(prev => prev.filter(s => !rm.has(s.id)));
+    }, 620);
+  };
 
   useEffect(() => {
     const prev = prevCurrencyRef.current;
@@ -168,6 +195,7 @@ export function MainMenu({
   const claimableQuests = (user.dailyQuests?.quests || []).filter(q => q.progress >= q.target && !q.claimed).length;
   const theme = getSkinCardTheme(user.skin);
   const frameDef = getAvatarFrameDef(user.avatarFrame);
+  const titleBadge = getTitleBadgeDef(user.equippedTitle);
   const activeSkinDef = getSkinDef(user.skin);
   const activeSkinName = activeSkinDef?.name || 'Classic';
   const menuBannerUrl = activeSkinDef?.menuImageUrl;
@@ -305,6 +333,45 @@ export function MainMenu({
               ))}
           </div>
 
+          {/* Quick-access Master Volume Slider & Mute Toggle */}
+          <div
+            title="Master Volume"
+            className="hidden sm:flex items-center gap-1.5 bg-slate-950/75 backdrop-blur-md border border-white/20 rounded-xl px-2 py-1 h-8 sm:h-10 shadow-lg"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                const next = !masterMuted;
+                sound.setMasterMuted(next);
+                setMasterMuted(next);
+                if (!next) sound.click();
+              }}
+              aria-label={masterMuted ? 'Unmute audio' : 'Mute audio'}
+              className={`p-1 rounded-lg cursor-pointer transition ${
+                masterMuted || masterVol === 0 ? 'text-rose-400 hover:bg-rose-500/20' : 'text-emerald-300 hover:bg-white/10'
+              }`}
+            >
+              {masterMuted || masterVol === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={masterMuted ? 0 : masterVol}
+              aria-label="Master volume"
+              onChange={e => {
+                const v = Number(e.target.value);
+                setMasterVol(v);
+                if (v > 0 && masterMuted) {
+                  sound.setMasterMuted(false);
+                  setMasterMuted(false);
+                }
+                sound.setMasterVolume(v / 100);
+              }}
+              className="w-16 md:w-20 accent-amber-400 cursor-pointer"
+            />
+          </div>
+
           {onToggleTheme && (
             <button
               onClick={() => { sound.click(); onToggleTheme(); }}
@@ -336,6 +403,8 @@ export function MainMenu({
         {/* LEFT COLUMN: Singleplayer, Multiplayer & Profile Card */}
         <div className="w-full sm:w-[240px] md:w-[265px] lg:[@media(min-height:600px)]:absolute lg:[@media(min-height:600px)]:left-5 lg:[@media(min-height:600px)]:top-24 lg:[@media(min-height:600px)]:w-[315px] flex flex-col gap-1.5 sm:gap-2 [@media(max-height:520px)]:gap-1.5 pointer-events-auto">
           <button
+            onPointerDown={e => emitMenuBurst(e, ['#facc15', '#38bdf8', '#ffffff'], 10)}
+            onMouseEnter={e => emitMenuBurst(e, ['#facc15', '#fde047'], 5)}
             onClick={() => { sound.click(); onPlaySingle(); }}
             className="arcade-btn h-11 sm:h-12 [@media(max-height:520px)]:h-9 px-3.5 sm:px-5 rounded-2xl bg-gradient-to-b from-white to-slate-100 border border-white/60 shadow-[0_6px_20px_rgba(15,23,42,0.45)] lg:[@media(min-height:600px)]:-skew-x-6 flex items-center gap-2.5 cursor-pointer"
           >
@@ -348,6 +417,8 @@ export function MainMenu({
           </button>
 
           <button
+            onPointerDown={e => emitMenuBurst(e, ['#34d399', '#38bdf8', '#facc15'], 10)}
+            onMouseEnter={e => emitMenuBurst(e, ['#34d399', '#6ee7b7'], 5)}
             onClick={() => { sound.click(); onPlayMulti(); }}
             className="arcade-btn relative h-12 sm:h-12 [@media(max-height:500px)]:h-10 px-4 sm:px-5 rounded-2xl bg-gradient-to-b from-white to-slate-100 border border-white/60 shadow-[0_6px_20px_rgba(15,23,42,0.45)] lg:-skew-x-6 flex items-center justify-between gap-2 cursor-pointer"
           >
@@ -426,6 +497,12 @@ export function MainMenu({
                       </span>
                     )}
                     <span className="truncate">{user.username}</span>
+                  </div>
+                  <div className="mt-0.5 flex items-center gap-1.5 flex-wrap">
+                    <span className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded-md border text-[9px] font-extrabold leading-tight ${titleBadge.badgeClass}`}>
+                      <span>{titleBadge.emoji}</span>
+                      <span>{titleBadge.label}</span>
+                    </span>
                   </div>
                   <div
                     className={`flex items-center gap-2 text-xs font-bold mt-0.5 ${
@@ -619,6 +696,8 @@ export function MainMenu({
 
           {/* FRIENDS LIST & PRIVATE RACE INVITES */}
           <button
+            onPointerDown={e => emitMenuBurst(e, ['#818cf8', '#38bdf8', '#facc15'], 9)}
+            onMouseEnter={e => emitMenuBurst(e, ['#818cf8', '#a5b4fc'], 4)}
             onClick={() => { sound.click(); onOpenModal('friends'); }}
             className="arcade-btn relative h-10 [@media(max-height:500px)]:h-9 px-3 rounded-2xl bg-gradient-to-b from-indigo-500 to-indigo-700 border border-white/25 shadow-lg flex items-center justify-between text-white cursor-pointer"
           >
@@ -644,6 +723,8 @@ export function MainMenu({
 
           {/* COINS & PREM SHOPS */}
           <button
+            onPointerDown={e => emitMenuBurst(e, ['#38bdf8', '#facc15', '#ffffff'], 10)}
+            onMouseEnter={e => emitMenuBurst(e, ['#38bdf8', '#7dd3fc'], 5)}
             onClick={() => { sound.click(); onOpenModal('shop'); }}
             className="arcade-btn h-12 [@media(max-height:500px)]:h-10 px-4 rounded-2xl bg-gradient-to-b from-[#2bb3f6] to-[#0a68b8] border border-white/25 shadow-lg flex items-center justify-between text-white cursor-pointer"
           >
@@ -658,6 +739,8 @@ export function MainMenu({
 
           {/* INVENTORY */}
           <button
+            onPointerDown={e => emitMenuBurst(e, ['#fb923c', '#facc15', '#fde68a'], 10)}
+            onMouseEnter={e => emitMenuBurst(e, ['#fb923c', '#fdba74'], 5)}
             onClick={() => { sound.click(); onOpenInventory(); }}
             className="arcade-btn relative h-12 [@media(max-height:500px)]:h-10 px-4 rounded-2xl bg-gradient-to-b from-[#e89543] to-[#b55f1c] border border-white/25 shadow-lg flex items-center justify-between text-white cursor-pointer"
           >
@@ -840,6 +923,64 @@ export function MainMenu({
               </div>
             </div>
 
+            <div className={`space-y-1.5 transition-opacity ${masterMuted ? 'opacity-50' : ''}`}>
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-slate-200 flex items-center gap-1.5">
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-fuchsia-400" />
+                  UI Feedback Clicks
+                </span>
+                <span className="font-num font-bold text-fuchsia-300">
+                  {masterMuted ? 'All Muted' : `${uiVol}%`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={uiVol}
+                onChange={e => {
+                  const v = Number(e.target.value);
+                  setUiVol(v);
+                  if (masterMuted && v > 0) {
+                    sound.setMasterMuted(false);
+                    setMasterMuted(false);
+                  }
+                  sound.setUiVolume(v / 100);
+                }}
+                onMouseUp={() => sound.click()}
+                onTouchEnd={() => sound.click()}
+                className="w-full accent-fuchsia-400 cursor-pointer"
+              />
+            </div>
+
+            <div className={`space-y-1.5 transition-opacity ${masterMuted ? 'opacity-50' : ''}`}>
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-bold text-slate-200 flex items-center gap-1.5">
+                  <Volume2 className="w-3.5 h-3.5 text-amber-400" />
+                  Master Volume
+                </span>
+                <span className="font-num font-bold text-amber-300">
+                  {masterMuted ? 'All Muted' : `${masterVol}%`}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={masterVol}
+                onChange={e => {
+                  const v = Number(e.target.value);
+                  setMasterVol(v);
+                  if (masterMuted && v > 0) {
+                    sound.setMasterMuted(false);
+                    setMasterMuted(false);
+                  }
+                  sound.setMasterVolume(v / 100);
+                }}
+                className="w-full accent-amber-400 cursor-pointer"
+              />
+            </div>
+
             <button
               type="button"
               onClick={() => {
@@ -937,6 +1078,28 @@ export function MainMenu({
           </button>
         </div>
       </div>
+
+      {/* Hover & Click Particle Bursts Layer */}
+      {menuSparks.length > 0 && (
+        <div className="pointer-events-none fixed inset-0 z-50 overflow-hidden">
+          {menuSparks.map(s => (
+            <span
+              key={s.id}
+              className="animate-menu-spark fixed rounded-full"
+              style={{
+                left: s.x,
+                top: s.y,
+                width: s.size,
+                height: s.size,
+                backgroundColor: s.color,
+                boxShadow: `0 0 8px ${s.color}`,
+                ['--mx' as string]: `${s.dx}px`,
+                ['--my' as string]: `${s.dy}px`,
+              }}
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }

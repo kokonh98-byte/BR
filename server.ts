@@ -1172,6 +1172,8 @@ app.post('/api/profile/customize', requireAuth, (req, res) => {
     bio: typeof req.body?.bio === 'string' ? req.body.bio : undefined,
     avatarFrame: req.body?.avatarFrame,
     favoritePet: typeof req.body?.favoritePet === 'string' ? req.body.favoritePet : undefined,
+    equippedTitle: typeof req.body?.equippedTitle === 'string' ? req.body.equippedTitle : undefined,
+    victoryAnim: typeof req.body?.victoryAnim === 'string' ? req.body.victoryAnim : undefined,
   });
   if ('error' in r) {
     res.status(400).json(r);
@@ -4382,6 +4384,8 @@ function initMiniGameBoard(table: ServerMiniGameTable) {
       turn: starter,
       winLine: null,
       draw: false,
+      infinity: true,
+      moveQueues: { heads: [], tails: [] },
     };
   } else if (table.gameKind === 'dotsandboxes') {
     table.dabBoard = {
@@ -5480,6 +5484,14 @@ function socketIdOrSid(sid: string) {
 function broadcastRaceState(lobbyId: RaceLobbyId) {
   const lobby = raceLobbies.get(lobbyId);
   if (!lobby) return;
+  const enrichedPlayers = [...lobby.players.values()].map(p => {
+    const pub = store.userByUsername(p.username);
+    return {
+      ...p,
+      equippedTitle: pub?.equippedTitle || 'rookie',
+      victoryAnim: pub?.victoryAnim || 'confetti_crown',
+    };
+  });
   io.to(`race:${lobbyId}`).emit('race:state', {
     roomId: lobbyId,
     phase: lobby.phase,
@@ -5488,7 +5500,7 @@ function broadcastRaceState(lobbyId: RaceLobbyId) {
     maxRounds: 3,
     isPrivate: Boolean(lobby.isPrivate),
     hostUsername: lobby.hostUsername || undefined,
-    players: [...lobby.players.values()],
+    players: enrichedPlayers,
     wager: lobby.wager,
   });
 }
@@ -8392,23 +8404,30 @@ io.on('connection', socket => {
       if (!myRole) return;
       const oppRole: 'heads' | 'tails' = myRole === 'heads' ? 'tails' : 'heads';
 
-      // --- 1) TIC-TAC-TOE ---
+      // --- 1) INFINITY TIC-TAC-TOE (max 3 marks per player, FIFO removal) ---
       if (table.gameKind === 'tictactoe' && table.tttBoard) {
         const b = table.tttBoard;
         if (b.turn !== myRole) return;
         const idx = Math.floor(Number(payload?.index));
         if (idx < 0 || idx > 8 || b.cells[idx] !== null) return;
+        if (!b.moveQueues) {
+          b.moveQueues = { heads: [], tails: [] };
+        }
+        b.infinity = true;
+        const q = b.moveQueues[myRole];
+        if (q.length >= 3) {
+          const removedIdx = q.shift();
+          if (typeof removedIdx === 'number' && removedIdx >= 0 && removedIdx <= 8 && b.cells[removedIdx] === myRole) {
+            b.cells[removedIdx] = null;
+          }
+        }
+        q.push(idx);
         b.cells[idx] = myRole;
         const wonLine = TTT_LINES.find(line => line.every(i => b.cells[i] === myRole)) || null;
         if (wonLine) {
           b.winLine = wonLine;
           const winnerName = table[myRole].username || 'Winner';
-          finishMiniGameTable(table, myRole, `⭕❌ ${winnerName} won Tic-Tac-Toe!`);
-          return;
-        }
-        if (b.cells.every(c => c !== null)) {
-          b.draw = true;
-          finishMiniGameTable(table, 'draw', '⭕❌ Tic-Tac-Toe ended in a Draw! Stakes returned.');
+          finishMiniGameTable(table, myRole, `∞⭕❌ ${winnerName} won Infinity Tic-Tac-Toe!`);
           return;
         }
         b.turn = oppRole;

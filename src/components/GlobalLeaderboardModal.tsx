@@ -6,6 +6,7 @@ import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { CharacterPreview } from './CharacterPreview';
 import { StaffRankBadge } from './RankBadge';
+import { getTitleBadgeDef } from '../data/titlesAndVictory';
 import { useSpringClose } from '../hooks/useSpringClose';
 
 interface GlobalLeaderboardModalProps {
@@ -480,6 +481,17 @@ export function GlobalLeaderboardModal({
                           <span className="font-display font-bold text-sm sm:text-base text-white truncate">
                             {entry.username}
                           </span>
+                          {(() => {
+                            const tb = getTitleBadgeDef(entry.equippedTitle);
+                            return (
+                              <span
+                                className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-md border text-[9px] font-extrabold shrink-0 ${tb.badgeClass}`}
+                              >
+                                <span>{tb.emoji}</span>
+                                <span>{tb.label}</span>
+                              </span>
+                            );
+                          })()}
                           {isMe && (
                             <span className="px-1.5 py-0.2 rounded bg-sky-500 text-slate-950 text-[10px] font-extrabold">
                               YOU

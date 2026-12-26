@@ -89,7 +89,7 @@ const MARKETPLACE_SECTORS: Array<{ id: MarketplaceSectorId; label: string; desc:
 
 const MINIGAME_ROOMS: Array<{ id: MiniGameKind; lockId: string; name: string; desc: string; icon: string }> = [
   { id: 'coinflip', lockId: 'minigame:coinflip', name: 'CoinFlip Arena', desc: '1v1 Heads vs Tails · Coins & Items', icon: '🪙' },
-  { id: 'tictactoe', lockId: 'minigame:tictactoe', name: 'Tic-Tac-Toe 1v1', desc: 'Classic 3×3 duel · Optional stakes', icon: '⭕' },
+  { id: 'tictactoe', lockId: 'minigame:tictactoe', name: 'Infinity Tic-Tac-Toe', desc: 'Max 3 marks each — 4th deletes oldest!', icon: '∞' },
   { id: 'dotsandboxes', lockId: 'minigame:dotsandboxes', name: 'Dots & Boxes', desc: 'Claim squares in turn-based 1v1', icon: '🔲' },
   { id: 'mills', lockId: 'minigame:mills', name: 'Mills (Morris)', desc: '9-piece board strategy 1v1', icon: '♟️' },
   { id: 'rps', lockId: 'minigame:rps', name: 'Rock-Paper-Scissors', desc: 'Best of 3 · Coins & Items', icon: '✊' },

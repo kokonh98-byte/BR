@@ -3,7 +3,9 @@ class ArcadeAudio {
   public sfxEnabled = true;
   public musicEnabled = false;
   public masterMuted = false;
+  public masterVolume = 1.0;
   public sfxVolume = 0.8;
+  public uiVolume = 0.75;
   public musicVolume = 0.5;
   private musicTimer: number | null = null;
   private step = 0;
@@ -11,12 +13,20 @@ class ArcadeAudio {
   constructor() {
     if (typeof window !== 'undefined') {
       try {
+        const savedMasterVol = window.localStorage.getItem('ballrun_master_vol');
         const savedSfxVol = window.localStorage.getItem('ballrun_sfx_vol');
+        const savedUiVol = window.localStorage.getItem('ballrun_ui_vol');
         const savedMusicVol = window.localStorage.getItem('ballrun_music_vol');
         const savedSfxOn = window.localStorage.getItem('ballrun_sfx_on');
         const savedMasterMuted = window.localStorage.getItem('ballrun_master_muted');
+        if (savedMasterVol !== null && Number.isFinite(Number(savedMasterVol))) {
+          this.masterVolume = Math.max(0, Math.min(1, Number(savedMasterVol)));
+        }
         if (savedSfxVol !== null && Number.isFinite(Number(savedSfxVol))) {
           this.sfxVolume = Math.max(0, Math.min(1, Number(savedSfxVol)));
+        }
+        if (savedUiVol !== null && Number.isFinite(Number(savedUiVol))) {
+          this.uiVolume = Math.max(0, Math.min(1, Number(savedUiVol)));
         }
         if (savedMusicVol !== null && Number.isFinite(Number(savedMusicVol))) {
           this.musicVolume = Math.max(0, Math.min(1, Number(savedMusicVol)));
@@ -70,6 +80,34 @@ class ArcadeAudio {
     }
   }
 
+  setMasterVolume(vol: number) {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 1.0));
+    this.masterVolume = clamped;
+    this.masterMuted = clamped <= 0.001;
+    try {
+      window.localStorage.setItem('ballrun_master_vol', String(clamped));
+      window.localStorage.setItem('ballrun_master_muted', this.masterMuted ? '1' : '0');
+    } catch {
+      // ignore
+    }
+    if (this.masterMuted && this.musicTimer !== null) {
+      window.clearInterval(this.musicTimer);
+      this.musicTimer = null;
+    } else if (!this.masterMuted && this.musicEnabled && this.musicVolume > 0.001 && this.musicTimer === null) {
+      this.setMusic(true);
+    }
+  }
+
+  setUiVolume(vol: number) {
+    const clamped = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 0.75));
+    this.uiVolume = clamped;
+    try {
+      window.localStorage.setItem('ballrun_ui_vol', String(clamped));
+    } catch {
+      // ignore
+    }
+  }
+
   setMusicVolume(vol: number) {
     const clamped = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 0.5));
     this.musicVolume = clamped;
@@ -97,11 +135,20 @@ class ArcadeAudio {
     return this.ctx;
   }
 
-  private tone(freq: number, endFreq: number, dur: number, type: OscillatorType = 'sine', gainVal = 0.14) {
-    if (this.masterMuted || !this.sfxEnabled || this.sfxVolume <= 0.001) return;
+  private tone(
+    freq: number,
+    endFreq: number,
+    dur: number,
+    type: OscillatorType = 'sine',
+    gainVal = 0.14,
+    channel: 'sfx' | 'ui' = 'sfx',
+  ) {
+    if (this.masterMuted || this.masterVolume <= 0.001) return;
+    const chVol = channel === 'ui' ? this.uiVolume : (this.sfxEnabled ? this.sfxVolume : 0);
+    if (chVol <= 0.001) return;
     const ctx = this.getCtx();
     if (!ctx) return;
-    const scaledGain = Math.max(0.002, gainVal * this.sfxVolume);
+    const scaledGain = Math.max(0.002, gainVal * chVol * this.masterVolume);
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
@@ -119,15 +166,15 @@ class ArcadeAudio {
   }
 
   click() {
-    this.tone(540, 720, 0.06, 'triangle', 0.08);
+    this.tone(540, 720, 0.06, 'triangle', 0.08, 'ui');
   }
 
   tab() {
-    this.tone(660, 840, 0.05, 'sine', 0.06);
+    this.tone(660, 840, 0.05, 'sine', 0.06, 'ui');
   }
 
   equip() {
-    this.tone(480, 760, 0.09, 'triangle', 0.09);
+    this.tone(480, 760, 0.09, 'triangle', 0.09, 'ui');
   }
 
   jump(isDouble = false) {
@@ -294,7 +341,7 @@ class ArcadeAudio {
       const gain = ctx.createGain();
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(notes[this.step % notes.length], now);
-      const mGain = Math.max(0.002, 0.07 * this.musicVolume);
+      const mGain = Math.max(0.002, 0.07 * this.musicVolume * this.masterVolume);
       gain.gain.setValueAtTime(mGain, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
       osc.connect(gain);

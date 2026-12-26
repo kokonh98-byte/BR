@@ -28,6 +28,21 @@ import { sound } from '../utils/sound';
 import { CharacterPreview } from './CharacterPreview';
 import { StaffRankBadge, copyPlayerIdToClipboard, formatPlayerId } from './RankBadge';
 import { useSpringClose } from '../hooks/useSpringClose';
+import {
+  PolarAngleAxis,
+  PolarGrid,
+  PolarRadiusAxis,
+  Radar,
+  RadarChart,
+  ResponsiveContainer,
+  Tooltip,
+} from 'recharts';
+import {
+  TITLE_BADGES,
+  VICTORY_ANIMS,
+  getTitleBadgeDef,
+} from '../data/titlesAndVictory';
+import { VictoryBurstBanner } from './ParticleEffects';
 
 export interface AvatarFrameDef {
   id: AvatarFrameId;
@@ -134,6 +149,9 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
   const [favoritePet, setFavoritePet] = useState<string>(
     user.favoritePet && user.favoritePet !== '' ? user.favoritePet : user.dog?.equipped || 'none',
   );
+  const [equippedTitle, setEquippedTitle] = useState<string>(user.equippedTitle || 'rookie');
+  const [victoryAnim, setVictoryAnim] = useState<string>(user.victoryAnim || 'confetti_crown');
+  const [previewVictoryId, setPreviewVictoryId] = useState<string | null>(null);
   const [savingCustom, setSavingCustom] = useState(false);
   const [customFeedback, setCustomFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -177,7 +195,7 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
       const res = await apiFetch<{ user: UserProfile }>('/api/profile/customize', {
         method: 'POST',
         token,
-        body: { bio, avatarFrame, favoritePet },
+        body: { bio, avatarFrame, favoritePet, equippedTitle, victoryAnim },
       });
       if (res.user) {
         onUserUpdate(res.user);
@@ -354,6 +372,15 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
                   </button>
                 )}
                 <StaffRankBadge rank={user.rank} />
+                {(() => {
+                  const tb = getTitleBadgeDef(tab === 'customize' ? equippedTitle : user.equippedTitle);
+                  return (
+                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-extrabold ${tb.badgeClass}`}>
+                      <span>{tb.emoji}</span>
+                      <span>{tb.label}</span>
+                    </span>
+                  );
+                })()}
                 <span className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold ${activeFrame.badgeClass}`}>
                   {activeFrame.name}
                 </span>
@@ -454,6 +481,93 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
                     {user.hasBankAccount ? user.bankBlue : '—'}
                   </div>
                 </div>
+              </div>
+
+              {/* PLAYER STATS RADAR CHART */}
+              <div className="rounded-2xl bg-slate-950/70 border border-slate-800 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <div className="text-[11px] font-extrabold uppercase tracking-wide text-cyan-300">
+                    📊 Player Performance Radar
+                  </div>
+                  <span className="text-[10px] font-bold text-slate-400">
+                    Speed · Agility · Wins · Wealth · Trade Rating
+                  </span>
+                </div>
+                {(() => {
+                  const speedVal = Math.min(100, Math.max(8, Math.round(((user.best || 0) / 2000) * 100)));
+                  const agilityVal = Math.min(100, Math.max(8, Math.round(((user.boxjumps || 0) / 100) * 100)));
+                  const winsVal = Math.min(100, Math.max(8, Math.round(((user.roundsWon || 0) / 15) * 100)));
+                  const wealthVal = Math.min(
+                    100,
+                    Math.max(8, Math.round((((user.gold || 0) + (user.blue || 0) * 25) / 5000) * 100)),
+                  );
+                  const tradeVal = Math.min(
+                    100,
+                    Math.max(10, Math.round(50 + ((user.trustPoints || 0) - (user.scamPoints || 0)) * 12)),
+                  );
+                  const radarData = [
+                    { stat: 'Speed', value: speedVal, fullMark: 100 },
+                    { stat: 'Agility', value: agilityVal, fullMark: 100 },
+                    { stat: 'Wins', value: winsVal, fullMark: 100 },
+                    { stat: 'Wealth', value: wealthVal, fullMark: 100 },
+                    { stat: 'Trade', value: tradeVal, fullMark: 100 },
+                  ];
+                  return (
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
+                      <div className="md:col-span-7 h-56 w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <RadarChart cx="50%" cy="50%" outerRadius="72%" data={radarData}>
+                            <PolarGrid stroke="#334155" />
+                            <PolarAngleAxis
+                              dataKey="stat"
+                              tick={{ fill: '#e2e8f0', fontSize: 12, fontWeight: 700 }}
+                            />
+                            <PolarRadiusAxis
+                              angle={90}
+                              domain={[0, 100]}
+                              tick={{ fill: '#64748b', fontSize: 10 }}
+                              axisLine={false}
+                            />
+                            <Tooltip
+                              contentStyle={{
+                                backgroundColor: '#0f172a',
+                                borderColor: '#38bdf8',
+                                borderRadius: 12,
+                                fontSize: 12,
+                                color: '#f8fafc',
+                              }}
+                              formatter={(val) => [`${val ?? 0} / 100`, 'Rating']}
+                            />
+                            <Radar
+                              name="Rating"
+                              dataKey="value"
+                              stroke="#38bdf8"
+                              strokeWidth={2.5}
+                              fill="#38bdf8"
+                              fillOpacity={0.32}
+                            />
+                          </RadarChart>
+                        </ResponsiveContainer>
+                      </div>
+                      <div className="md:col-span-5 space-y-2 text-xs">
+                        {radarData.map(row => (
+                          <div key={row.stat} className="space-y-0.5">
+                            <div className="flex justify-between font-bold">
+                              <span className="text-slate-300">{row.stat}</span>
+                              <span className="font-num text-cyan-300">{row.value}/100</span>
+                            </div>
+                            <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-all"
+                                style={{ width: `${row.value}%` }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* FULL STATS GRID */}
@@ -674,6 +788,130 @@ export function ProfileModal({ user, token, onUserUpdate, onClose }: ProfileModa
                     );
                   })}
                 </div>
+              </div>
+
+              {/* UNLOCKABLE TITLE BADGE SELECTION */}
+              <div className="rounded-2xl bg-slate-950/60 border border-slate-800 p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-display font-bold text-cyan-300">
+                    <Sparkles className="w-4 h-4" />
+                    <span>Equip Title Badge</span>
+                  </div>
+                  <span className="text-[10px] font-bold text-slate-400">
+                    Shown next to your username in lobbies &amp; leaderboards
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {TITLE_BADGES.map(tb => {
+                    const unlocked = tb.isUnlocked(user);
+                    const selected = equippedTitle === tb.id;
+                    return (
+                      <button
+                        key={tb.id}
+                        type="button"
+                        disabled={!unlocked}
+                        onClick={() => {
+                          if (!unlocked) return;
+                          sound.click();
+                          setEquippedTitle(tb.id);
+                        }}
+                        className={`p-2.5 rounded-xl border text-left transition ${
+                          !unlocked
+                            ? 'bg-slate-900/40 border-slate-800/70 opacity-55 cursor-not-allowed'
+                            : selected
+                              ? 'bg-cyan-500/20 border-cyan-300 ring-1 ring-cyan-300/60 cursor-pointer'
+                              : 'bg-slate-900/80 border-slate-800 hover:border-slate-600 cursor-pointer'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-extrabold ${tb.badgeClass}`}>
+                            <span>{tb.emoji}</span>
+                            <span className="truncate">{tb.label}</span>
+                          </span>
+                          {!unlocked && <Lock className="w-3 h-3 text-slate-500 ml-auto shrink-0" />}
+                        </div>
+                        <div className="text-[10px] text-slate-400 mt-1 truncate">{tb.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* CUSTOM VICTORY ANIMATIONS & TAUNTS */}
+              <div className="rounded-2xl bg-slate-950/60 border border-slate-800 p-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-display font-bold text-fuchsia-300">
+                    <Sparkles className="w-4 h-4" />
+                    <span>Victory Animation &amp; Taunt</span>
+                  </div>
+                  <span className="text-[10px] font-bold text-slate-400">
+                    Plays when you win multiplayer races or mini-games
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {VICTORY_ANIMS.map(va => {
+                    const unlocked = va.isUnlocked(user);
+                    const selected = victoryAnim === va.id;
+                    return (
+                      <div
+                        key={va.id}
+                        className={`rounded-xl border p-2.5 flex items-center justify-between gap-2 transition ${
+                          !unlocked
+                            ? 'bg-slate-900/40 border-slate-800/70 opacity-60'
+                            : selected
+                              ? 'bg-fuchsia-500/20 border-fuchsia-300 ring-1 ring-fuchsia-300/60'
+                              : 'bg-slate-900/80 border-slate-800 hover:border-slate-600'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          disabled={!unlocked}
+                          onClick={() => {
+                            if (!unlocked) return;
+                            sound.click();
+                            setVictoryAnim(va.id);
+                          }}
+                          className={`flex items-center gap-2.5 text-left min-w-0 flex-1 ${unlocked ? 'cursor-pointer' : 'cursor-not-allowed'}`}
+                        >
+                          <div className={`w-10 h-10 rounded-xl bg-gradient-to-br ${va.badgeClass} flex items-center justify-center text-xl shrink-0 shadow`}>
+                            {va.emoji}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                              <span className="truncate">{va.name}</span>
+                              {!unlocked && <Lock className="w-3 h-3 text-slate-400 shrink-0" />}
+                            </div>
+                            <div className="text-[10px] text-amber-200/90 italic truncate">“{va.taunt}”</div>
+                            <div className="text-[9px] text-slate-400 truncate">{va.desc}</div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            sound.victory();
+                            setPreviewVictoryId(va.id);
+                            window.setTimeout(() => {
+                              setPreviewVictoryId(prev => (prev === va.id ? null : prev));
+                            }, 2800);
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 text-[10px] font-extrabold text-amber-300 cursor-pointer shrink-0"
+                        >
+                          ▶ Preview
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+                {previewVictoryId && (
+                  <div className="pt-1">
+                    <VictoryBurstBanner
+                      animId={previewVictoryId}
+                      winnerName={user.username}
+                      subtitle="Victory Animation Preview!"
+                      compact
+                    />
+                  </div>
+                )}
               </div>
 
               {/* SHORT BIO */}

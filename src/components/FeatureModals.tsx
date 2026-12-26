@@ -53,8 +53,10 @@ export function FeatureModals({
   const [reportReason, setReportReason] = useState('');
   const [msg, setMsg] = useState('');
   const [achFilter, setAchFilter] = useState<'all' | 'earned' | 'locked' | AchievementBadgeTier>('all');
+  const [masterVol, setMasterVol] = useState(() => Math.round(sound.masterVolume * 100));
   const [musicVol, setMusicVol] = useState(() => Math.round(sound.musicVolume * 100));
   const [sfxVol, setSfxVol] = useState(() => Math.round(sound.sfxVolume * 100));
+  const [uiVol, setUiVol] = useState(() => Math.round(sound.uiVolume * 100));
   const [musicOn, setMusicOn] = useState(() => sound.musicEnabled);
   const [sfxOn, setSfxOn] = useState(() => sound.sfxEnabled);
   const [masterMuted, setMasterMuted] = useState(() => sound.masterMuted);
@@ -64,8 +66,10 @@ export function FeatureModals({
 
   useEffect(() => {
     if (modal === 'settings') {
+      setMasterVol(Math.round(sound.masterVolume * 100));
       setMusicVol(Math.round(sound.musicVolume * 100));
       setSfxVol(Math.round(sound.sfxVolume * 100));
+      setUiVol(Math.round(sound.uiVolume * 100));
       setMusicOn(sound.musicEnabled);
       setSfxOn(sound.sfxEnabled);
       setMasterMuted(sound.masterMuted);
@@ -618,6 +622,53 @@ export function FeatureModals({
                     onMouseUp={() => sound.coin(false)}
                     onTouchEnd={() => sound.coin(false)}
                     className="w-full accent-emerald-400 cursor-pointer"
+                  />
+                </div>
+                <div className={`space-y-1.5 transition-opacity ${masterMuted ? 'opacity-50' : ''}`}>
+                  <div className="flex items-center justify-between text-xs text-slate-300">
+                    <span>UI Feedback Clicks</span>
+                    <span className="font-num font-bold text-fuchsia-300">
+                      {masterMuted ? 'All Muted' : uiVol > 0 ? `${uiVol}%` : 'Muted'}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={uiVol}
+                    onChange={e => {
+                      const val = Number(e.target.value);
+                      setUiVol(val);
+                      if (masterMuted && val > 0) {
+                        sound.setMasterMuted(false);
+                        setMasterMuted(false);
+                      }
+                      sound.setUiVolume(val / 100);
+                    }}
+                    onMouseUp={() => sound.click()}
+                    onTouchEnd={() => sound.click()}
+                    className="w-full accent-fuchsia-400 cursor-pointer"
+                  />
+                </div>
+                <div className="space-y-1.5 pt-2 border-t border-slate-700/80">
+                  <div className="flex items-center justify-between text-xs text-slate-300">
+                    <span>Master Output Volume</span>
+                    <span className="font-num font-bold text-amber-300">
+                      {masterMuted ? 'Muted' : `${masterVol}%`}
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={masterMuted ? 0 : masterVol}
+                    onChange={e => {
+                      const val = Number(e.target.value);
+                      setMasterVol(val);
+                      sound.setMasterVolume(val / 100);
+                      setMasterMuted(val <= 0);
+                    }}
+                    className="w-full accent-amber-400 cursor-pointer"
                   />
                 </div>
                 <button

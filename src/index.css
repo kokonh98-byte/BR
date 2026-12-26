@@ -440,3 +440,94 @@ html.is-phone-landscape .game-scroll::-webkit-scrollbar {
 html.is-phone-landscape .arcade-btn {
   touch-action: manipulation;
 }
+
+/* ---------- CELEBRATION BURST, STREAK CONFETTI, COIN DROP & MENU FX ---------- */
+@keyframes burst-particle {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+  70% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate3d(var(--bx, 0px), var(--by, 0px), 0) scale(0.2);
+    opacity: 0;
+  }
+}
+
+.animate-burst-particle {
+  animation: burst-particle 1.15s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes streak-confetti {
+  0% {
+    transform: translate3d(0, -16px, 0) rotate(0deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  85% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(18px, 340px, 0) rotate(540deg);
+    opacity: 0;
+  }
+}
+
+.animate-streak-confetti {
+  animation: streak-confetti 1.6s cubic-bezier(0.22, 0.61, 0.36, 1) infinite;
+}
+
+@keyframes coin-drop {
+  0% {
+    transform: translate3d(0, -28px, 0) rotateY(0deg) scale(0.75);
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+    transform: translate3d(0, 20px, 0) rotateY(180deg) scale(1.1);
+  }
+  72% {
+    opacity: 1;
+    transform: translate3d(0, 250px, 0) rotateY(540deg) scale(1);
+  }
+  86% {
+    transform: translate3d(0, 232px, 0) rotateY(640deg) scale(1.06);
+  }
+  100% {
+    transform: translate3d(0, 310px, 0) rotateY(720deg) scale(0.8);
+    opacity: 0;
+  }
+}
+
+.animate-coin-drop {
+  animation: coin-drop 1.45s cubic-bezier(0.25, 0.46, 0.45, 0.94) infinite;
+}
+
+@keyframes menu-spark {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(var(--mx, 0px), var(--my, -20px), 0) scale(0.15);
+    opacity: 0;
+  }
+}
+
+.animate-menu-spark {
+  animation: menu-spark 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-burst-particle,
+  .animate-streak-confetti,
+  .animate-coin-drop,
+  .animate-menu-spark {
+    animation-duration: 0.01ms !important;
+  }
+}
+

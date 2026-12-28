@@ -1,5 +1,22 @@
 import { DOGS, getItemDef, getItemOffset, getSkinDef } from '../data/catalog';
+
 import type { CustomSkinColors, EquippedOutfit, OutfitCategory } from '../types/game';
+import { resolveServerUrl } from '../utils/api';
+
+const skinImageCache = new Map<string, HTMLImageElement>();
+
+function getCachedImage(url: string): HTMLImageElement | null {
+  if (typeof window === 'undefined' || !url) return null;
+  const resolvedUrl = resolveServerUrl(url);
+  let img = skinImageCache.get(resolvedUrl);
+  if (!img) {
+    img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.src = resolvedUrl;
+    skinImageCache.set(resolvedUrl, img);
+  }
+  return img.complete && img.naturalWidth > 0 ? img : null;
+}
 
 const skinImageCache = new Map<string, HTMLImageElement>();
 

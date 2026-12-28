@@ -18,19 +18,6 @@ function getCachedImage(url: string): HTMLImageElement | null {
   return img.complete && img.naturalWidth > 0 ? img : null;
 }
 
-const skinImageCache = new Map<string, HTMLImageElement>();
-
-function getCachedImage(url: string): HTMLImageElement | null {
-  if (typeof window === 'undefined' || !url) return null;
-  let img = skinImageCache.get(url);
-  if (!img) {
-    img = new Image();
-    img.src = url;
-    skinImageCache.set(url, img);
-  }
-  return img.complete && img.naturalWidth > 0 ? img : null;
-}
-
 export interface OverrideItemPreview {
   category: OutfitCategory;
   id: string;

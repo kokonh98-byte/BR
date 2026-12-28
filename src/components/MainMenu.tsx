@@ -202,7 +202,10 @@ export function MainMenu({
   const titleBadge = getTitleBadgeDef(user.equippedTitle);
   const activeSkinDef = getSkinDef(user.skin);
   const activeSkinName = activeSkinDef?.name || 'Classic';
-  const menuBannerUrl = activeSkinDef?.menuImageUrl;
+  const menuBannerUrl = activeSkinDef?.menuImageUrl
+  ? resolveServerUrl(activeSkinDef.menuImageUrl)
+  : undefined;
+
   const favPetId = user.favoritePet && user.favoritePet !== 'none' ? user.favoritePet : user.dog?.equipped;
   const favPetName = favPetId && favPetId !== 'none' ? DOGS.find(d => d.id === favPetId)?.name || favPetId : '';
 

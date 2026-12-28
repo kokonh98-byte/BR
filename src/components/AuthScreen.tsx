@@ -23,6 +23,7 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [referralCode, setReferralCode] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [authConfig, setAuthConfig] = useState<PublicAuthConfig>({
@@ -31,6 +32,19 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
     maintenanceMode: false,
   });
   const bgRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const ref = (params.get('ref') || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+      if (ref) {
+        setReferralCode(ref);
+        setStep('register');
+      }
+    } catch {
+      // ignore URL parse issues
+    }
+  }, []);
 
   useEffect(() => {
     apiFetch<PublicAuthConfig>('/api/auth/config')
@@ -81,11 +95,20 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
       const body =
         step === 'login'
           ? { username, password }
-          : { username, email, password, starterSkin };
-      const res = await apiFetch<{ token: string; user: UserProfile }>(endpoint, {
-        method: 'POST',
-        body,
-      });
+          : {
+              username,
+              email,
+              password,
+              starterSkin,
+              ...(referralCode.trim() ? { referralCode: referralCode.trim().toUpperCase() } : {}),
+            };
+      const res = await apiFetch<{ token: string; user: UserProfile; referralApplied?: boolean; referralMessage?: string }>(
+        endpoint,
+        {
+          method: 'POST',
+          body,
+        },
+      );
       sound.buy();
       onSuccess(res.token, res.user);
     } catch (err) {
@@ -295,6 +318,23 @@ export function AuthScreen({ onSuccess }: AuthScreenProps) {
                   className="w-full px-3.5 py-2.5 rounded-xl border-2 border-sky-400/70 bg-slate-100 text-slate-950 font-bold text-sm focus:outline-none focus:border-sky-300"
                 />
               </div>
+
+              {step === 'register' && (
+                <div>
+                  <label className="block text-xs font-bold text-amber-300 mb-1">
+                    Invite / Referral Code (optional):
+                  </label>
+                  <input
+                    type="text"
+                    value={referralCode}
+                    onChange={e =>
+                      setReferralCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24))
+                    }
+                    placeholder="e.g. KOKO4F2A"
+                    className="w-full px-3.5 py-2 rounded-xl border-2 border-amber-400/70 bg-slate-100 text-slate-950 font-num font-bold text-sm focus:outline-none focus:border-amber-300"
+                  />
+                </div>
+              )}
 
               {error && (
                 <p className="text-xs font-bold text-rose-300 bg-rose-950/60 border border-rose-500/60 rounded-lg px-3 py-2">

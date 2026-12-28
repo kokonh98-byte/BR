@@ -48,6 +48,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { io, type Socket } from 'socket.io-client';
+import { ReferralsAdminTab } from './ReferralsAdminTab';
 import {
   applyCatalogState,
   CREW_COLORS,
@@ -350,6 +351,7 @@ export function AdminPanel({
     | 'auto-giveaway'
     | 'chat-logs'
     | 'avatar-frames'
+    | 'referrals'
     | 'analytics'
     | 'settings'
   >('dashboard');
@@ -779,6 +781,7 @@ export function AdminPanel({
     }
     if (t.tabId === 'dashboard' && (hasAdminPerm('tab_dashboard') || hasAdminPerm('tab_settings'))) {
       visibleTabs.push({ tabId: 'analytics', label: '📊 Analytics' });
+      visibleTabs.push({ tabId: 'referrals', label: '🤝 Referrals' });
     }
   }
   const hasConsoleCommands =
@@ -2330,7 +2333,7 @@ export function AdminPanel({
                   const nextTab = t.tabId as typeof tab;
                   if (nextTab === tab) return;
                   setTab(nextTab);
-                  if (adminToken && nextTab !== 'auto-giveaway' && nextTab !== 'chat-logs' && nextTab !== 'avatar-frames') {
+                  if (adminToken && nextTab !== 'auto-giveaway' && nextTab !== 'chat-logs' && nextTab !== 'avatar-frames' && nextTab !== 'referrals') {
                     loadAll(adminToken).catch(() => {});
                   }
                 }}
@@ -5785,6 +5788,10 @@ export function AdminPanel({
 
         {tab === 'avatar-frames' && (hasAdminPerm('tab_items') || hasAdminPerm('tab_settings')) && adminToken && (
           <AvatarFramesAdminTab token={adminToken} flash={flash} />
+        )}
+
+        {tab === 'referrals' && (hasAdminPerm('tab_dashboard') || hasAdminPerm('tab_settings')) && adminToken && (
+          <ReferralsAdminTab token={adminToken} flash={flash} />
         )}
 
         {/* TAB 4: SERVER SETTINGS & DATABASE */}

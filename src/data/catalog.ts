@@ -349,7 +349,7 @@ export const POWERUP_INFO: Record<
   doubleCoins: { name: '2x Coins', key: 'E', price: 50, icon: '🏅', color: '#eab308', desc: 'Doubles every coin collected for 10s' },
 };
 
-// Escalating 7-day Daily Login Streak Rewards
+// Escalating 7-day Daily Login Streak Rewards (repeats every week with progressive streak multiplier!)
 export const STREAK_REWARDS = [
   { day: 1, gold: 60, blue: 1, packs: 0, spins: 0, xp: 40, bonusItem: false, label: '60 Gold + 1 Blue' },
   { day: 2, gold: 100, blue: 2, packs: 0, spins: 0, xp: 60, bonusItem: false, label: '100 Gold + 2 Blue' },
@@ -359,6 +359,110 @@ export const STREAK_REWARDS = [
   { day: 6, gold: 450, blue: 6, packs: 0, spins: 2, xp: 200, bonusItem: false, label: '450 Gold + 6 Blue + 2 Spins' },
   { day: 7, gold: 750, blue: 10, packs: 1, spins: 3, xp: 350, bonusItem: true, label: '750 Gold + 10 Blue + 1 Pack + 3 Spins + Premium Item' },
 ];
+
+export interface StreakMilestoneDef {
+  days: number;
+  title: string;
+  subtitle: string;
+  gold: number;
+  blue: number;
+  packs: number;
+  spins: number;
+  xp: number;
+  bonusItem: boolean;
+  premiumItem: boolean;
+  tier: 'bronze' | 'gold' | 'emerald' | 'cyan' | 'legendary';
+}
+
+export const STREAK_MILESTONES: StreakMilestoneDef[] = [
+  {
+    days: 3,
+    title: '3-Day Starter Flame',
+    subtitle: 'Momentum Bonus',
+    gold: 150,
+    blue: 3,
+    packs: 0,
+    spins: 1,
+    xp: 150,
+    bonusItem: false,
+    premiumItem: false,
+    tier: 'bronze',
+  },
+  {
+    days: 7,
+    title: '7-Day Champion Vault',
+    subtitle: 'Weekly Loyalty Crown',
+    gold: 750,
+    blue: 10,
+    packs: 1,
+    spins: 3,
+    xp: 350,
+    bonusItem: true,
+    premiumItem: false,
+    tier: 'gold',
+  },
+  {
+    days: 14,
+    title: '14-Day Veteran Chest',
+    subtitle: 'Two-Week Dedication',
+    gold: 1500,
+    blue: 25,
+    packs: 2,
+    spins: 5,
+    xp: 750,
+    bonusItem: true,
+    premiumItem: true,
+    tier: 'emerald',
+  },
+  {
+    days: 21,
+    title: '21-Day Mastery Cache',
+    subtitle: 'Unstoppable Runner',
+    gold: 2500,
+    blue: 50,
+    packs: 2,
+    spins: 7,
+    xp: 1200,
+    bonusItem: true,
+    premiumItem: true,
+    tier: 'cyan',
+  },
+  {
+    days: 30,
+    title: '30-Day Legendary Vault',
+    subtitle: 'Monthly Grand Master',
+    gold: 5000,
+    blue: 150,
+    packs: 3,
+    spins: 10,
+    xp: 2500,
+    bonusItem: true,
+    premiumItem: true,
+    tier: 'legendary',
+  },
+];
+
+export function getStreakMultiplier(streak: number): number {
+  const s = Math.max(1, Math.floor(streak || 1));
+  if (s >= 30) return 2.0;
+  if (s >= 22) return 1.75;
+  if (s >= 15) return 1.5;
+  if (s >= 8) return 1.25;
+  return 1.0;
+}
+
+export function getStreakCycleInfo(streak: number): {
+  cycleDay: number;
+  weekNumber: number;
+  multiplier: number;
+} {
+  const s = Math.max(1, Math.floor(streak || 1));
+  return {
+    cycleDay: ((s - 1) % 7) + 1,
+    weekNumber: Math.floor((s - 1) / 7) + 1,
+    multiplier: getStreakMultiplier(s),
+  };
+}
 
 export const WHEEL_SEGMENTS: WheelSegmentDef[] = [
   { id: 'blue5', label: '5 Blue', weight: 22, color: '#0ea5e9', blue: 5, gold: 0, xp: 0 },

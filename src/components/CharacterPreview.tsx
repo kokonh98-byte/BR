@@ -1,7 +1,7 @@
-import { resolveServerUrl } from '../utils/api';
 import { useEffect, useRef, useState } from 'react';
 import { getItemDef, getItemOffset, getSkinDef, subscribeCatalog } from '../data/catalog';
 import type { CustomSkinColors, EquippedOutfit, OutfitCategory } from '../types/game';
+import { resolveServerUrl } from '../utils/api';
 import { drawItemGlyph, drawRunnerCharacter, type OverrideItemPreview } from '../utils/drawCharacter';
 
 interface CharacterPreviewProps {
@@ -136,8 +136,9 @@ export function ItemThumb({ category, itemId, size = 38 }: ItemThumbProps) {
   if (imgUrl) {
     return (
       <img
-        src={imgUrl}
+        src={resolveServerUrl(imgUrl)}
         alt={def?.name || itemId}
+        crossOrigin="anonymous"
         referrerPolicy="no-referrer"
         style={{ width: size, height: size }}
         className="object-contain rounded pointer-events-none"
@@ -166,8 +167,9 @@ export function SkinThumb({ skinId, size = 48 }: SkinThumbProps) {
   if (thumbUrl) {
     return (
       <img
-        src={thumbUrl}
+        src={resolveServerUrl(thumbUrl)}
         alt={skin.name}
+        crossOrigin="anonymous"
         referrerPolicy="no-referrer"
         style={{ width: size, height: size }}
         className="rounded-lg object-cover pointer-events-none"

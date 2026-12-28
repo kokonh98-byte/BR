@@ -3,11 +3,13 @@ import {
   Award,
   BarChart3,
   Check,
+  Copy,
   Gift,
   Lock,
   Navigation,
   Radio,
   Search,
+  Share2,
   Shirt,
   Sparkles,
   Swords,
@@ -18,7 +20,14 @@ import {
 } from 'lucide-react';
 import type { Socket } from 'socket.io-client';
 import { ACHIEVEMENTS, DOGS, getItemDef, getSkinDef } from '../data/catalog';
-import type { FriendRequestEntry, FriendStatusEntry, OutfitCategory, UserProfile, UserRank } from '../types/game';
+import type {
+  FriendRequestEntry,
+  FriendStatusEntry,
+  OutfitCategory,
+  ReferralMeResponse,
+  UserProfile,
+  UserRank,
+} from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
@@ -84,6 +93,9 @@ export function FriendsModal({
   const [invitedUsernames, setInvitedUsernames] = useState<Record<string, boolean>>({});
   const [giftingUsername, setGiftingUsername] = useState<string | null>(null);
   const [showOnlinePicker, setShowOnlinePicker] = useState(false);
+  const [showInvitePanel, setShowInvitePanel] = useState(false);
+  const [referralInfo, setReferralInfo] = useState<ReferralMeResponse | null>(null);
+  const [copiedInvite, setCopiedInvite] = useState<'link' | 'code' | null>(null);
   const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
 
   const flashStatus = useCallback((text: string, ok = true) => {
@@ -118,7 +130,10 @@ export function FriendsModal({
 
   useEffect(() => {
     refreshData();
-  }, [refreshData]);
+    apiFetch<ReferralMeResponse>('/api/referrals/me', { token })
+      .then(setReferralInfo)
+      .catch(() => {});
+  }, [refreshData, token]);
 
   useEffect(() => {
     if (!socket) return;
@@ -312,6 +327,22 @@ export function FriendsModal({
 
             <button
               type="button"
+              onClick={() => {
+                sound.click();
+                setShowInvitePanel(v => !v);
+              }}
+              className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                showInvitePanel
+                  ? 'bg-amber-400/25 border-amber-400 text-amber-200'
+                  : 'bg-amber-500/15 border-amber-400/50 text-amber-200 hover:bg-amber-500/25'
+              }`}
+            >
+              <Share2 className="w-3.5 h-3.5 text-amber-300" />
+              <span>Invite Player</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowOnlinePicker(v => !v)}
               className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
                 showOnlinePicker
@@ -323,6 +354,77 @@ export function FriendsModal({
               <span>Online Players ({onlineNonFriends.length})</span>
             </button>
           </div>
+
+          {showInvitePanel && (
+            <div className="rounded-xl bg-gradient-to-r from-amber-950/60 via-slate-900 to-sky-950/60 border border-amber-400/50 p-3 space-y-2">
+              {!referralInfo ? (
+                <div className="text-xs text-slate-300">Loading your invite link...</div>
+              ) : !referralInfo.code ? (
+                <div className="text-xs text-amber-200">
+                  Register a full account to unlock your personal invite link and earn referral rewards!
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-display text-sm font-extrabold text-amber-300">
+                        Invite Friends &amp; Earn Rewards
+                      </div>
+                      <div className="text-[11px] text-slate-300">
+                        {referralInfo.enabled
+                          ? `Friend gets ${referralInfo.rewardSummary} · You get ${referralInfo.inviterBonusSummary}`
+                          : 'Referral rewards are currently paused by admin.'}
+                      </div>
+                    </div>
+                    <div className="px-2.5 py-1 rounded-lg bg-slate-950/80 border border-amber-400/40 text-xs font-num font-bold text-amber-200">
+                      Invited: {referralInfo.referralCount}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={referralInfo.inviteUrl}
+                      className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-[11px] font-mono text-sky-200"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(referralInfo.inviteUrl);
+                          setCopiedInvite('link');
+                          flashStatus('Invite link copied!', true);
+                          window.setTimeout(() => setCopiedInvite(null), 1800);
+                        } catch {
+                          flashStatus('Could not copy link', false);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold flex items-center gap-1 cursor-pointer"
+                    >
+                      {copiedInvite === 'link' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedInvite === 'link' ? 'Copied' : 'Copy Link'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(referralInfo.code);
+                          setCopiedInvite('code');
+                          flashStatus(`Code ${referralInfo.code} copied!`, true);
+                          window.setTimeout(() => setCopiedInvite(null), 1800);
+                        } catch {
+                          flashStatus('Could not copy code', false);
+                        }
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-amber-200 text-xs font-num font-bold cursor-pointer"
+                    >
+                      {copiedInvite === 'code' ? '✓ ' : ''}Code: {referralInfo.code}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
 
           {showOnlinePicker && (
             <div className="rounded-xl bg-slate-900 border border-slate-700/80 p-2">

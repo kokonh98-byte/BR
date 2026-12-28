@@ -302,8 +302,6 @@ export function GameCanvas({
   const [recordedReplay, setRecordedReplay] = useState<RecordedReplay | null>(null);
   const [showReplayModal, setShowReplayModal] = useState(false);
 
-  const [isDevWatched, setIsDevWatched] = useState(false);
-
   useEffect(() => {
     return () => {
       recorderRef.current?.cancel();
@@ -328,19 +326,6 @@ export function GameCanvas({
     const id = window.setInterval(sendMeta, 2000);
     return () => window.clearInterval(id);
   }, [socket, mode, phase]);
-
-  // Track active staff spectate state for the subtle on-screen indicator (capture handled globally by liveScreenStream)
-  useEffect(() => {
-    if (!socket) return;
-    const onWatchActive = (d: { active?: boolean }) => {
-      setIsDevWatched(Boolean(d?.active));
-    };
-    socket.on('dev:watch_active', onWatchActive);
-    return () => {
-      socket.off('dev:watch_active', onWatchActive);
-      setIsDevWatched(false);
-    };
-  }, [socket]);
 
   const startAutoRecording = useCallback(() => {
     if (!autoRecordEnabledRef.current || autoRecordDisabledByUserRef.current) return;
@@ -4382,13 +4367,6 @@ export function GameCanvas({
             </button>
           </div>
           </div>
-        </div>
-      )}
-
-      {isDevWatched && (
-        <div className="absolute bottom-2 left-2 z-20 px-2 py-0.5 rounded-full bg-cyan-950/85 border border-cyan-400/60 text-cyan-200 text-[10px] font-bold flex items-center gap-1.5 pointer-events-none">
-          <span className="w-1.5 h-1.5 rounded-full bg-cyan-300 animate-pulse" />
-          <span>Staff spectating game</span>
         </div>
       )}
 

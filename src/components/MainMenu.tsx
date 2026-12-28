@@ -21,7 +21,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { DOGS, getSkinCardTheme, getSkinDef, subscribeCatalog, xpForNextLevel } from '../data/catalog';
+import { DOGS, getSkinCardTheme, getSkinDef, getStreakCycleInfo, subscribeCatalog, xpForNextLevel } from '../data/catalog';
 import { canEnterAdminPanel, type UserProfile } from '../types/game';
 import { drawRunnerCharacter } from '../utils/drawCharacter';
 import { drawScenery } from '../utils/drawScenery';
@@ -197,6 +197,7 @@ export function MainMenu({
 
   const todayKey = new Date().toISOString().slice(0, 10);
   const streakReady = user.lastStreakClaimDate !== todayKey;
+  const { cycleDay: streakCycleDay, multiplier: streakMultiplier } = getStreakCycleInfo(user.loginStreak || 1);
   const claimableQuests = (user.dailyQuests?.quests || []).filter(q => q.progress >= q.target && !q.claimed).length;
   const theme = getSkinCardTheme(user.skin);
   const frameDef = getAvatarFrameDef(user.avatarFrame);
@@ -256,7 +257,9 @@ export function MainMenu({
           >
             <Flame className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-orange-500 text-orange-500" />
             <span className="font-num text-[11px] sm:text-xs font-extrabold whitespace-nowrap">
-              {streakReady ? `Claim Day ${Math.min(7, user.loginStreak || 1)}!` : `Streak: ${user.loginStreak || 1}d`}
+              {streakReady
+                ? `Claim Day ${streakCycleDay}${streakMultiplier > 1 ? ` · ${streakMultiplier}×` : ''}!`
+                : `Streak: ${user.loginStreak || 1}d${streakMultiplier > 1 ? ` · ${streakMultiplier}×` : ''}`}
             </span>
           </button>
 
@@ -532,7 +535,7 @@ export function MainMenu({
                       }`}
                     >
                       <Flame className="w-3.5 h-3.5 fill-orange-500" />
-                      {user.loginStreak || 1}d{streakReady ? ' · Claim!' : ''}
+                      {user.loginStreak || 1}d{streakMultiplier > 1 ? ` · ${streakMultiplier}×` : ''}{streakReady ? ' · Claim!' : ''}
                     </button>
                   </div>
                   <div

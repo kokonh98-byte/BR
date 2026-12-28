@@ -1,5 +1,5 @@
-// Standalone launcher for the Ball Run Express + Socket.IO server.
-// Runs directly on Node.js >= 22.18.0 with native TypeScript execution (no Render required).
+// Standalone launcher for the Ball Run Express + Socket.IO server (Railway / local).
+// Runs directly on Node.js >= 22.18.0 with native TypeScript execution.
 // Load .env from /server/.env first, falling back to repo root .env.
 import 'dotenv/config';
 import path from 'node:path';

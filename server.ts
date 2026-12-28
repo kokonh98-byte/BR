@@ -159,7 +159,10 @@ app.use((req, res, next) => {
   next();
 });
 app.use(express.json({ limit: '15mb' }));
-app.use('/uploads', express.static(UPLOADS_DIR));
+app.use('/uploads', (_req, res, next) => {
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  next();
+}, express.static(UPLOADS_DIR));
 app.get('/uploads/:filename', async (req, res) => {
   try {
     const file = await store.getUploadByFilename(req.params.filename);
@@ -169,6 +172,7 @@ app.get('/uploads/:filename', async (req, res) => {
     }
     res.setHeader('Content-Type', file.contentType);
     res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.send(file.buffer);
   } catch {
     res.status(500).end();
@@ -351,15 +355,62 @@ app.get('/api/auth/config', (_req, res) => {
   res.json(store.getPublicAuthConfig());
 });
 
-app.post('/api/register', (req, res) => {
+app.post('/api/register', async (req, res) => {
   const ip = getClientIp(req);
   const ua = String(req.headers['user-agent'] || '');
-  const r = store.register(req.body?.username, req.body?.email, req.body?.password, req.body?.starterSkin, ip, ua);
+  const refCode = typeof req.body?.referralCode === 'string' ? req.body.referralCode : undefined;
+  const r = store.register(req.body?.username, req.body?.email, req.body?.password, req.body?.starterSkin, ip, ua, refCode);
   if ('error' in r) {
     res.status(String(r.error || '').includes('IP address is banned') ? 403 : 400).json(r);
     return;
   }
-  res.json(r);
+  await store.flushPendingSave();
+  if (r.referralResult?.applied && r.referralResult.inviterUsername && r.referralResult.inviterUser) {
+    pushUpdatedUserToSockets(r.referralResult.inviterUsername, r.referralResult.inviterUser);
+    emitToUsername(r.referralResult.inviterUsername, 'friends:updated', {});
+    emitToUsername(r.referralResult.inviterUsername, 'server:alert', {
+      title: 'Referral Reward!',
+      message: `${r.user.username} joined with your invite link!`,
+    });
+  }
+  res.json({
+    token: r.token,
+    user: r.user,
+    referralApplied: Boolean(r.referralResult?.applied),
+    referralMessage: r.referralResult?.applied
+      ? `Invite reward unlocked! (${r.referralResult.rewardSummary})`
+      : undefined,
+  });
+});
+
+// ---------- FRIEND INVITE / REFERRAL ROUTES ----------
+app.get('/api/referrals/me', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const info = store.getUserReferralInfo(user.username);
+  if ('error' in info) {
+    res.status(404).json(info);
+    return;
+  }
+  res.json(info);
+});
+
+app.get('/api/admin/referrals', requireAdmin, (_req, res) => {
+  res.json(store.getReferralAdminData());
+});
+
+app.put('/api/admin/referrals/config', requireAdmin, async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const next = store.updateReferralConfig({
+    enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+    rewardType: body.rewardType === 'gold' || body.rewardType === 'blue' || body.rewardType === 'item' ? body.rewardType : undefined,
+    rewardAmount: typeof body.rewardAmount === 'number' || typeof body.rewardAmount === 'string' ? Number(body.rewardAmount) : undefined,
+    inviterBonusAmount: typeof body.inviterBonusAmount === 'number' || typeof body.inviterBonusAmount === 'string' ? Number(body.inviterBonusAmount) : undefined,
+    rewardItemCategory: typeof body.rewardItemCategory === 'string' ? (body.rewardItemCategory as NonNullable<Parameters<typeof store.updateReferralConfig>[0]['rewardItemCategory']>) : undefined,
+    rewardItemId: typeof body.rewardItemId === 'string' ? body.rewardItemId : undefined,
+    preventSameIp: typeof body.preventSameIp === 'boolean' ? body.preventSameIp : undefined,
+  });
+  await store.flushPendingSave();
+  res.json({ ...store.getReferralAdminData(), config: next });
 });
 
 app.post('/api/login', (req, res) => {
@@ -647,6 +698,19 @@ app.post('/api/streak/claim', requireAuth, async (req, res) => {
     res.status(400).json(r);
     return;
   }
+  await store.flushPendingSave();
+  res.json(r);
+});
+
+app.post('/api/streak/claim-milestone', requireAuth, async (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const days = Number(req.body?.days || 0);
+  const r = await store.claimStreakMilestone(user.username, days);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  await store.flushPendingSave();
   res.json(r);
 });
 
@@ -1288,7 +1352,7 @@ app.get('/api/crews', (req, res) => {
   res.json(store.getCrewsState(u?.username));
 });
 
-app.post('/api/crews/create', requireAuth, (req, res) => {
+app.post('/api/crews/create', requireAuth, async (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
   const r = store.createCrew(user.username, {
     name: String(req.body?.name || ''),
@@ -1301,6 +1365,7 @@ app.post('/api/crews/create', requireAuth, (req, res) => {
     res.status(400).json(r);
     return;
   }
+  await store.flushPendingSave();
   if (r.user) pushUpdatedUserToSockets(user.username, r.user);
   io.emit('crews:updated');
   res.json(r);
@@ -3640,16 +3705,8 @@ const socketPlayerMeta = new Map<
   string,
   { screen: string; phase?: string; score?: number; gold?: number; blue?: number; updatedAt: number }
 >();
-type StreamQualityMode = 'hd' | 'fast' | 'low';
-function normalizeStreamQuality(raw: unknown, fallbackHd = false): StreamQualityMode {
-  if (raw === 'hd' || raw === 'fast' || raw === 'low') return raw;
-  return fallbackHd ? 'hd' : 'fast';
-}
-const QUALITY_RANK: Record<StreamQualityMode, number> = { low: 0, fast: 1, hd: 2 };
-
+const socketConnectedAt = new Map<string, number>();
 const devMonitorSockets = new Set<string>();
-const devWatchMap = new Map<string, Map<string, boolean>>(); // targetSocketId -> Map<watcherSocketId, isHd>
-const devWatchQualityMap = new Map<string, StreamQualityMode>(); // watcherSocketId -> quality preset
 
 function isSocketDevMonitorAuthorized(sock: { id: string; isAdminSocket?: boolean; username?: string }): boolean {
   if (sock.isAdminSocket) return true;
@@ -3663,18 +3720,32 @@ function buildLivePlayersSnapshot() {
   const seen = new Set<string>();
   const out: Array<{
     username: string;
+    playerId?: number;
     skin: string;
+    equipped: Record<string, string>;
+    customColors?: { enabled?: boolean; primary: string; secondary: string; glow?: string };
+    dogId?: string;
+    avatarFrame?: string;
     level: number;
     rank: string;
     screen: string;
     location: string;
+    activityDetail: string;
     status: 'playing' | 'lobby' | 'idle';
     phase: string;
     score: number;
     gold: number;
     blue: number;
-    canStreamCanvas: boolean;
-    watchedCount: number;
+    best: number;
+    gamesPlayed: number;
+    roundsWon: number;
+    roundsLost: number;
+    crewTag?: string;
+    crewName?: string;
+    crewColor?: string;
+    bio?: string;
+    roomPeers: string[];
+    onlineSince: number;
     isStaff: boolean;
   }> = [];
 
@@ -3693,99 +3764,145 @@ function buildLivePlayersSnapshot() {
     const mg = socketMiniGameTable.get(s.id);
     const wp = worldPlayers.get(s.id);
     let raceRoom = '';
+    let racePeers: string[] = [];
     for (const [rid, lobby] of raceLobbies.entries()) {
       if (lobby.players.has(s.id)) {
         raceRoom = rid;
+        racePeers = [...lobby.players.values()]
+          .map(p => p.username)
+          .filter(n => n.toLowerCase() !== key);
         break;
       }
     }
 
     let location = 'Main Menu';
+    let activityDetail = 'Browsing the Main Menu';
     let status: 'playing' | 'lobby' | 'idle' = 'idle';
-    const canStreamCanvas = true;
+    let roomPeers: string[] = [];
 
     if (screen === 'single') {
-      location = meta?.score ? `Singleplayer · ${Math.floor(meta.score)}m` : 'Singleplayer Run';
+      const dist = meta?.score ? Math.floor(meta.score) : 0;
+      location = dist ? `Singleplayer · ${dist}m` : 'Singleplayer Run';
       status = meta?.phase === 'playing' || meta?.phase === 'countdown' ? 'playing' : 'lobby';
+      activityDetail =
+        meta?.phase === 'playing'
+          ? `Running solo match (${dist}m)`
+          : meta?.phase === 'countdown'
+            ? 'Starting singleplayer countdown'
+            : meta?.phase === 'gameover'
+              ? `Finished solo run (${dist}m)`
+              : 'In Singleplayer screen';
     } else if (screen === 'multi' || raceRoom) {
       const label = raceRoom ? (raceRoom.startsWith('private-') ? 'Private Race' : raceRoom) : 'Race Lobby';
-      location = meta?.score && meta?.phase === 'playing' ? `${label} · ${Math.floor(meta.score)}m` : label;
+      const dist = meta?.score ? Math.floor(meta.score) : 0;
+      location = dist && meta?.phase === 'playing' ? `${label} · ${dist}m` : label;
       status = meta?.phase === 'playing' || meta?.phase === 'countdown' ? 'playing' : 'lobby';
+      roomPeers = racePeers.slice(0, 8);
+      activityDetail =
+        racePeers.length > 0
+          ? `${status === 'playing' ? 'Racing' : 'In lobby'} with ${racePeers.slice(0, 4).join(', ')}${racePeers.length > 4 ? ` +${racePeers.length - 4}` : ''}`
+          : status === 'playing'
+            ? `In multiplayer race (${dist}m)`
+            : 'Waiting in Multiplayer Race lobby';
     } else if (mg) {
       const tbl = miniGameTables.get(mg.tableId);
       location = tbl ? `${MINIGAME_DISPLAY[tbl.gameKind]} Table` : 'Mini-Game Table';
       status = tbl && tbl.status !== 'open' ? 'playing' : 'lobby';
+      const peers = tbl
+        ? [tbl.heads?.username, tbl.tails?.username]
+            .filter((n): n is string => Boolean(n && n.toLowerCase() !== key))
+        : [];
+      roomPeers = peers;
+      activityDetail = tbl
+        ? `${tbl.status === 'open' ? 'Waiting at' : 'Playing'} ${MINIGAME_DISPLAY[tbl.gameKind]}${peers.length ? ` vs ${peers.join(', ')}` : ''}`
+        : 'Sitting at a mini-game table';
     } else if (mp) {
       location = `${MINIGAME_DISPLAY[mp.gameKind]} Plaza`;
       status = 'lobby';
+      const peers = [...miniGamePlazaPlayers.values()]
+        .filter(p => p.gameKind === mp.gameKind && p.username.toLowerCase() !== key)
+        .map(p => p.username);
+      roomPeers = peers.slice(0, 8);
+      activityDetail = `In ${MINIGAME_DISPLAY[mp.gameKind]} plaza (${peers.length + 1} here)`;
     } else if (mt) {
       location = `Market · ${MARKET_SECTOR_DISPLAY[mt.sectorId]}`;
       status = 'lobby';
+      const peers = [...marketTraders.values()]
+        .filter(p => p.sectorId === mt.sectorId && p.username.toLowerCase() !== key)
+        .map(p => p.username);
+      roomPeers = peers.slice(0, 8);
+      activityDetail = `Trading in ${MARKET_SECTOR_DISPLAY[mt.sectorId]} (${peers.length + 1} traders)`;
     } else if (wp) {
       location = `Open World · ${wp.roomId}`;
       status = 'lobby';
+      const peers = [...worldPlayers.values()]
+        .filter(p => p.roomId === wp.roomId && p.username.toLowerCase() !== key)
+        .map(p => p.username);
+      roomPeers = peers.slice(0, 8);
+      activityDetail = `Exploring ${wp.roomId} (${peers.length + 1} players)`;
     } else if (biddingUsers.has(s.id)) {
       location = 'Auction House';
       status = 'lobby';
+      activityDetail = 'Watching / bidding in Live Auction House';
     } else if (screen === 'editor') {
       location = 'Level Editor';
+      activityDetail = 'Building a custom level in Level Editor';
     } else if (screen === 'browser') {
       location = 'Custom Levels';
+      activityDetail = 'Browsing community custom levels';
     } else if (screen === 'inventory') {
       location = 'Inventory';
+      activityDetail = 'Customizing outfit & skins in Inventory';
+    } else if (screen === 'shop' || screen === 'store') {
+      location = 'Shop';
+      activityDetail = 'Browsing items & skins in the Shop';
+    } else if (screen === 'packs') {
+      location = 'Mystery Packs';
+      activityDetail = 'Opening / browsing Mystery Packs';
+    } else if (screen === 'crews') {
+      location = 'Run Crews';
+      activityDetail = 'Viewing Run Crews';
     } else if (screen === 'admin') {
       location = 'Admin Panel';
+      activityDetail = 'Managing server inside Admin Panel';
     } else if (screen && screen !== 'menu') {
-      location = screen.charAt(0).toUpperCase() + screen.slice(1);
+      const cap = screen.charAt(0).toUpperCase() + screen.slice(1);
+      location = cap;
+      activityDetail = `Viewing ${cap}`;
     }
 
-    const watchers = devWatchMap.get(s.id)?.size || 0;
     out.push({
       username: uname,
+      playerId: u?.playerId,
       skin: u?.skin || 'default',
+      equipped: u?.equipped ? { ...u.equipped } : {},
+      customColors: u?.customColors ? { ...u.customColors } : undefined,
+      dogId: u?.dog?.equipped && u.dog.equipped !== 'none' ? u.dog.equipped : undefined,
+      avatarFrame: u?.avatarFrame,
       level: u?.level || 1,
       rank: u?.rank || 'player',
       screen,
       location,
+      activityDetail,
       status,
       phase: meta?.phase || '',
       score: Math.floor(meta?.score || 0),
       gold: Math.floor(meta?.gold || u?.gold || 0),
       blue: Math.floor(meta?.blue || u?.blue || 0),
-      canStreamCanvas,
-      watchedCount: watchers,
+      best: Math.floor(u?.best || 0),
+      gamesPlayed: Math.floor(u?.gamesPlayed || 0),
+      roundsWon: Math.floor(u?.roundsWon || 0),
+      roundsLost: Math.floor(u?.roundsLost || 0),
+      crewTag: u?.crewTag,
+      crewName: u?.crewName,
+      crewColor: u?.crewColor,
+      bio: u?.bio || '',
+      roomPeers,
+      onlineSince: socketConnectedAt.get(s.id) || Date.now(),
       isStaff: isDevMonitorRank(u?.rank),
     });
   }
   return out;
-}
-
-function emitWatchActiveState(targetSid: string) {
-  const watchers = devWatchMap.get(targetSid);
-  if (!watchers || watchers.size === 0) {
-    io.to(targetSid).emit('dev:watch_active', {
-      active: false,
-      hd: false,
-      quality: 'fast' as StreamQualityMode,
-      watcherIds: [],
-    });
-    return;
-  }
-  let bestQuality: StreamQualityMode = 'low';
-  let wantHd = false;
-  for (const [wSid, hdFlag] of watchers.entries()) {
-    const q = devWatchQualityMap.get(wSid) || (hdFlag ? 'hd' : 'fast');
-    if (QUALITY_RANK[q] > QUALITY_RANK[bestQuality]) {
-      bestQuality = q;
-    }
-    if (hdFlag || q === 'hd') wantHd = true;
-  }
-  io.to(targetSid).emit('dev:watch_active', {
-    active: true,
-    hd: wantHd,
-    quality: bestQuality,
-    watcherIds: [...watchers.keys()],
-  });
 }
 
 function broadcastDevPlayersList() {
@@ -3806,22 +3923,6 @@ setInterval(() => {
     broadcastDevPlayersList();
   }
 }, 2000);
-
-function detachDevWatcher(watcherSid: string, targetUsername?: string) {
-  const lowerTarget = targetUsername ? targetUsername.toLowerCase() : '';
-  for (const [targetSid, watchers] of [...devWatchMap.entries()]) {
-    if (!watchers.has(watcherSid)) continue;
-    if (lowerTarget) {
-      const tName = (onlineUsers.get(targetSid) || '').toLowerCase();
-      if (tName !== lowerTarget) continue;
-    }
-    watchers.delete(watcherSid);
-    if (watchers.size === 0) {
-      devWatchMap.delete(targetSid);
-    }
-    emitWatchActiveState(targetSid);
-  }
-}
 
 function isPlayerBusyInGame(socketId: string): boolean {
   const screen = socketPlayerScreen.get(socketId);
@@ -6556,7 +6657,8 @@ io.on('connection', socket => {
     socketSessionTokens.set(socket.id, token);
     socket.join('lobby');
     onlineUsers.set(socket.id, u.username);
-    // Automatically register authorized Owner/Developer/Admin sockets for live monitoring (eliminates race condition!)
+    socketConnectedAt.set(socket.id, Date.now());
+    // Automatically register authorized Owner/Developer/Admin sockets for live telemetry monitor
     if (isDevMonitorRank(u.rank)) {
       devMonitorSockets.add(socket.id);
       socket.emit('dev:players_list', { players: buildLivePlayersSnapshot(), ts: Date.now() });
@@ -6632,237 +6734,6 @@ io.on('connection', socket => {
 
   socket.on('dev:players_unsubscribe', () => {
     devMonitorSockets.delete(socket.id);
-  });
-
-  socket.on(
-    'dev:watch_set',
-    async (payload: {
-      token?: string;
-      usernames?: string[];
-      hdUser?: string | null;
-      quality?: StreamQualityMode;
-    }) => {
-      const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
-      let allowed = isSocketDevMonitorAuthorized(ext);
-      if (!allowed && payload?.token) {
-        allowed = await authorizeDevToken(String(payload.token));
-        if (allowed) ext.isAdminSocket = true;
-      }
-      if (!allowed) return;
-
-      const reqUsers = Array.isArray(payload?.usernames)
-        ? payload.usernames.slice(0, 4).map(u => String(u || '').trim()).filter(Boolean)
-        : [];
-      const hdLower = payload?.hdUser ? String(payload.hdUser).trim().toLowerCase() : '';
-      const q = normalizeStreamQuality(payload?.quality, Boolean(hdLower));
-      devWatchQualityMap.set(socket.id, q);
-
-      detachDevWatcher(socket.id);
-      for (const targetUsername of reqUsers) {
-        const targets = findSocketsByUsername(targetUsername);
-        const wantHd = q === 'hd' || targetUsername.toLowerCase() === hdLower;
-        for (const tSid of targets) {
-          let map = devWatchMap.get(tSid);
-          if (!map) {
-            map = new Map();
-            devWatchMap.set(tSid, map);
-          }
-          map.set(socket.id, wantHd);
-          emitWatchActiveState(tSid);
-        }
-      }
-      broadcastDevPlayersList();
-    },
-  );
-
-  socket.on('dev:watch_start', async (payload: { token?: string; targetUsername?: string; hd?: boolean }) => {
-    const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
-    let allowed = isSocketDevMonitorAuthorized(ext);
-    if (!allowed && payload?.token) {
-      allowed = await authorizeDevToken(String(payload.token));
-      if (allowed) ext.isAdminSocket = true;
-    }
-    if (!allowed) return;
-
-    const targetUsername = String(payload?.targetUsername || '').trim();
-    if (!targetUsername) return;
-    detachDevWatcher(socket.id);
-    const targets = findSocketsByUsername(targetUsername);
-    for (const tSid of targets) {
-      let map = devWatchMap.get(tSid);
-      if (!map) {
-        map = new Map();
-        devWatchMap.set(tSid, map);
-      }
-      map.set(socket.id, Boolean(payload?.hd));
-      emitWatchActiveState(tSid);
-    }
-    broadcastDevPlayersList();
-  });
-
-  socket.on('dev:watch_stop', (payload?: { targetUsername?: string }) => {
-    detachDevWatcher(socket.id, payload?.targetUsername);
-    broadcastDevPlayersList();
-  });
-
-  socket.on(
-    'player:input_event',
-    (payload: {
-      kind?: 'move' | 'click' | 'key';
-      x?: number;
-      y?: number;
-      label?: string;
-      screen?: string;
-    }) => {
-      const watchers = devWatchMap.get(socket.id);
-      if (!watchers || watchers.size === 0) return;
-      const uname = (socket as typeof socket & { username?: string }).username || onlineUsers.get(socket.id);
-      if (!uname) return;
-      const kind = payload?.kind === 'click' || payload?.kind === 'key' ? payload.kind : 'move';
-      const x = Math.max(0, Math.min(1, Number(payload?.x) || 0));
-      const y = Math.max(0, Math.min(1, Number(payload?.y) || 0));
-      const label = typeof payload?.label === 'string' ? payload.label.slice(0, 48) : '';
-      const screen = typeof payload?.screen === 'string' ? payload.screen.slice(0, 24) : '';
-      for (const wSid of [...watchers.keys()]) {
-        const ws = io.sockets.sockets.get(wSid);
-        if (!ws) {
-          watchers.delete(wSid);
-          continue;
-        }
-        ws.emit('dev:player_input', {
-          username: uname,
-          kind,
-          x,
-          y,
-          label,
-          screen,
-          ts: Date.now(),
-        });
-      }
-    },
-  );
-
-  socket.on('player:canvas_frame', (payload: { frame?: string; phase?: string; score?: number; gold?: number; blue?: number }) => {
-    const watchers = devWatchMap.get(socket.id);
-    if (!watchers || watchers.size === 0) return;
-    const frame = typeof payload?.frame === 'string' ? payload.frame : '';
-    if (!frame.startsWith('data:image/jpeg;base64,') || frame.length > 560_000) return;
-    const uname = (socket as typeof socket & { username?: string }).username || onlineUsers.get(socket.id);
-    if (!uname) return;
-    const score = Number.isFinite(Number(payload?.score)) ? Math.floor(Number(payload.score)) : undefined;
-    const gold = Number.isFinite(Number(payload?.gold)) ? Math.floor(Number(payload.gold)) : undefined;
-    const blue = Number.isFinite(Number(payload?.blue)) ? Math.floor(Number(payload.blue)) : undefined;
-    const phase = typeof payload?.phase === 'string' ? payload.phase.slice(0, 24) : undefined;
-    const prev = socketPlayerMeta.get(socket.id);
-    socketPlayerMeta.set(socket.id, {
-      screen: prev?.screen || socketPlayerScreen.get(socket.id) || 'menu',
-      phase: phase ?? prev?.phase,
-      score: score ?? prev?.score,
-      gold: gold ?? prev?.gold,
-      blue: blue ?? prev?.blue,
-      updatedAt: Date.now(),
-    });
-    for (const wSid of [...watchers.keys()]) {
-      const ws = io.sockets.sockets.get(wSid);
-      if (!ws) {
-        watchers.delete(wSid);
-        continue;
-      }
-      ws.emit('dev:canvas_frame', {
-        username: uname,
-        frame,
-        phase: phase || '',
-        score: score ?? 0,
-        gold: gold ?? 0,
-        blue: blue ?? 0,
-        ts: Date.now(),
-      });
-    }
-  });
-
-  // ===== STRICTLY STAFF-VERIFIED WEBRTC LIVE SCREEN SIGNALING =====
-  socket.on(
-    'dev:webrtc_request',
-    async (payload?: {
-      token?: string;
-      targetUsername?: string;
-      quality?: StreamQualityMode;
-      forceRestart?: boolean;
-    }) => {
-      const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
-      let allowed = isSocketDevMonitorAuthorized(ext);
-      if (!allowed && payload?.token) {
-        allowed = await authorizeDevToken(String(payload.token));
-        if (allowed) ext.isAdminSocket = true;
-      }
-      if (!allowed) return;
-      const targetUsername = String(payload?.targetUsername || '').trim();
-      if (!targetUsername) return;
-      const q = payload?.quality
-        ? normalizeStreamQuality(payload.quality)
-        : devWatchQualityMap.get(socket.id) || 'fast';
-      devWatchQualityMap.set(socket.id, q);
-      const targets = findSocketsByUsername(targetUsername);
-      for (const tSid of targets) {
-        const watchers = devWatchMap.get(tSid);
-        if (!watchers || !watchers.has(socket.id)) continue;
-        io.to(tSid).emit('player:webrtc_request', {
-          watcherSid: socket.id,
-          hd: q === 'hd' || Boolean(watchers.get(socket.id)),
-          quality: q,
-          forceRestart: Boolean(payload?.forceRestart),
-        });
-      }
-    },
-  );
-
-  socket.on('player:webrtc_offer', (payload?: { watcherSid?: string; sdp?: unknown }) => {
-    const watcherSid = String(payload?.watcherSid || '').trim();
-    if (!watcherSid || !payload?.sdp || typeof payload.sdp !== 'object') return;
-    const watchers = devWatchMap.get(socket.id);
-    if (!watchers || !watchers.has(watcherSid)) return;
-    const ws = io.sockets.sockets.get(watcherSid);
-    if (!ws) {
-      watchers.delete(watcherSid);
-      return;
-    }
-    const uname = (socket as typeof socket & { username?: string }).username || onlineUsers.get(socket.id);
-    if (!uname) return;
-    ws.emit('dev:webrtc_offer', {
-      username: uname,
-      fromSid: socket.id,
-      sdp: payload.sdp,
-    });
-  });
-
-  socket.on('dev:webrtc_answer', async (payload?: { token?: string; targetSid?: string; sdp?: unknown }) => {
-    const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
-    let allowed = isSocketDevMonitorAuthorized(ext);
-    if (!allowed && payload?.token) {
-      allowed = await authorizeDevToken(String(payload.token));
-      if (allowed) ext.isAdminSocket = true;
-    }
-    if (!allowed) return;
-    const targetSid = String(payload?.targetSid || '').trim();
-    if (!targetSid || !payload?.sdp || typeof payload.sdp !== 'object') return;
-    const watchers = devWatchMap.get(targetSid);
-    if (!watchers || !watchers.has(socket.id)) return;
-    io.to(targetSid).emit('player:webrtc_answer', {
-      watcherSid: socket.id,
-      sdp: payload.sdp,
-    });
-  });
-
-  socket.on('webrtc:ice', (payload?: { toSid?: string; candidate?: unknown }) => {
-    const toSid = String(payload?.toSid || '').trim();
-    if (!toSid || !payload?.candidate || typeof payload.candidate !== 'object') return;
-    const isWatcherToTarget = Boolean(devWatchMap.get(toSid)?.has(socket.id));
-    const isTargetToWatcher = Boolean(devWatchMap.get(socket.id)?.has(toSid));
-    if (!isWatcherToTarget && !isTargetToWatcher) return;
-    io.to(toSid).emit('webrtc:ice', {
-      fromSid: socket.id,
-      candidate: payload.candidate,
-    });
   });
 
   socket.on('admin:offer_chat', (payload: { offerId?: string; text?: string }) => {
@@ -9745,9 +9616,6 @@ io.on('connection', socket => {
         updatedAt: Date.now(),
       });
       if (screen && screen !== prev?.screen) {
-        if (devWatchMap.has(socket.id)) {
-          emitWatchActiveState(socket.id);
-        }
         broadcastDevPlayersList();
       }
     },
@@ -9756,21 +9624,11 @@ io.on('connection', socket => {
   socket.on('disconnect', () => {
     const leavingUsername = onlineUsers.get(socket.id);
     onlineUsers.delete(socket.id);
+    socketConnectedAt.delete(socket.id);
     socketSessionTokens.delete(socket.id);
     socketPlayerScreen.delete(socket.id);
     socketPlayerMeta.delete(socket.id);
     devMonitorSockets.delete(socket.id);
-    devWatchQualityMap.delete(socket.id);
-    detachDevWatcher(socket.id);
-    const watchersOfLeaving = devWatchMap.get(socket.id);
-    if (watchersOfLeaving) {
-      devWatchMap.delete(socket.id);
-      if (leavingUsername) {
-        for (const wSid of watchersOfLeaving.keys()) {
-          io.to(wSid).emit('dev:watch_ended', { username: leavingUsername });
-        }
-      }
-    }
     broadcastDevPlayersList();
     socketIps.delete(socket.id);
     if (biddingUsers.delete(socket.id)) {

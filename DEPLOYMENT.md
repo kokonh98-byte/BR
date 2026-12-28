@@ -1,66 +1,54 @@
-# Ball Run — GitHub Pages + Standalone Socket.IO Server Setup
+# Ball Run — GitHub Pages + Railway + Supabase Setup
 
-All Render-specific configuration (`render.yaml`) has been removed. The app now connects via a single `SERVER_URL` setting, keeps active rooms/matches/chat/positions in server RAM over **Socket.IO**, and uses **Supabase** strictly for persistent data (profiles, stats, inventory, leaderboards, and final match results).
-
-> **Note:** The root Vite/React files remain at the repository root so live preview and builds continue working cleanly without broken paths, while `/server` provides the standalone `node server.js` launcher and `.github/workflows/deploy-pages.yml` automatically publishes the frontend to GitHub Pages.
+All Render references have been removed. The frontend builds for **GitHub Pages** (`https://kokonh98-byte.github.io/BR/`), the Express + Socket.IO backend runs on **Railway**, and **Supabase** handles persistent data and uploaded assets.
 
 ## 1. Repository Layout
 
 - `/` (client source): `index.html`, `vite.config.ts`, `src/`, `public/` (including `public/config.js`)
-- `/server`: `package.json`, `server.js` (launcher that loads `.env` and runs `../server.ts`), plus `db.ts`, `supabaseSync.ts`, `botsEngine.ts`, `commands.ts`, `giveawayChallenges.ts`
-- `/.github/workflows/deploy-pages.yml`: builds & deploys `./dist` to **GitHub Pages**
-- `/.env.example`: environment template (never commit real `.env` secrets!)
+- `/server`: `package.json`, `server.js` (launcher loading `.env` and `../server.ts`), `db.ts`, `supabaseSync.ts`, `botsEngine.ts`, `commands.ts`, `giveawayChallenges.ts`
+- `/.github/workflows/deploy-pages.yml`: builds & deploys `./dist` to **GitHub Pages** (`https://kokonh98-byte.github.io/BR/`)
+- `/.env.example`: environment template (never commit real secrets!)
 
-## 2. Configure the Server URL (Client)
+## 2. Configure the Railway Backend URL (Client)
 
-You can set the backend URL in **either** place (one single variable):
+Set your Railway backend URL in **either** place:
 
 1. **Runtime (no rebuild needed):** edit `public/config.js`:
    ```js
    window.__BALLRUN_CONFIG__ = {
-     SERVER_URL: 'https://your-server-domain.com', // leave '' for local same-origin
+     SERVER_URL: 'https://your-service.up.railway.app', // leave '' for local same-origin
    };
    ```
-2. **GitHub Actions variable:** go to **GitHub Repo → Settings → Secrets and variables → Actions → Variables** and create:
-   - `VITE_SERVER_URL` = `https://your-server-domain.com`
+2. **GitHub Actions variable:** go to **GitHub Repo → Settings → Secrets and variables → Actions → Variables** and set:
+   - `VITE_SERVER_URL` = `https://your-service.up.railway.app`
 
-## 3. Push to GitHub & Enable GitHub Pages
+## 3. Railway Backend Environment Variables
 
-```bash
-git add .
-git commit -m "Remove Render config and add GitHub Pages + standalone server setup"
-git push origin main
+On your Railway service, configure:
+
+```env
+ALLOWED_ORIGINS=https://kokonh98-byte.github.io,http://localhost:5173,http://localhost:3000
+APP_URL=https://your-service.up.railway.app
+DATABASE_URL=postgresql://...
+SUPABASE_URL=https://YOUR_PROJECT.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=YOUR_SERVICE_ROLE_KEY
+ADMIN_PASSCODE=your-strong-passcode
 ```
+
+Railway provides `PORT` automatically. Active multiplayer rooms, lobbies, movement positions, chat, and live Dev telemetry run in server RAM for low latency. Supabase stores persistent accounts, crews, referrals, inventories, stats, leaderboards, and match results.
+
+## 4. GitHub Pages Deployment
 
 1. Open your GitHub repository → **Settings → Pages**.
 2. Under **Build and deployment → Source**, select **GitHub Actions**.
-3. Every push to `main` automatically runs `.github/workflows/deploy-pages.yml` and publishes your client to `https://<username>.github.io/<repo>/`.
+3. Every push to `main` builds and publishes to `https://kokonh98-byte.github.io/BR/`.
 
-## 4. Run the Standalone Socket.IO + Express Server
-
-Requires **Node.js 22.18.0+**.
+## 5. Run Locally
 
 ```bash
-# Install root dependencies once (if running ../server.ts directly from the repo)
 npm install --legacy-peer-deps
-
-# Copy env template and fill in your Supabase credentials & GitHub Pages origin
 cp .env.example .env
-
-# Start the server via /server
 cd server
 npm install
 npm start
 ```
-
-Set these values in `.env` (kept strictly server-side, never committed):
-
-```env
-PORT=3000
-ALLOWED_ORIGINS=https://<username>.github.io,http://localhost:5173,http://localhost:3000
-SUPABASE_URL=https://YOUR_PROJECT.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=YOUR_SERVICE_ROLE_KEY
-DATABASE_URL=postgresql://...
-```
-
-> **Tip:** Active multiplayer rooms, lobbies, movement positions, chat, and WebRTC live-monitor signaling run in server RAM with zero per-frame database writes. Supabase is queried only for persistent accounts, stats, inventories, leaderboards, and saving match results.

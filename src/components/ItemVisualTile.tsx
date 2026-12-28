@@ -109,7 +109,9 @@ export function ItemVisualTile({
         </div>
       );
     }
-         if (dog?.imageUrl) {
+    if (item.kind === 'dog') {
+      const dog = DOGS.find(d => d.id === item.id) as { name: string; imageUrl?: string } | undefined;
+      if (dog?.imageUrl) {
         return (
           <img
             src={resolveServerUrl(dog.imageUrl)}
@@ -120,6 +122,8 @@ export function ItemVisualTile({
           />
         );
       }
+      return <span className="text-xl leading-none">🐾</span>;
+    }
 
     return <ItemThumb category={item.kind as OutfitCategory} itemId={item.id} size={thumbSize} />;
   };

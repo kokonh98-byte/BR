@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ShoppingBag, Trash2, X } from 'lucide-react';
+import { Check, Copy, Download, Share2, ShoppingBag, Trash2, X } from 'lucide-react';
 import {
   DOGS,
   MYSTERY_PACK_IMAGE_URL,
@@ -15,9 +15,10 @@ import {
   subscribeCatalog,
 } from '../data/catalog';
 import type { OutfitCategory, PowerUpKey, Rarity, UserProfile } from '../types/game';
-import { apiFetch } from '../utils/api';
+import { apiFetch, resolveServerUrl } from '../utils/api';
 import { drawScenery } from '../utils/drawScenery';
 import { getRarityMeta } from '../utils/rarity';
+import { generateCharacterShareCard, type GeneratedShareCard } from '../utils/shareCharacterCard';
 import { sound } from '../utils/sound';
 import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
 import { ParticleTrailPreview } from './ParticleEffects';
@@ -54,6 +55,10 @@ export function InventoryScreen({
   const [recycleOpen, setRecycleOpen] = useState(false);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [catRev, setCatRev] = useState(0);
+  const [shareCard, setShareCard] = useState<GeneratedShareCard | null>(null);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareModalOpen, setShareModalOpen] = useState(false);
+  const [copiedShareLink, setCopiedShareLink] = useState(false);
 
   useEffect(() => {
     return subscribeCatalog(() => setCatRev(v => v + 1));
@@ -147,6 +152,52 @@ export function InventoryScreen({
     }
   }
 
+  async function handleOpenShareCard() {
+    sound.click();
+    setShareModalOpen(true);
+    setShareBusy(true);
+    setShareCard(null);
+    setCopiedShareLink(false);
+    try {
+      const card = await generateCharacterShareCard(user);
+      setShareCard(card);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not create share card');
+    } finally {
+      setShareBusy(false);
+    }
+  }
+
+  async function handleNativeShare() {
+    if (!shareCard) return;
+    try {
+      if (shareCard.blob && typeof navigator.share === 'function') {
+        const file = new File([shareCard.blob], shareCard.fileName, { type: 'image/png' });
+        if (typeof navigator.canShare === 'function' && navigator.canShare({ files: [file] })) {
+          await navigator.share({ title: 'My Ball Run Stickman', text: shareCard.quote, files: [file] });
+          return;
+        }
+        await navigator.share({ title: 'My Ball Run Stickman', text: shareCard.quote, url: shareCard.shareUrl });
+        return;
+      }
+    } catch {
+      // user cancelled or unsupported
+    }
+    notify('Use Download PNG or Share on Facebook below.');
+  }
+
+  async function handleCopyShareLink() {
+    if (!shareCard) return;
+    try {
+      await navigator.clipboard.writeText(shareCard.shareUrl);
+      setCopiedShareLink(true);
+      window.setTimeout(() => setCopiedShareLink(false), 2000);
+      notify('Share link copied!');
+    } catch {
+      notify('Copy failed — copy the link manually.');
+    }
+  }
+
   const effectiveSkins = getEffectiveSkins();
   const effectiveBgs = getEffectiveBgs();
   const effectiveItems = getEffectiveItems();
@@ -184,6 +235,15 @@ export function InventoryScreen({
             </div>
 
             <button
+              onClick={handleOpenShareCard}
+              className="arcade-btn flex items-center gap-1.5 px-3 sm:px-4 py-1.5 rounded-full bg-gradient-to-b from-[#1877f2] to-[#0e56b3] border border-white/30 text-white font-display text-xs sm:text-sm font-bold shadow cursor-pointer whitespace-nowrap"
+              title="Share your stickman card to Facebook"
+            >
+              <Share2 className="w-4 h-4" />
+              <span>Share to Facebook</span>
+            </button>
+
+            <button
               onClick={() => { sound.click(); onOpenShop(); }}
               className="arcade-btn flex items-center gap-1.5 px-3 sm:px-4 py-1.5 rounded-full bg-gradient-to-b from-sky-400 to-blue-600 border border-white/25 text-white font-display text-xs sm:text-sm font-bold shadow cursor-pointer whitespace-nowrap"
             >
@@ -197,8 +257,9 @@ export function InventoryScreen({
                 className="arcade-btn relative flex items-center gap-1.5 px-3 sm:px-4 py-1.5 rounded-full bg-gradient-to-b from-amber-300 to-amber-500 border border-amber-200/60 text-slate-900 font-display text-xs sm:text-sm font-bold shadow cursor-pointer whitespace-nowrap"
               >
                 <img
-                  src={MYSTERY_PACK_IMAGE_URL}
+                  src={resolveServerUrl(MYSTERY_PACK_IMAGE_URL)}
                   alt="Mystery Pack"
+                  crossOrigin="anonymous"
                   className="w-5 h-5 rounded-md object-cover border border-slate-900"
                 />
                 <span>Packs ({user.packs})</span>
@@ -588,6 +649,87 @@ export function InventoryScreen({
                 <p className="text-center text-sm text-slate-400 py-8">No owned outfit items to recycle.</p>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {shareModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-slate-900 border-[3px] border-[#1877f2] rounded-2xl p-4 sm:p-5 text-white shadow-2xl space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="font-display text-xl sm:text-2xl font-bold leading-none">
+                  Share Your Stickman to Facebook
+                </h3>
+                <p className="text-xs text-slate-300 mt-1">
+                  Download your card image or share the link directly to Facebook!
+                </p>
+              </div>
+              <button
+                onClick={() => setShareModalOpen(false)}
+                className="w-8 h-8 rounded-full bg-red-600 border-2 border-slate-950 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="rounded-xl overflow-hidden border border-white/15 bg-slate-950 min-h-[220px] flex items-center justify-center">
+              {shareBusy ? (
+                <div className="py-16 text-sm font-bold text-sky-300 animate-pulse">
+                  Rendering your character share card...
+                </div>
+              ) : shareCard ? (
+                <img
+                  src={shareCard.dataUrl}
+                  alt="Ball Run character share card"
+                  className="w-full h-auto block"
+                />
+              ) : (
+                <div className="py-14 text-sm text-rose-300 font-bold">
+                  Could not generate card image. Please try again.
+                </div>
+              )}
+            </div>
+
+            {shareCard && (
+              <div className="flex flex-wrap items-center gap-2.5">
+                <a
+                  href={`https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(shareCard.shareUrl)}&quote=${encodeURIComponent(shareCard.quote)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="arcade-btn flex-1 min-w-[160px] flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#1877f2] hover:bg-[#166fe5] text-white font-display text-sm font-extrabold shadow"
+                >
+                  <Share2 className="w-4 h-4" />
+                  <span>Share on Facebook</span>
+                </a>
+                <a
+                  href={shareCard.dataUrl}
+                  download={shareCard.fileName}
+                  className="arcade-btn flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display text-sm font-extrabold shadow"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download PNG</span>
+                </a>
+                {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                  <button
+                    type="button"
+                    onClick={handleNativeShare}
+                    className="arcade-btn flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-display text-sm font-extrabold cursor-pointer"
+                  >
+                    <Share2 className="w-4 h-4" />
+                    <span>Device Share</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleCopyShareLink}
+                  className="arcade-btn flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-display text-sm font-bold cursor-pointer"
+                >
+                  {copiedShareLink ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+                  <span>{copiedShareLink ? 'Copied!' : 'Copy Link'}</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -366,6 +366,7 @@ export interface UserProfile {
   loginStreak: number;
   lastLoginDate: string;
   lastStreakClaimDate: string;
+  claimedStreakMilestones?: number[];
   wheelSpins: number;
   lastFreeWheelDate: string;
   skin: string;
@@ -407,6 +408,9 @@ export interface UserProfile {
   crewName?: string;
   crewColor?: string;
   crewInvites?: CrewInviteEntry[];
+  referralCode?: string;
+  referredBy?: string;
+  referralCount?: number;
   lastDailyLeaderboardClaimDate?: string;
   dailyFriendGifts?: {
     dateKey: string;
@@ -1718,3 +1722,53 @@ export interface AdminAnalyticsResponse {
   };
   days: DailyAnalyticsRecord[];
 }
+
+export type ReferralRewardType = 'gold' | 'blue' | 'item';
+
+export interface ReferralConfig {
+  enabled: boolean;
+  rewardType: ReferralRewardType;
+  rewardAmount: number;
+  inviterBonusAmount: number;
+  rewardItemCategory?: OutfitCategory | 'skin' | 'bg' | 'dog';
+  rewardItemId?: string;
+  preventSameIp: boolean;
+}
+
+export interface ReferralLogEntry {
+  id: string;
+  ts: number;
+  referralCode: string;
+  referrerUsername: string;
+  referredUsername: string;
+  clientIp?: string;
+  rewardSummary: string;
+  status: 'rewarded' | 'blocked';
+  reason?: string;
+}
+
+export interface ReferralMeResponse {
+  enabled: boolean;
+  code: string;
+  inviteUrl: string;
+  referralCount: number;
+  referredBy?: string | null;
+  rewardSummary: string;
+  inviterBonusSummary: string;
+  recentReferrals: Array<{
+    referredUsername: string;
+    rewardSummary: string;
+    ts: number;
+  }>;
+}
+
+export interface ReferralAdminPayload {
+  config: ReferralConfig;
+  logs: ReferralLogEntry[];
+  stats: {
+    totalRewarded: number;
+    totalBlocked: number;
+    uniqueReferrers: number;
+  };
+}
+

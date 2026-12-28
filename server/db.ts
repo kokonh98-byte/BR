@@ -60,7 +60,9 @@ import {
   POWERUP_INFO,
   resolveCrewEmblem,
   SKINS,
+  STREAK_MILESTONES,
   STREAK_REWARDS,
+  getStreakCycleInfo,
   WEEKLY_LEADERBOARD_REWARDS,
   WHEEL_SEGMENTS,
   xpForNextLevel,
@@ -123,6 +125,11 @@ import {
   type MysteryPackCategory,
   type MysteryPackDef,
   type MysteryPackPoolConfig,
+  type ReferralAdminPayload,
+  type ReferralConfig,
+  type ReferralLogEntry,
+  type ReferralMeResponse,
+  type ReferralRewardType,
   type MysteryPackPoolEntry,
   type OpenWorldStationKey,
   type OutfitCategory,
@@ -211,6 +218,100 @@ const DEFAULT_AUTO_GIVEAWAY_CONFIG: AutoGiveawayConfig = {
   useBuiltInQuestions: true,
   customQuestions: [],
 };
+
+const DEFAULT_REFERRAL_CONFIG: ReferralConfig = {
+  enabled: true,
+  rewardType: 'gold',
+  rewardAmount: 250,
+  inviterBonusAmount: 250,
+  rewardItemCategory: 'head',
+  rewardItemId: '',
+  preventSameIp: true,
+};
+
+const PUBLIC_CLIENT_URL = 'https://kokonh98-byte.github.io/BR/';
+
+function normalizeReferralConfig(raw?: Partial<ReferralConfig> | null): ReferralConfig {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rewardType: ReferralRewardType =
+    src.rewardType === 'blue' || src.rewardType === 'item' ? src.rewardType : 'gold';
+  const rewardAmount = Math.max(0, Math.min(1_000_000, Math.floor(Number(src.rewardAmount ?? DEFAULT_REFERRAL_CONFIG.rewardAmount) || 0)));
+  const inviterBonusAmount = Math.max(0, Math.min(1_000_000, Math.floor(Number(src.inviterBonusAmount ?? DEFAULT_REFERRAL_CONFIG.inviterBonusAmount) || 0)));
+  const validItemCats = ['head', 'eyes', 'mouth', 'neck', 'hands', 'shoes', 'wings', 'skin', 'bg', 'dog'];
+  const rewardItemCategory = validItemCats.includes(String(src.rewardItemCategory || ''))
+    ? (src.rewardItemCategory as ReferralConfig['rewardItemCategory'])
+    : 'head';
+  const rewardItemId = typeof src.rewardItemId === 'string' ? src.rewardItemId.trim().slice(0, 64) : '';
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : DEFAULT_REFERRAL_CONFIG.enabled,
+    rewardType,
+    rewardAmount,
+    inviterBonusAmount,
+    rewardItemCategory,
+    rewardItemId,
+    preventSameIp: typeof src.preventSameIp === 'boolean' ? src.preventSameIp : DEFAULT_REFERRAL_CONFIG.preventSameIp,
+  };
+}
+
+function formatReferralRewardText(cfg: ReferralConfig, amount: number): string {
+  if (cfg.rewardType === 'item' && cfg.rewardItemId) {
+    return `${cfg.rewardItemCategory || 'item'}:${cfg.rewardItemId}`;
+  }
+  if (cfg.rewardType === 'blue') {
+    return `${amount} TC`;
+  }
+  return `${amount} Coins`;
+}
+
+function generateUniqueReferralCode(username: string): string {
+  const base = (username || 'BR').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 4) || 'BR';
+  const existing = new Set(
+    Object.values(db.users || {})
+      .map(u => String(u?.referralCode || '').toUpperCase())
+      .filter(Boolean),
+  );
+  for (let i = 0; i < 20; i += 1) {
+    const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
+    const candidate = `${base}${suffix}`;
+    if (!existing.has(candidate)) return candidate;
+  }
+  return `BR${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+}
+
+function grantReferralItemToUser(u: StoredUser, category?: ReferralConfig['rewardItemCategory'], itemId?: string): string | null {
+  if (!category || !itemId) return null;
+  if (category === 'skin') {
+    if (!getEffectiveSkins().some(s => s.id === itemId)) return null;
+    if (!u.ownedSkins.includes(itemId)) u.ownedSkins.push(itemId);
+    u.itemCounts = u.itemCounts || {};
+    const k = `skin:${itemId}`;
+    u.itemCounts[k] = (u.itemCounts[k] || 0) + 1;
+    return getSkinDef(itemId).name;
+  }
+  if (category === 'bg') {
+    if (!getEffectiveBgs().some(b => b.id === itemId)) return null;
+    if (!u.ownedBgs.includes(itemId)) u.ownedBgs.push(itemId);
+    u.itemCounts = u.itemCounts || {};
+    const k = `bg:${itemId}`;
+    u.itemCounts[k] = (u.itemCounts[k] || 0) + 1;
+    return getBgDef(itemId).name;
+  }
+  if (category === 'dog') {
+    if (!DOGS.some(d => d.id === itemId)) return null;
+    if (!u.dog.owned.includes(itemId)) u.dog.owned.push(itemId);
+    u.itemCounts = u.itemCounts || {};
+    const k = `dog:${itemId}`;
+    u.itemCounts[k] = (u.itemCounts[k] || 0) + 1;
+    return DOGS.find(d => d.id === itemId)?.name || itemId;
+  }
+  const catList = getEffectiveItems()[category];
+  if (!catList || !catList.some(it => it.id === itemId)) return null;
+  if (!u.ownedItems[category].includes(itemId)) u.ownedItems[category].push(itemId);
+  u.itemCounts = u.itemCounts || {};
+  const k = `${category}:${itemId}`;
+  u.itemCounts[k] = (u.itemCounts[k] || 0) + 1;
+  return catList.find(it => it.id === itemId)?.name || itemId;
+}
 
 interface PlayerReport {
   id: string;
@@ -545,6 +646,8 @@ interface DatabaseSchema {
   autoGiveawayConfig: AutoGiveawayConfig;
   chatLogs: AdminChatLogEntry[];
   customAvatarFrames: CustomAvatarFrameDef[];
+  referralConfig: ReferralConfig;
+  referralLogs: ReferralLogEntry[];
   analyticsDaily?: Record<
     string,
     {
@@ -708,6 +811,8 @@ let db: DatabaseSchema = {
   autoGiveawayConfig: { ...DEFAULT_AUTO_GIVEAWAY_CONFIG, rewardItems: [], customQuestions: [] },
   chatLogs: [],
   customAvatarFrames: DEFAULT_AVATAR_FRAMES.map(f => ({ ...f })),
+  referralConfig: { ...DEFAULT_REFERRAL_CONFIG },
+  referralLogs: [],
   analyticsDaily: {},
 };
 
@@ -851,6 +956,8 @@ const KV_KEYS = [
   'autoGiveawayConfig',
   'chatLogs',
   'customAvatarFrames',
+  'referralConfig',
+  'referralLogs',
 ] as const;
 
 const streakMetaMap = new Map<string, StreakMetaRecord>();
@@ -1106,7 +1213,8 @@ function hydrateMemoryFromCloudRows(payload: {
     if (!row?.username_key) continue;
     const key = row.username_key.toLowerCase();
     const { user, streakMeta } = hydrateUserFromRows<StoredUser>(row, streakByKey.get(key) || null);
-    ensureUserShape(user);
+    // Do NOT call ensureUserShape(user) here: db.crews has not been hydrated from game_kv yet!
+    // ensureUserShape runs safely for all users at the end of hydrateMemoryFromCloudRows (after db.crews loads).
     nextUsers[key] = user;
     streakMetaMap.set(key, streakMeta);
   }
@@ -1257,6 +1365,10 @@ function hydrateMemoryFromCloudRows(payload: {
       }
       return createDefaultBiddingConfig();
     })(),
+    referralConfig: normalizeReferralConfig(kvMap.get('referralConfig') as Partial<ReferralConfig> | undefined),
+    referralLogs: Array.isArray(kvMap.get('referralLogs'))
+      ? (kvMap.get('referralLogs') as ReferralLogEntry[]).slice(-500)
+      : [],
   };
 
   if (payload.uploadRows.length > 0) {
@@ -1877,6 +1989,7 @@ function ensureUserShape(u: StoredUser): StoredUser {
   if (typeof u.loginStreak !== 'number' || u.loginStreak < 1) u.loginStreak = 1;
   if (typeof u.lastLoginDate !== 'string') u.lastLoginDate = getDayKey();
   if (typeof u.lastStreakClaimDate !== 'string') u.lastStreakClaimDate = '';
+  if (!Array.isArray(u.claimedStreakMilestones)) u.claimedStreakMilestones = [];
   if (typeof u.wheelSpins !== 'number') u.wheelSpins = 1;
   if (typeof u.lastFreeWheelDate !== 'string') u.lastFreeWheelDate = '';
   if (!Array.isArray(u.friends)) u.friends = [];
@@ -1917,6 +2030,26 @@ function ensureUserShape(u: StoredUser): StoredUser {
     u.crewTag = crew.tag;
     u.crewName = crew.name;
     u.crewColor = crew.color;
+  } else if (db.crews && typeof db.crews === 'object') {
+    const unameLower = (u.username || '').toLowerCase();
+    const matchedCrew = Object.values(db.crews).find(
+      c =>
+        c &&
+        (String(c.leaderUsername || '').toLowerCase() === unameLower ||
+          (Array.isArray(c.members) &&
+            c.members.some(m => String(m?.username || '').toLowerCase() === unameLower))),
+    );
+    if (matchedCrew) {
+      u.crewId = matchedCrew.id;
+      u.crewTag = matchedCrew.tag;
+      u.crewName = matchedCrew.name;
+      u.crewColor = matchedCrew.color;
+    } else {
+      u.crewId = undefined;
+      u.crewTag = undefined;
+      u.crewName = undefined;
+      u.crewColor = undefined;
+    }
   } else {
     u.crewId = undefined;
     u.crewTag = undefined;
@@ -1926,6 +2059,12 @@ function ensureUserShape(u: StoredUser): StoredUser {
   if (!Array.isArray(u.crewInvites)) u.crewInvites = [];
   else {
     u.crewInvites = u.crewInvites.filter(inv => inv && inv.crewId && db.crews?.[inv.crewId]);
+  }
+  if (!u.isBot && !u.isGuest && (!u.referralCode || typeof u.referralCode !== 'string')) {
+    u.referralCode = generateUniqueReferralCode(u.username);
+  }
+  if (typeof u.referralCount !== 'number' || !Number.isFinite(u.referralCount) || u.referralCount < 0) {
+    u.referralCount = 0;
   }
   if (typeof u.lastDailyLeaderboardClaimDate !== 'string') u.lastDailyLeaderboardClaimDate = '';
   syncUserItemCounts(u);
@@ -1973,6 +2112,7 @@ export function toPublicUser(u: StoredUser): UserProfile {
     loginStreak: u.loginStreak,
     lastLoginDate: u.lastLoginDate,
     lastStreakClaimDate: u.lastStreakClaimDate,
+    claimedStreakMilestones: [...(u.claimedStreakMilestones || [])],
     wheelSpins: u.wheelSpins,
     lastFreeWheelDate: u.lastFreeWheelDate,
     lastLuckySpinTs: u.lastLuckySpinTs || 0,
@@ -1983,6 +2123,9 @@ export function toPublicUser(u: StoredUser): UserProfile {
     crewName: u.crewName,
     crewColor: u.crewColor,
     crewInvites: [...(u.crewInvites || [])],
+    referralCode: u.referralCode,
+    referredBy: u.referredBy,
+    referralCount: u.referralCount || 0,
     lastDailyLeaderboardClaimDate: u.lastDailyLeaderboardClaimDate || '',
     dailyFriendGifts: u.dailyFriendGifts,
     weeklyRewardNotice: u.weeklyRewardNotice ?? null,
@@ -2489,7 +2632,15 @@ export const store = {
     return { success: true, bannedIps: this.getBannedIps() };
   },
 
-  register(username: string, email: string, password: string, starterSkin?: string, clientIp?: string, userAgent?: string) {
+  register(
+    username: string,
+    email: string,
+    password: string,
+    starterSkin?: string,
+    clientIp?: string,
+    userAgent?: string,
+    referralCode?: string,
+  ) {
     if (db.settings.maintenanceMode) {
       return { error: 'Server is currently in maintenance mode.' };
     }
@@ -2523,13 +2674,15 @@ export const store = {
     }
     pushLoginHistory(u, clientIp, userAgent);
     db.users[ukey] = u;
+    ensureUserShape(u);
+    const referralResult = referralCode ? this.applyReferralInternal(u, referralCode, normIp) : null;
     ensureStreakMeta(ukey, u);
     const token = crypto.randomBytes(24).toString('hex');
     db.sessions[token] = { username: u.username, expires: Date.now() + 7 * 864e5 };
     db.stats.totalLogins += 1;
     save(true);
     void syncSingleUserImmediate(ukey, u);
-    return { token, user: toPublicUser(u) };
+    return { token, user: toPublicUser(u), referralResult };
   },
 
   login(username: string, password: string, clientIp?: string, userAgent?: string) {
@@ -2993,18 +3146,41 @@ export const store = {
 
     const meta = ensureStreakMeta(ukey, u);
     const today = getDayKey();
-    const activeDay = Math.min(7, Math.max(1, u.loginStreak || 1));
+    const curStreak = Math.max(1, u.loginStreak || 1);
+    const bestStreak = Math.max(meta.longestStreak, curStreak);
+    const { cycleDay, weekNumber, multiplier } = getStreakCycleInfo(curStreak);
+    const claimedMilestones = Array.isArray(u.claimedStreakMilestones) ? u.claimedStreakMilestones : [];
+    const milestones = STREAK_MILESTONES.map(m => ({
+      ...m,
+      progress: Math.min(m.days, bestStreak),
+      unlocked: bestStreak >= m.days,
+      claimed: claimedMilestones.includes(m.days),
+    }));
+    const nextMilestone = milestones.find(m => !m.claimed) || null;
+    const nowUtc = Date.now();
+    const dNow = new Date(nowUtc);
+    const nextResetMs = Math.max(
+      0,
+      Date.UTC(dNow.getUTCFullYear(), dNow.getUTCMonth(), dNow.getUTCDate() + 1, 0, 0, 0) - nowUtc,
+    );
     return {
       username: u.username,
-      currentStreak: u.loginStreak || 1,
-      longestStreak: Math.max(meta.longestStreak, u.loginStreak || 1),
+      currentStreak: curStreak,
+      longestStreak: bestStreak,
       lastLoginDate: u.lastLoginDate || today,
       lastClaimDate: u.lastStreakClaimDate || '',
       totalClaims: meta.totalClaims,
-      claimedDays: meta.claimedDays,
+      claimedDays: cycleDay === 1 && u.lastStreakClaimDate !== today ? [] : meta.claimedDays,
       lastRewardSummary: meta.lastRewardSummary,
       claimedToday: u.lastStreakClaimDate === today,
-      activeDay,
+      activeDay: cycleDay,
+      cycleDay,
+      weekNumber,
+      multiplier,
+      claimedMilestones,
+      milestones,
+      nextMilestone,
+      nextResetMs,
       storageMode: activeStorageMode,
       user: toPublicUser(u),
     };
@@ -3023,8 +3199,21 @@ export const store = {
     if (u.lastStreakClaimDate === today) {
       return { error: "Today's login streak reward was already claimed!" };
     }
-    const streakDay = Math.min(7, Math.max(1, u.loginStreak));
-    const reward = STREAK_REWARDS[streakDay - 1];
+    const curStreak = Math.max(1, u.loginStreak || 1);
+    const { cycleDay, weekNumber, multiplier } = getStreakCycleInfo(curStreak);
+    const baseReward = STREAK_REWARDS[cycleDay - 1];
+    const scaledGold = Math.round(baseReward.gold * multiplier);
+    const scaledBlue = Math.round(baseReward.blue * multiplier);
+    const scaledXp = Math.round(baseReward.xp * multiplier);
+    const reward = {
+      ...baseReward,
+      gold: scaledGold,
+      blue: scaledBlue,
+      xp: scaledXp,
+      multiplier,
+      weekNumber,
+    };
+
     u.lastStreakClaimDate = today;
     u.gold += reward.gold;
     u.blue += reward.blue;
@@ -3034,7 +3223,7 @@ export const store = {
     u.wheelSpins += reward.spins;
     let rewardItem: { kind: string; id: string; name: string; rarity: string } | null = null;
     if (reward.bonusItem) {
-      const granted = grantRandomPoolItem(u, streakDay >= 7);
+      const granted = grantRandomPoolItem(u, cycleDay >= 7 || weekNumber >= 2);
       rewardItem = {
         kind: granted.kind,
         id: granted.id,
@@ -3046,18 +3235,21 @@ export const store = {
     addXpAndCheckAchievements(u, reward.xp);
 
     const meta = ensureStreakMeta(ukey, u);
-    meta.currentStreak = u.loginStreak;
-    meta.longestStreak = Math.max(meta.longestStreak, u.loginStreak);
+    meta.currentStreak = curStreak;
+    meta.longestStreak = Math.max(meta.longestStreak, curStreak);
     meta.lastLoginDate = u.lastLoginDate;
     meta.lastClaimDate = today;
     meta.totalClaims += 1;
-    if (!meta.claimedDays.includes(streakDay)) {
-      meta.claimedDays.push(streakDay);
+    if (cycleDay === 1) {
+      meta.claimedDays = [1];
+    } else if (!meta.claimedDays.includes(cycleDay)) {
+      meta.claimedDays.push(cycleDay);
     }
     meta.lastRewardSummary = [
       `+${reward.gold} Gold`,
       reward.blue > 0 ? `+${reward.blue} Blue` : '',
       reward.packs > 0 ? `+${reward.packs} Pack` : '',
+      multiplier > 1 ? `(${multiplier}x bonus)` : '',
       rewardItem ? `+${rewardItem.name}` : '',
     ]
       .filter(Boolean)
@@ -3068,7 +3260,9 @@ export const store = {
     return {
       user: toPublicUser(u),
       reward,
-      day: streakDay,
+      day: cycleDay,
+      weekNumber,
+      multiplier,
       rewardItem,
       streak: {
         currentStreak: meta.currentStreak,
@@ -3079,9 +3273,67 @@ export const store = {
         claimedDays: meta.claimedDays,
         lastRewardSummary: meta.lastRewardSummary,
         claimedToday: true,
-        activeDay: streakDay,
+        activeDay: cycleDay,
+        cycleDay,
+        weekNumber,
+        multiplier,
         storageMode: activeStorageMode,
       },
+    };
+  },
+
+  async claimStreakMilestone(username: string, milestoneDays: number) {
+    const ukey = (username || '').toLowerCase();
+    const u = db.users[ukey];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+
+    const days = Math.floor(Number(milestoneDays) || 0);
+    const milestone = STREAK_MILESTONES.find(m => m.days === days);
+    if (!milestone) return { error: 'Invalid streak milestone' };
+
+    await this.getStreakStatus(username);
+    const meta = ensureStreakMeta(ukey, u);
+    const bestStreak = Math.max(meta.longestStreak, u.loginStreak || 1);
+    if (bestStreak < milestone.days) {
+      return { error: `Reach a ${milestone.days}-day streak to unlock this milestone!` };
+    }
+    if (!Array.isArray(u.claimedStreakMilestones)) u.claimedStreakMilestones = [];
+    if (u.claimedStreakMilestones.includes(milestone.days)) {
+      return { error: `${milestone.days}-day milestone already claimed!` };
+    }
+
+    u.claimedStreakMilestones.push(milestone.days);
+    u.gold += milestone.gold;
+    u.blue += milestone.blue;
+    if (milestone.packs > 0) {
+      incrementItemCount(u, 'pack', 'mystery_pack_normal', milestone.packs);
+    }
+    u.wheelSpins += milestone.spins;
+
+    let rewardItem: { kind: string; id: string; name: string; rarity: string } | null = null;
+    if (milestone.bonusItem) {
+      const granted = grantRandomPoolItem(u, milestone.premiumItem);
+      rewardItem = {
+        kind: granted.kind,
+        id: granted.id,
+        name: granted.name,
+        rarity: granted.rarity,
+      };
+    }
+
+    addEarnings(u, milestone.gold, milestone.blue);
+    addXpAndCheckAchievements(u, milestone.xp);
+    meta.lastRewardSummary = `${milestone.title}: +${milestone.gold} Gold, +${milestone.blue} Blue${milestone.packs ? `, +${milestone.packs} Pack` : ''}`;
+
+    save(true);
+    await syncSingleUserImmediate(ukey, u);
+    return {
+      user: toPublicUser(u),
+      milestone,
+      rewardItem,
+      claimedMilestones: [...u.claimedStreakMilestones],
+      status: await this.getStreakStatus(username),
     };
   },
 
@@ -4938,6 +5190,7 @@ export const store = {
       c.joinRequests = (c.joinRequests || []).filter(r => r.username.toLowerCase() !== u.username.toLowerCase());
     }
     save(true);
+    void syncSingleUserImmediate(u.username.toLowerCase(), u);
     return {
       user: toPublicUser(u),
       crew,
@@ -7507,6 +7760,10 @@ export const store = {
         Array.isArray((data as Partial<DatabaseSchema>).customAvatarFrames) && (data as Partial<DatabaseSchema>).customAvatarFrames!.length > 0
           ? (data as Partial<DatabaseSchema>).customAvatarFrames!
           : DEFAULT_AVATAR_FRAMES.map(f => ({ ...f })),
+      referralConfig: normalizeReferralConfig((data as Partial<DatabaseSchema>).referralConfig),
+      referralLogs: Array.isArray((data as Partial<DatabaseSchema>).referralLogs)
+        ? (data as Partial<DatabaseSchema>).referralLogs!.slice(-500)
+        : [],
     };
     syncCatalogRegistry();
     save(true);
@@ -8756,6 +9013,8 @@ export const store = {
       autoGiveawayConfig: { ...DEFAULT_AUTO_GIVEAWAY_CONFIG, rewardItems: [], customQuestions: [] },
       chatLogs: [],
       customAvatarFrames: DEFAULT_AVATAR_FRAMES.map(f => ({ ...f })),
+      referralConfig: { ...DEFAULT_REFERRAL_CONFIG },
+      referralLogs: [],
     };
     syncCatalogRegistry();
     save(true);
@@ -9152,6 +9411,205 @@ export const store = {
         registeredPlayers,
       },
       days,
+    };
+  },
+
+  // ========== FRIEND INVITE / REFERRAL SYSTEM ==========
+  getReferralConfig(): ReferralConfig {
+    db.referralConfig = normalizeReferralConfig(db.referralConfig);
+    return { ...db.referralConfig };
+  },
+
+  updateReferralConfig(patch: Partial<ReferralConfig>): ReferralConfig {
+    const merged = normalizeReferralConfig({ ...this.getReferralConfig(), ...(patch || {}) });
+    db.referralConfig = merged;
+    save(true);
+    return { ...merged };
+  },
+
+  applyReferralInternal(
+    newUser: StoredUser,
+    rawCode: string,
+    clientIp?: string,
+  ): { applied: boolean; rewardSummary?: string; inviterUsername?: string; inviterUser?: UserProfile; reason?: string } {
+    const cleanCode = String(rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 24);
+    if (!cleanCode) return { applied: false, reason: 'Empty referral code' };
+    if (!Array.isArray(db.referralLogs)) db.referralLogs = [];
+
+    const cfg = this.getReferralConfig();
+    if (!cfg.enabled) {
+      return { applied: false, reason: 'Referral program is currently disabled' };
+    }
+    if (newUser.isGuest || newUser.isBot) {
+      return { applied: false, reason: 'Guests and bots are not eligible for referral rewards' };
+    }
+    if (newUser.referredBy) {
+      return { applied: false, reason: 'Account has already used a referral code' };
+    }
+
+    const inviter = Object.values(db.users).find(
+      cand =>
+        cand &&
+        !cand.isBot &&
+        !cand.isGuest &&
+        (String(cand.referralCode || '').toUpperCase() === cleanCode ||
+          cand.username.toLowerCase() === cleanCode.toLowerCase()),
+    );
+
+    const logBase = {
+      id: `ref_${crypto.randomBytes(6).toString('hex')}`,
+      ts: Date.now(),
+      referralCode: cleanCode,
+      referredUsername: newUser.username,
+      clientIp: clientIp || undefined,
+    };
+
+    if (!inviter) {
+      db.referralLogs.unshift({
+        ...logBase,
+        referrerUsername: 'UNKNOWN',
+        rewardSummary: 'None',
+        status: 'blocked',
+        reason: 'Invalid referral code',
+      });
+      if (db.referralLogs.length > 500) db.referralLogs.length = 500;
+      return { applied: false, reason: 'Invalid referral code' };
+    }
+
+    if (inviter.username.toLowerCase() === newUser.username.toLowerCase()) {
+      db.referralLogs.unshift({
+        ...logBase,
+        referrerUsername: inviter.username,
+        rewardSummary: 'None',
+        status: 'blocked',
+        reason: 'Self-invite blocked',
+      });
+      if (db.referralLogs.length > 500) db.referralLogs.length = 500;
+      return { applied: false, reason: 'You cannot refer yourself' };
+    }
+
+    const alreadyReferred = db.referralLogs.some(
+      l => l.status === 'rewarded' && l.referredUsername.toLowerCase() === newUser.username.toLowerCase(),
+    );
+    if (alreadyReferred) {
+      return { applied: false, reason: 'Already rewarded' };
+    }
+
+    if (cfg.preventSameIp && clientIp && clientIp !== 'unknown') {
+      const inviterIps = new Set(
+        [inviter.registeredIp, inviter.lastIp].map(x => normalizeClientIp(x)).filter(Boolean),
+      );
+      if (inviterIps.has(clientIp)) {
+        db.referralLogs.unshift({
+          ...logBase,
+          referrerUsername: inviter.username,
+          rewardSummary: 'None',
+          status: 'blocked',
+          reason: 'Same IP as referrer',
+        });
+        if (db.referralLogs.length > 500) db.referralLogs.length = 500;
+        return { applied: false, reason: 'Same IP detected' };
+      }
+    }
+
+    ensureUserShape(inviter);
+    const rewardedParts: string[] = [];
+    const inviterParts: string[] = [];
+
+    if (cfg.rewardType === 'item' && cfg.rewardItemId) {
+      const grantedNew = grantReferralItemToUser(newUser, cfg.rewardItemCategory, cfg.rewardItemId);
+      const grantedInv = grantReferralItemToUser(inviter, cfg.rewardItemCategory, cfg.rewardItemId);
+      if (grantedNew) rewardedParts.push(`Item: ${grantedNew}`);
+      if (grantedInv) inviterParts.push(`Item: ${grantedInv}`);
+    } else if (cfg.rewardType === 'blue') {
+      if (cfg.rewardAmount > 0) {
+        newUser.blue += cfg.rewardAmount;
+        rewardedParts.push(`${cfg.rewardAmount} TC`);
+      }
+      if (cfg.inviterBonusAmount > 0) {
+        inviter.blue += cfg.inviterBonusAmount;
+        inviterParts.push(`${cfg.inviterBonusAmount} TC`);
+      }
+    } else {
+      if (cfg.rewardAmount > 0) {
+        newUser.gold += cfg.rewardAmount;
+        rewardedParts.push(`${cfg.rewardAmount} Coins`);
+      }
+      if (cfg.inviterBonusAmount > 0) {
+        inviter.gold += cfg.inviterBonusAmount;
+        inviterParts.push(`${cfg.inviterBonusAmount} Coins`);
+      }
+    }
+
+    // Auto-add each other as friends if not already
+    if (!newUser.friends.includes(inviter.username)) newUser.friends.push(inviter.username);
+    if (!inviter.friends.includes(newUser.username)) inviter.friends.push(newUser.username);
+
+    newUser.referredBy = inviter.username;
+    inviter.referralCount = (inviter.referralCount || 0) + 1;
+
+    const rewardSummary = `New: ${rewardedParts.join(' + ') || 'None'} · Inviter: ${inviterParts.join(' + ') || 'None'}`;
+    db.referralLogs.unshift({
+      ...logBase,
+      referrerUsername: inviter.username,
+      rewardSummary,
+      status: 'rewarded',
+    });
+    if (db.referralLogs.length > 500) db.referralLogs.length = 500;
+
+    void syncSingleUserImmediate(inviter.username.toLowerCase(), inviter);
+    return {
+      applied: true,
+      rewardSummary,
+      inviterUsername: inviter.username,
+      inviterUser: toPublicUser(inviter),
+    };
+  },
+
+  getUserReferralInfo(username: string): ReferralMeResponse | { error: string } {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return { error: 'User not found' };
+    ensureUserShape(u);
+    if (!u.referralCode && !u.isGuest && !u.isBot) {
+      u.referralCode = generateUniqueReferralCode(u.username);
+      save(true);
+      void syncSingleUserImmediate(u.username.toLowerCase(), u);
+    }
+    const cfg = this.getReferralConfig();
+    const code = u.referralCode || '';
+    const recentReferrals = (db.referralLogs || [])
+      .filter(l => l.status === 'rewarded' && l.referrerUsername.toLowerCase() === u.username.toLowerCase())
+      .slice(0, 15)
+      .map(l => ({
+        referredUsername: l.referredUsername,
+        rewardSummary: l.rewardSummary,
+        ts: l.ts,
+      }));
+    return {
+      enabled: cfg.enabled,
+      code,
+      inviteUrl: code ? `${PUBLIC_CLIENT_URL}?ref=${encodeURIComponent(code)}` : PUBLIC_CLIENT_URL,
+      referralCount: u.referralCount || recentReferrals.length,
+      referredBy: u.referredBy || null,
+      rewardSummary: formatReferralRewardText(cfg, cfg.rewardAmount),
+      inviterBonusSummary: formatReferralRewardText(cfg, cfg.inviterBonusAmount),
+      recentReferrals,
+    };
+  },
+
+  getReferralAdminData(): ReferralAdminPayload {
+    const logs = Array.isArray(db.referralLogs) ? db.referralLogs.slice(0, 300) : [];
+    const rewarded = logs.filter(l => l.status === 'rewarded');
+    const blocked = logs.filter(l => l.status === 'blocked');
+    const uniqueReferrers = new Set(rewarded.map(l => l.referrerUsername.toLowerCase())).size;
+    return {
+      config: this.getReferralConfig(),
+      logs,
+      stats: {
+        totalRewarded: rewarded.length,
+        totalBlocked: blocked.length,
+        uniqueReferrers,
+      },
     };
   },
 };

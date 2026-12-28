@@ -9,6 +9,7 @@ import {
   subscribeCatalog,
 } from '../data/catalog';
 import type { OutfitCategory, Rarity, TradeItemRef } from '../types/game';
+import { resolveServerUrl } from '../utils/api';
 import { getRarityMeta } from '../utils/rarity';
 import { ItemThumb, SkinThumb } from './CharacterPreview';
 
@@ -64,16 +65,19 @@ export function ItemVisualTile({
   const frameCls = `${meta.borderClass} ${meta.bgClass} ${meta.glowClass} ${meta.shineClass} ${ringCls}`;
 
   const renderArtwork = () => {
-    if (item.kind === 'pack') {
+        if (item.kind === 'pack') {
       const pack = getMysteryPackDef(item.id);
+      const rawPackUrl = pack.imageUrl || MYSTERY_PACK_IMAGE_URL;
       return (
         <img
-          src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+          src={rawPackUrl ? resolveServerUrl(rawPackUrl) : undefined}
           alt={item.name || pack.name || 'Mystery Pack'}
+          referrerPolicy="no-referrer"
           className="w-full h-full object-cover pointer-events-none"
         />
       );
     }
+
     if (item.kind === 'skin') {
       return <SkinThumb skinId={item.id} size={thumbSize} />;
     }
@@ -90,26 +94,25 @@ export function ItemVisualTile({
                 }
           }
         >
-          {bg.imageUrl && (
+                    {bg.imageUrl && (
             <img
-              src={bg.imageUrl}
+              src={resolveServerUrl(bg.imageUrl)}
               alt={bg.name}
               referrerPolicy="no-referrer"
               className="absolute inset-0 w-full h-full object-cover pointer-events-none"
             />
           )}
+
           <span className="relative z-10 text-[8px] font-bold text-white bg-black/65 px-1 truncate w-full text-center">
             {bg.name}
           </span>
         </div>
       );
     }
-    if (item.kind === 'dog') {
-      const dog = DOGS.find(d => d.id === item.id) as { name: string; color?: string; imageUrl?: string } | undefined;
-      if (dog?.imageUrl) {
+         if (dog?.imageUrl) {
         return (
           <img
-            src={dog.imageUrl}
+            src={resolveServerUrl(dog.imageUrl)}
             alt={dog.name}
             referrerPolicy="no-referrer"
             style={{ width: thumbSize, height: thumbSize }}
@@ -117,15 +120,7 @@ export function ItemVisualTile({
           />
         );
       }
-      return (
-        <div
-          className="w-7 h-7 rounded-lg flex items-center justify-center border border-white/25 text-base"
-          style={{ backgroundColor: dog?.color || '#d97706' }}
-        >
-          🐶
-        </div>
-      );
-    }
+
     return <ItemThumb category={item.kind as OutfitCategory} itemId={item.id} size={thumbSize} />;
   };
 

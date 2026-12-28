@@ -1,3 +1,4 @@
+import { resolveServerUrl } from '../utils/api';
 import { useEffect, useRef, useState } from 'react';
 import { getItemDef, getItemOffset, getSkinDef, subscribeCatalog } from '../data/catalog';
 import type { CustomSkinColors, EquippedOutfit, OutfitCategory } from '../types/game';
@@ -113,7 +114,9 @@ export function ItemThumb({ category, itemId, size = 38 }: ItemThumbProps) {
 
   const def = getItemDef(category, itemId);
   const off = getItemOffset(category, itemId);
-  const imgUrl = off.imageUrl || def?.imageUrl;
+  const rawImgUrl = off.imageUrl || def?.imageUrl;
+  const imgUrl = rawImgUrl ? resolveServerUrl(rawImgUrl) : '';
+
 
   useEffect(() => {
     if (imgUrl) return;
@@ -157,7 +160,9 @@ export function SkinThumb({ skinId, size = 48 }: SkinThumbProps) {
   }, []);
 
   const skin = getSkinDef(skinId);
-  const thumbUrl = skin.shopImageUrl || skin.imageUrl;
+  const rawThumbUrl = skin.shopImageUrl || skin.imageUrl;
+  const thumbUrl = rawThumbUrl ? resolveServerUrl(rawThumbUrl) : '';
+
   if (thumbUrl) {
     return (
       <img

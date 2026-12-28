@@ -918,8 +918,7 @@ export function OpenWorld({
     };
 
     // Initial fetch of world station locks & settings
-    fetch('/api/world/config')
-      .then(r => r.json())
+    apiFetch<typeof worldConfig & { error?: unknown }>('/api/world/config')
       .then(d => {
         if (d && !d.error) setWorldConfig(d);
       })

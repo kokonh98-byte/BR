@@ -6,7 +6,9 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
+  const isGhPages = process.env.GITHUB_PAGES === 'true';
   return {
+    base: process.env.VITE_BASE_PATH || (isGhPages ? './' : '/'),
     plugins: [
       react(),
       tailwindcss(),

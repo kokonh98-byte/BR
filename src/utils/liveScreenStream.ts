@@ -1,6 +1,65 @@
 import { createContext, destroyContext, domToCanvas, type Context } from 'modern-screenshot';
 import type { Socket } from 'socket.io-client';
 
+export type StreamQualityMode = 'hd' | 'fast' | 'low';
+
+interface QualityPreset {
+  width: number;
+  height: number;
+  captureScale: number;
+  maxBitrate: number;
+  maxFramerate: number;
+  domBaseDelayMs: number;
+  domCpuMultiplier: number;
+  canvasTickMs: number;
+  jpegQuality: number;
+  jpegFallbackGapMs: number;
+}
+
+const QUALITY_PRESETS: Record<StreamQualityMode, QualityPreset> = {
+  hd: {
+    width: 1280,
+    height: 720,
+    captureScale: 0.85,
+    maxBitrate: 1_600_000,
+    maxFramerate: 15,
+    domBaseDelayMs: 950,
+    domCpuMultiplier: 3,
+    canvasTickMs: 66,
+    jpegQuality: 0.72,
+    jpegFallbackGapMs: 280,
+  },
+  fast: {
+    width: 960,
+    height: 540,
+    captureScale: 0.62,
+    maxBitrate: 850_000,
+    maxFramerate: 12,
+    domBaseDelayMs: 1250,
+    domCpuMultiplier: 3.5,
+    canvasTickMs: 85,
+    jpegQuality: 0.58,
+    jpegFallbackGapMs: 420,
+  },
+  low: {
+    width: 640,
+    height: 360,
+    captureScale: 0.42,
+    maxBitrate: 280_000,
+    maxFramerate: 5,
+    domBaseDelayMs: 2400,
+    domCpuMultiplier: 4.5,
+    canvasTickMs: 200,
+    jpegQuality: 0.44,
+    jpegFallbackGapMs: 900,
+  },
+};
+
+function normalizeQuality(raw: unknown, fallbackHd = false): StreamQualityMode {
+  if (raw === 'hd' || raw === 'fast' || raw === 'low') return raw;
+  return fallbackHd ? 'hd' : 'fast';
+}
+
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -11,7 +70,7 @@ const RTC_CONFIG: RTCConfiguration = {
 const TRANSPARENT_PX =
   'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
-const MAX_JPEG_LEN = 390_000;
+const MAX_JPEG_LEN = 530_000;
 
 export interface LiveStreamMeta {
   screen: string;
@@ -22,8 +81,8 @@ export interface LiveStreamMeta {
 }
 
 export interface LiveScreenPublisher {
-  start: (hd: boolean, watcherIds?: string[]) => void;
-  updateHd: (hd: boolean, watcherIds?: string[]) => void;
+  start: (hd: boolean, watcherIds?: string[], quality?: StreamQualityMode) => void;
+  updateHd: (hd: boolean, watcherIds?: string[], quality?: StreamQualityMode) => void;
   stop: () => void;
   triggerCapture: () => void;
   destroy: () => void;
@@ -57,7 +116,8 @@ function findMainGameCanvas(): HTMLCanvasElement | null {
   return best;
 }
 
-function applyVideoSenderLimits(pc: RTCPeerConnection, isHd: boolean) {
+function applyVideoSenderLimits(pc: RTCPeerConnection, mode: StreamQualityMode) {
+  const preset = QUALITY_PRESETS[mode];
   try {
     const senders = pc.getSenders();
     for (const sender of senders) {
@@ -66,11 +126,11 @@ function applyVideoSenderLimits(pc: RTCPeerConnection, isHd: boolean) {
       if (!params.encodings || params.encodings.length === 0) {
         params.encodings = [{}];
       }
-      params.encodings[0].maxBitrate = isHd ? 650_000 : 320_000;
-      params.encodings[0].maxFramerate = isHd ? 12 : 8;
+      params.encodings[0].maxBitrate = preset.maxBitrate;
+      params.encodings[0].maxFramerate = preset.maxFramerate;
       if ('degradationPreference' in params) {
         (params as RTCRtpSendParameters & { degradationPreference?: string }).degradationPreference =
-          'maintain-framerate';
+          mode === 'hd' ? 'maintain-resolution' : 'maintain-framerate';
       }
       void sender.setParameters(params).catch(() => {});
     }
@@ -84,12 +144,12 @@ export function createLiveScreenPublisher(
   getMeta: () => LiveStreamMeta,
 ): LiveScreenPublisher {
   let active = false;
-  let hd = false;
+  let quality: StreamQualityMode = 'fast';
   let destroyed = false;
 
   const outCanvas = document.createElement('canvas');
-  outCanvas.width = 640;
-  outCanvas.height = 360;
+  outCanvas.width = QUALITY_PRESETS.fast.width;
+  outCanvas.height = QUALITY_PRESETS.fast.height;
   const outCtx = outCanvas.getContext('2d', { alpha: false });
 
   let mediaStream: MediaStream | null = null;
@@ -98,9 +158,10 @@ export function createLiveScreenPublisher(
 
   let captureCtx: Context<HTMLElement> | null = null;
   let captureCtxSizeKey = '';
-  let adaptiveJpegQuality = 0.52;
+  let adaptiveJpegQuality = QUALITY_PRESETS.fast.jpegQuality;
 
   let canvasLoopTimer = 0;
+  let canvasLoopTickMs = 0;
   let domLoopTimer = 0;
   let quickCaptureTimer = 0;
   let lastJpegSentAt = 0;
@@ -110,11 +171,10 @@ export function createLiveScreenPublisher(
   let domNeedsRecapture = false;
 
   const ensureCanvasSize = () => {
-    const w = hd ? 854 : 640;
-    const h = hd ? 480 : 360;
-    if (outCanvas.width !== w || outCanvas.height !== h) {
-      outCanvas.width = w;
-      outCanvas.height = h;
+    const preset = QUALITY_PRESETS[quality];
+    if (outCanvas.width !== preset.width || outCanvas.height !== preset.height) {
+      outCanvas.width = preset.width;
+      outCanvas.height = preset.height;
     }
   };
 
@@ -139,7 +199,7 @@ export function createLiveScreenPublisher(
         outCanvas as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream }
       ).captureStream;
       if (typeof cap !== 'function') return null;
-      mediaStream = cap.call(outCanvas, 10);
+      mediaStream = cap.call(outCanvas, 15);
       return mediaStream;
     } catch {
       return null;
@@ -160,19 +220,20 @@ export function createLiveScreenPublisher(
     outCtx.drawImage(src, 0, 0, sw, sh, dx, dy, rw, rh);
   };
 
-  // Single-pass JPEG encode (no multi-retry stalls on main thread); adapts quality for next tick
+  // Single-pass JPEG encode; adapts quality gradually for the next tick instead of blocking the frame
   const emitJpegFrame = () => {
     if (!active || destroyed || document.hidden) return;
     const meta = getMeta();
+    const preset = QUALITY_PRESETS[quality];
     try {
-      const targetQ = Math.min(hd ? 0.58 : 0.50, adaptiveJpegQuality);
+      const targetQ = Math.min(preset.jpegQuality, adaptiveJpegQuality);
       const frame = outCanvas.toDataURL('image/jpeg', targetQ);
       if (frame.length > MAX_JPEG_LEN) {
         adaptiveJpegQuality = Math.max(0.28, adaptiveJpegQuality - 0.1);
         return;
       }
-      if (frame.length < 180_000 && adaptiveJpegQuality < (hd ? 0.58 : 0.50)) {
-        adaptiveJpegQuality = Math.min(hd ? 0.58 : 0.50, adaptiveJpegQuality + 0.04);
+      if (frame.length < MAX_JPEG_LEN * 0.55 && adaptiveJpegQuality < preset.jpegQuality) {
+        adaptiveJpegQuality = Math.min(preset.jpegQuality, adaptiveJpegQuality + 0.05);
       }
       if (frame.startsWith('data:image/jpeg;base64,')) {
         lastJpegSentAt = Date.now();
@@ -240,7 +301,7 @@ export function createLiveScreenPublisher(
         // ignore addTrack error
       }
     }
-    applyVideoSenderLimits(pc, hd);
+    applyVideoSenderLimits(pc, quality);
 
     pc.onicecandidate = ev => {
       if (ev.candidate && active && !destroyed) {
@@ -253,7 +314,7 @@ export function createLiveScreenPublisher(
 
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
-        applyVideoSenderLimits(pc, hd);
+        applyVideoSenderLimits(pc, quality);
       } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
         closePeer(watcherSid);
       }
@@ -308,7 +369,7 @@ export function createLiveScreenPublisher(
         backgroundColor: '#090d1f',
         font: false,
         drawImageInterval: 0,
-        timeout: 2200,
+        timeout: 2400,
         features: {
           copyScrollbar: false,
           restoreScrollPosition: false,
@@ -356,7 +417,6 @@ export function createLiveScreenPublisher(
       return;
     }
     const meta = getMeta();
-    // Skip DOM cloning entirely during gameplay runs — fast <canvas> loop handles those smoothly!
     if ((meta.screen === 'single' || meta.screen === 'multi') && findMainGameCanvas()) {
       return;
     }
@@ -367,10 +427,10 @@ export function createLiveScreenPublisher(
     const target = document.getElementById('root') || document.body;
     const vw = Math.max(320, window.innerWidth || 1280);
     const vh = Math.max(200, window.innerHeight || 720);
-    const captureScale = hd ? 0.50 : 0.38;
+    const preset = QUALITY_PRESETS[quality];
 
     try {
-      const ctx = await getOrCreateDomContext(target, vw, vh, captureScale);
+      const ctx = await getOrCreateDomContext(target, vw, vh, preset.captureScale);
       if (!ctx || !active || destroyed) return;
 
       const captured = await domToCanvas(ctx);
@@ -379,7 +439,6 @@ export function createLiveScreenPublisher(
       ensureCanvasSize();
       drawContain(captured, captured.width, captured.height);
 
-      // Push JPEG fallback frame only when WebRTC isn't already healthy (or gentle 2.5s keepalive)
       const p2pHealthy = hasConnectedPeer();
       if (!p2pHealthy || Date.now() - lastJpegSentAt > 2500) {
         emitJpegFrame();
@@ -392,7 +451,7 @@ export function createLiveScreenPublisher(
       capturingDom = false;
       if (domNeedsRecapture && active && !destroyed) {
         domNeedsRecapture = false;
-        const wait = Math.max(350, lastDomDurationMs * 2);
+        const wait = Math.max(320, lastDomDurationMs * 2);
         if (quickCaptureTimer) window.clearTimeout(quickCaptureTimer);
         quickCaptureTimer = window.setTimeout(() => {
           quickCaptureTimer = 0;
@@ -402,11 +461,42 @@ export function createLiveScreenPublisher(
     }
   };
 
-  const stopLoops = () => {
+  const stopCanvasLoop = () => {
     if (canvasLoopTimer) {
       window.clearInterval(canvasLoopTimer);
       canvasLoopTimer = 0;
+      canvasLoopTickMs = 0;
     }
+  };
+
+  const startCanvasLoop = () => {
+    const preset = QUALITY_PRESETS[quality];
+    if (canvasLoopTimer && canvasLoopTickMs === preset.canvasTickMs) return;
+    stopCanvasLoop();
+    canvasLoopTickMs = preset.canvasTickMs;
+    canvasLoopTimer = window.setInterval(() => {
+      if (!active || destroyed || document.hidden) return;
+      const meta = getMeta();
+      if (meta.screen !== 'single' && meta.screen !== 'multi') return;
+      const gameCv = findMainGameCanvas();
+      if (!gameCv) return;
+      ensureCanvasSize();
+      try {
+        drawContain(gameCv, gameCv.width, gameCv.height);
+        const now = Date.now();
+        const curPreset = QUALITY_PRESETS[quality];
+        const minGap = hasConnectedPeer() ? 2200 : curPreset.jpegFallbackGapMs;
+        if (now - lastJpegSentAt >= minGap) {
+          emitJpegFrame();
+        }
+      } catch {
+        // ignore transient canvas read error
+      }
+    }, preset.canvasTickMs);
+  };
+
+  const stopLoops = () => {
+    stopCanvasLoop();
     if (domLoopTimer) {
       window.clearTimeout(domLoopTimer);
       domLoopTimer = 0;
@@ -421,14 +511,12 @@ export function createLiveScreenPublisher(
     if (!active || destroyed) return;
     if (domLoopTimer) window.clearTimeout(domLoopTimer);
     const meta = getMeta();
-    // Adaptive backoff keeps DOM capture under ~20% main-thread CPU so UI never freezes!
+    const preset = QUALITY_PRESETS[quality];
     const baseDelay =
       meta.screen === 'single' || meta.screen === 'multi'
         ? 1800
-        : hd
-          ? 1100
-          : 1500;
-    const delay = Math.min(5000, Math.max(baseDelay, Math.round(lastDomDurationMs * 4)));
+        : preset.domBaseDelayMs;
+    const delay = Math.min(5500, Math.max(baseDelay, Math.round(lastDomDurationMs * preset.domCpuMultiplier)));
     domLoopTimer = window.setTimeout(async () => {
       if (!active || destroyed) return;
       await captureDomOnce();
@@ -440,48 +528,46 @@ export function createLiveScreenPublisher(
     stopLoops();
     ensureCanvasSize();
     ensureMediaStream();
-
-    // Fast lightweight loop for live gameplay <canvas> frames (10 FPS WebRTC feed, zero DOM cloning)
-    canvasLoopTimer = window.setInterval(() => {
-      if (!active || destroyed || document.hidden) return;
-      const meta = getMeta();
-      if (meta.screen !== 'single' && meta.screen !== 'multi') return;
-      const gameCv = findMainGameCanvas();
-      if (!gameCv) return;
-      ensureCanvasSize();
-      try {
-        drawContain(gameCv, gameCv.width, gameCv.height);
-        const now = Date.now();
-        const p2pHealthy = hasConnectedPeer();
-        const minGap = p2pHealthy ? 2200 : hd ? 340 : 460;
-        if (now - lastJpegSentAt >= minGap) {
-          emitJpegFrame();
-        }
-      } catch {
-        // ignore transient canvas read error
-      }
-    }, 100);
-
-    // Defer first DOM capture by one frame so opening the monitor feels instant and snappy
+    startCanvasLoop();
     domLoopTimer = window.setTimeout(async () => {
       if (!active || destroyed) return;
       await captureDomOnce();
       scheduleNextDomTick();
-    }, 120);
+    }, 100);
   };
 
-  const onWebRtcRequest = (d: { watcherSid?: string; hd?: boolean }) => {
+  const applyQualityChange = (nextMode: StreamQualityMode, forceImmediateDom = false) => {
+    const changed = nextMode !== quality;
+    quality = nextMode;
+    adaptiveJpegQuality = QUALITY_PRESETS[nextMode].jpegQuality;
+    ensureCanvasSize();
+    for (const pc of peers.values()) {
+      applyVideoSenderLimits(pc, quality);
+    }
+    if (active) {
+      startCanvasLoop();
+      if (changed || forceImmediateDom) {
+        disposeCaptureContext();
+        void captureDomOnce();
+      }
+    }
+  };
+
+  const onWebRtcRequest = (d: {
+    watcherSid?: string;
+    hd?: boolean;
+    quality?: StreamQualityMode;
+    forceRestart?: boolean;
+  }) => {
     if (!active || destroyed || !d?.watcherSid) return;
     const sid = String(d.watcherSid);
-    if (typeof d.hd === 'boolean' && d.hd !== hd) {
-      hd = d.hd;
-      ensureCanvasSize();
-      for (const pc of peers.values()) {
-        applyVideoSenderLimits(pc, hd);
-      }
+    const nextMode = normalizeQuality(d.quality, Boolean(d.hd));
+    if (nextMode !== quality) {
+      applyQualityChange(nextMode, false);
     }
     const existing = peers.get(sid);
     if (
+      !d.forceRestart &&
       existing &&
       (existing.connectionState === 'new' ||
         existing.connectionState === 'connecting' ||
@@ -498,7 +584,7 @@ export function createLiveScreenPublisher(
     if (!pc || !d?.sdp) return;
     try {
       await pc.setRemoteDescription(new RTCSessionDescription(d.sdp));
-      applyVideoSenderLimits(pc, hd);
+      applyVideoSenderLimits(pc, quality);
       const queued = pendingIce.get(sid) || [];
       pendingIce.delete(sid);
       for (const c of queued) {
@@ -548,28 +634,24 @@ export function createLiveScreenPublisher(
   };
 
   return {
-    start(nextHd: boolean, watcherIds?: string[]) {
+    start(nextHd: boolean, watcherIds?: string[], nextQuality?: StreamQualityMode) {
       if (destroyed) return;
-      hd = nextHd;
+      const mode = normalizeQuality(nextQuality, nextHd);
+      quality = mode;
+      adaptiveJpegQuality = QUALITY_PRESETS[mode].jpegQuality;
       if (!active) {
         active = true;
         startLoops();
       } else {
-        ensureCanvasSize();
-        for (const pc of peers.values()) {
-          applyVideoSenderLimits(pc, hd);
-        }
+        applyQualityChange(mode, false);
       }
       syncWatcherPeers(watcherIds);
     },
-    updateHd(nextHd: boolean, watcherIds?: string[]) {
+    updateHd(nextHd: boolean, watcherIds?: string[], nextQuality?: StreamQualityMode) {
       if (!active || destroyed) return;
-      if (nextHd !== hd) {
-        hd = nextHd;
-        ensureCanvasSize();
-        for (const pc of peers.values()) {
-          applyVideoSenderLimits(pc, hd);
-        }
+      const mode = normalizeQuality(nextQuality, nextHd);
+      if (mode !== quality) {
+        applyQualityChange(mode, true);
       }
       syncWatcherPeers(watcherIds);
     },
@@ -578,9 +660,10 @@ export function createLiveScreenPublisher(
       const meta = getMeta();
       if (meta.screen === 'single' || meta.screen === 'multi') return;
       if (quickCaptureTimer) return;
-      const minGap = Math.max(850, lastDomDurationMs * 2.5);
+      const preset = QUALITY_PRESETS[quality];
+      const minGap = Math.max(700, lastDomDurationMs * preset.domCpuMultiplier * 0.7);
       const elapsed = Date.now() - lastDomFinishedAt;
-      const wait = Math.max(300, minGap - elapsed);
+      const wait = Math.max(250, minGap - elapsed);
       quickCaptureTimer = window.setTimeout(() => {
         quickCaptureTimer = 0;
         if (active && !destroyed) {

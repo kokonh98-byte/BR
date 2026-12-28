@@ -95,12 +95,46 @@ import {
 } from './server/giveawayChallenges.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
+const EXTRA_ALLOWED_ORIGINS = new Set(
+  String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map(o => o.trim().replace(/\/+$/, '').toLowerCase())
+    .filter(Boolean),
+);
+
+function isAllowedOrigin(origin: string | undefined): boolean {
+  if (!origin) return true; // same-origin or server-to-server / curl
+  const clean = origin.trim().replace(/\/+$/, '').toLowerCase();
+  if (EXTRA_ALLOWED_ORIGINS.has(clean)) return true;
+  try {
+    const parsed = new URL(clean);
+    const host = parsed.hostname.toLowerCase();
+    // Allow GitHub Pages deployments (https://<user>.github.io)
+    if (parsed.protocol === 'https:' && host.endsWith('.github.io')) return true;
+    // Allow local development origins
+    if (host === 'localhost' || host === '127.0.0.1') return true;
+    // Allow same host deployments (e.g. reverse proxy / Cloud Run / VPS)
+    if (process.env.APP_URL) {
+      const appHost = new URL(process.env.APP_URL).hostname.toLowerCase();
+      if (host === appHost) return true;
+    }
+    if (EXTRA_ALLOWED_ORIGINS.size === 0 && parsed.protocol === 'https:') {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 const app = express();
 app.set('trust proxy', 1);
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
-    origin: true,
+    origin: (origin, callback) => {
+      callback(null, isAllowedOrigin(origin));
+    },
     credentials: true,
     methods: ['GET', 'POST'],
   },
@@ -111,10 +145,13 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  res.setHeader('Access-Control-Allow-Origin', origin || '*');
+  if (origin && isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
   if (req.method === 'OPTIONS') {
     res.sendStatus(204);
     return;
@@ -3603,8 +3640,16 @@ const socketPlayerMeta = new Map<
   string,
   { screen: string; phase?: string; score?: number; gold?: number; blue?: number; updatedAt: number }
 >();
+type StreamQualityMode = 'hd' | 'fast' | 'low';
+function normalizeStreamQuality(raw: unknown, fallbackHd = false): StreamQualityMode {
+  if (raw === 'hd' || raw === 'fast' || raw === 'low') return raw;
+  return fallbackHd ? 'hd' : 'fast';
+}
+const QUALITY_RANK: Record<StreamQualityMode, number> = { low: 0, fast: 1, hd: 2 };
+
 const devMonitorSockets = new Set<string>();
 const devWatchMap = new Map<string, Map<string, boolean>>(); // targetSocketId -> Map<watcherSocketId, isHd>
+const devWatchQualityMap = new Map<string, StreamQualityMode>(); // watcherSocketId -> quality preset
 
 function isSocketDevMonitorAuthorized(sock: { id: string; isAdminSocket?: boolean; username?: string }): boolean {
   if (sock.isAdminSocket) return true;
@@ -3718,19 +3763,27 @@ function buildLivePlayersSnapshot() {
 function emitWatchActiveState(targetSid: string) {
   const watchers = devWatchMap.get(targetSid);
   if (!watchers || watchers.size === 0) {
-    io.to(targetSid).emit('dev:watch_active', { active: false, hd: false, watcherIds: [] });
+    io.to(targetSid).emit('dev:watch_active', {
+      active: false,
+      hd: false,
+      quality: 'fast' as StreamQualityMode,
+      watcherIds: [],
+    });
     return;
   }
+  let bestQuality: StreamQualityMode = 'low';
   let wantHd = false;
-  for (const hd of watchers.values()) {
-    if (hd) {
-      wantHd = true;
-      break;
+  for (const [wSid, hdFlag] of watchers.entries()) {
+    const q = devWatchQualityMap.get(wSid) || (hdFlag ? 'hd' : 'fast');
+    if (QUALITY_RANK[q] > QUALITY_RANK[bestQuality]) {
+      bestQuality = q;
     }
+    if (hdFlag || q === 'hd') wantHd = true;
   }
   io.to(targetSid).emit('dev:watch_active', {
     active: true,
     hd: wantHd,
+    quality: bestQuality,
     watcherIds: [...watchers.keys()],
   });
 }
@@ -6581,36 +6634,46 @@ io.on('connection', socket => {
     devMonitorSockets.delete(socket.id);
   });
 
-  socket.on('dev:watch_set', async (payload: { token?: string; usernames?: string[]; hdUser?: string | null }) => {
-    const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
-    let allowed = isSocketDevMonitorAuthorized(ext);
-    if (!allowed && payload?.token) {
-      allowed = await authorizeDevToken(String(payload.token));
-      if (allowed) ext.isAdminSocket = true;
-    }
-    if (!allowed) return;
-
-    const reqUsers = Array.isArray(payload?.usernames)
-      ? payload.usernames.slice(0, 4).map(u => String(u || '').trim()).filter(Boolean)
-      : [];
-    const hdLower = payload?.hdUser ? String(payload.hdUser).trim().toLowerCase() : '';
-
-    detachDevWatcher(socket.id);
-    for (const targetUsername of reqUsers) {
-      const targets = findSocketsByUsername(targetUsername);
-      const wantHd = targetUsername.toLowerCase() === hdLower;
-      for (const tSid of targets) {
-        let map = devWatchMap.get(tSid);
-        if (!map) {
-          map = new Map();
-          devWatchMap.set(tSid, map);
-        }
-        map.set(socket.id, wantHd);
-        emitWatchActiveState(tSid);
+  socket.on(
+    'dev:watch_set',
+    async (payload: {
+      token?: string;
+      usernames?: string[];
+      hdUser?: string | null;
+      quality?: StreamQualityMode;
+    }) => {
+      const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
+      let allowed = isSocketDevMonitorAuthorized(ext);
+      if (!allowed && payload?.token) {
+        allowed = await authorizeDevToken(String(payload.token));
+        if (allowed) ext.isAdminSocket = true;
       }
-    }
-    broadcastDevPlayersList();
-  });
+      if (!allowed) return;
+
+      const reqUsers = Array.isArray(payload?.usernames)
+        ? payload.usernames.slice(0, 4).map(u => String(u || '').trim()).filter(Boolean)
+        : [];
+      const hdLower = payload?.hdUser ? String(payload.hdUser).trim().toLowerCase() : '';
+      const q = normalizeStreamQuality(payload?.quality, Boolean(hdLower));
+      devWatchQualityMap.set(socket.id, q);
+
+      detachDevWatcher(socket.id);
+      for (const targetUsername of reqUsers) {
+        const targets = findSocketsByUsername(targetUsername);
+        const wantHd = q === 'hd' || targetUsername.toLowerCase() === hdLower;
+        for (const tSid of targets) {
+          let map = devWatchMap.get(tSid);
+          if (!map) {
+            map = new Map();
+            devWatchMap.set(tSid, map);
+          }
+          map.set(socket.id, wantHd);
+          emitWatchActiveState(tSid);
+        }
+      }
+      broadcastDevPlayersList();
+    },
+  );
 
   socket.on('dev:watch_start', async (payload: { token?: string; targetUsername?: string; hd?: boolean }) => {
     const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
@@ -6683,7 +6746,7 @@ io.on('connection', socket => {
     const watchers = devWatchMap.get(socket.id);
     if (!watchers || watchers.size === 0) return;
     const frame = typeof payload?.frame === 'string' ? payload.frame : '';
-    if (!frame.startsWith('data:image/jpeg;base64,') || frame.length > 420_000) return;
+    if (!frame.startsWith('data:image/jpeg;base64,') || frame.length > 560_000) return;
     const uname = (socket as typeof socket & { username?: string }).username || onlineUsers.get(socket.id);
     if (!uname) return;
     const score = Number.isFinite(Number(payload?.score)) ? Math.floor(Number(payload.score)) : undefined;
@@ -6718,26 +6781,40 @@ io.on('connection', socket => {
   });
 
   // ===== STRICTLY STAFF-VERIFIED WEBRTC LIVE SCREEN SIGNALING =====
-  socket.on('dev:webrtc_request', async (payload?: { token?: string; targetUsername?: string }) => {
-    const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
-    let allowed = isSocketDevMonitorAuthorized(ext);
-    if (!allowed && payload?.token) {
-      allowed = await authorizeDevToken(String(payload.token));
-      if (allowed) ext.isAdminSocket = true;
-    }
-    if (!allowed) return;
-    const targetUsername = String(payload?.targetUsername || '').trim();
-    if (!targetUsername) return;
-    const targets = findSocketsByUsername(targetUsername);
-    for (const tSid of targets) {
-      const watchers = devWatchMap.get(tSid);
-      if (!watchers || !watchers.has(socket.id)) continue;
-      io.to(tSid).emit('player:webrtc_request', {
-        watcherSid: socket.id,
-        hd: Boolean(watchers.get(socket.id)),
-      });
-    }
-  });
+  socket.on(
+    'dev:webrtc_request',
+    async (payload?: {
+      token?: string;
+      targetUsername?: string;
+      quality?: StreamQualityMode;
+      forceRestart?: boolean;
+    }) => {
+      const ext = socket as typeof socket & { isAdminSocket?: boolean; username?: string };
+      let allowed = isSocketDevMonitorAuthorized(ext);
+      if (!allowed && payload?.token) {
+        allowed = await authorizeDevToken(String(payload.token));
+        if (allowed) ext.isAdminSocket = true;
+      }
+      if (!allowed) return;
+      const targetUsername = String(payload?.targetUsername || '').trim();
+      if (!targetUsername) return;
+      const q = payload?.quality
+        ? normalizeStreamQuality(payload.quality)
+        : devWatchQualityMap.get(socket.id) || 'fast';
+      devWatchQualityMap.set(socket.id, q);
+      const targets = findSocketsByUsername(targetUsername);
+      for (const tSid of targets) {
+        const watchers = devWatchMap.get(tSid);
+        if (!watchers || !watchers.has(socket.id)) continue;
+        io.to(tSid).emit('player:webrtc_request', {
+          watcherSid: socket.id,
+          hd: q === 'hd' || Boolean(watchers.get(socket.id)),
+          quality: q,
+          forceRestart: Boolean(payload?.forceRestart),
+        });
+      }
+    },
+  );
 
   socket.on('player:webrtc_offer', (payload?: { watcherSid?: string; sdp?: unknown }) => {
     const watcherSid = String(payload?.watcherSid || '').trim();
@@ -9683,6 +9760,7 @@ io.on('connection', socket => {
     socketPlayerScreen.delete(socket.id);
     socketPlayerMeta.delete(socket.id);
     devMonitorSockets.delete(socket.id);
+    devWatchQualityMap.delete(socket.id);
     detachDevWatcher(socket.id);
     const watchersOfLeaving = devWatchMap.get(socket.id);
     if (watchersOfLeaving) {

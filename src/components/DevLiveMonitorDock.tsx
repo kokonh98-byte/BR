@@ -1,11 +1,13 @@
 import {
   Eye,
   Film,
+  Gauge,
   LayoutGrid,
   Maximize2,
   Minimize2,
   MousePointer2,
   Radio,
+  RefreshCw,
   Users,
   X,
 } from 'lucide-react';
@@ -13,6 +15,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Socket } from 'socket.io-client';
 import { SkinThumb } from './CharacterPreview';
 import { DevReplayGalleryModal } from './DevReplayGalleryModal';
+import type { StreamQualityMode } from '../utils/liveScreenStream';
 import { sound } from '../utils/sound';
 
 const RTC_CONFIG: RTCConfiguration = {
@@ -21,6 +24,41 @@ const RTC_CONFIG: RTCConfiguration = {
     { urls: 'stun:stun1.l.google.com:19302' },
   ],
 };
+
+const QUALITY_STORAGE_KEY = 'ballrun_dev_stream_quality';
+const QUALITY_ORDER: StreamQualityMode[] = ['hd', 'fast', 'low'];
+const QUALITY_META: Record<
+  StreamQualityMode,
+  { label: string; badgeClass: string; title: string }
+> = {
+  hd: {
+    label: 'HD',
+    badgeClass: 'bg-emerald-500/25 border-emerald-400/70 text-emerald-200 hover:bg-emerald-500/40',
+    title: 'HD (720p · 15 FPS · crisp text) — click to switch to Fast',
+  },
+  fast: {
+    label: 'Fast',
+    badgeClass: 'bg-cyan-500/25 border-cyan-400/70 text-cyan-200 hover:bg-cyan-500/40',
+    title: 'Fast (540p · 12 FPS · balanced) — click to switch to Low-FPS',
+  },
+  low: {
+    label: 'Low-FPS',
+    badgeClass: 'bg-amber-500/25 border-amber-400/70 text-amber-200 hover:bg-amber-500/40',
+    title: 'Low-FPS (360p · 5 FPS · minimal CPU) — click to switch to HD',
+  },
+};
+
+function readInitialQuality(): StreamQualityMode {
+  try {
+    const saved = window.localStorage.getItem(QUALITY_STORAGE_KEY);
+    if (saved === 'hd' || saved === 'fast' || saved === 'low') return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'fast';
+}
+
+const RECONNECT_DELAYS_MS = [1200, 2400, 4500, 8000, 8000, 8000];
 
 export interface DevLivePlayer {
   username: string;
@@ -174,26 +212,69 @@ export function DevLiveMonitorDock({
   const [inputsMap, setInputsMap] = useState<Record<string, TrackedPlayerInput>>({});
   const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
   const [rtcReadyMap, setRtcReadyMap] = useState<Record<string, boolean>>({});
+  const [reconnectingMap, setReconnectingMap] = useState<Record<string, boolean>>({});
+  const [quality, setQuality] = useState<StreamQualityMode>(readInitialQuality);
   const [galleryUser, setGalleryUser] = useState<string | null>(null);
 
   const fullscreenContainerRef = useRef<HTMLDivElement | null>(null);
   const authTokenRef = useRef<string>(authToken);
   const watchingRef = useRef<string[]>([]);
   const fullscreenRef = useRef<string | null>(null);
+  const qualityRef = useRef<StreamQualityMode>(quality);
   const seqRef = useRef<number>(1);
   const lastMoveUpdateRef = useRef<Record<string, number>>({});
   const peersRef = useRef<Map<string, { pc: RTCPeerConnection; targetSid: string }>>(new Map());
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
+  const reconnectTimersRef = useRef<Map<string, number>>(new Map());
+  const reconnectAttemptsRef = useRef<Map<string, number>>(new Map());
 
   authTokenRef.current = authToken;
   watchingRef.current = watchingUsers;
   fullscreenRef.current = fullscreenUser;
+  qualityRef.current = quality;
+
+  const isUserStillWatched = (userKey: string): boolean => {
+    if (fullscreenRef.current?.toLowerCase() === userKey) return true;
+    return watchingRef.current.some(u => u.toLowerCase() === userKey);
+  };
+
+  const resolveWatchedDisplayName = (userKey: string): string | null => {
+    if (fullscreenRef.current?.toLowerCase() === userKey) return fullscreenRef.current;
+    return watchingRef.current.find(u => u.toLowerCase() === userKey) || null;
+  };
+
+  const clearReconnectTimer = (userKey: string) => {
+    const t = reconnectTimersRef.current.get(userKey);
+    if (t) {
+      window.clearTimeout(t);
+      reconnectTimersRef.current.delete(userKey);
+    }
+  };
+
+  const clearAllReconnectTimers = () => {
+    for (const t of reconnectTimersRef.current.values()) {
+      window.clearTimeout(t);
+    }
+    reconnectTimersRef.current.clear();
+    reconnectAttemptsRef.current.clear();
+    setReconnectingMap({});
+  };
 
   const handleVideoReadyChange = useCallback((key: string, ready: boolean) => {
     setRtcReadyMap(prev => (prev[key] === ready ? prev : { ...prev, [key]: ready }));
+    if (ready) {
+      reconnectAttemptsRef.current.delete(key);
+      clearReconnectTimer(key);
+      setReconnectingMap(prev => {
+        if (!prev[key]) return prev;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      });
+    }
   }, []);
 
-  const closePeerForUser = (userKey: string) => {
+  const closePeerForUser = (userKey: string, keepReconnectState = false) => {
     const entry = peersRef.current.get(userKey);
     if (entry) {
       try {
@@ -206,6 +287,16 @@ export function DevLiveMonitorDock({
       }
       pendingIceRef.current.delete(entry.targetSid);
       peersRef.current.delete(userKey);
+    }
+    if (!keepReconnectState) {
+      clearReconnectTimer(userKey);
+      reconnectAttemptsRef.current.delete(userKey);
+      setReconnectingMap(prev => {
+        if (!prev[userKey]) return prev;
+        const copy = { ...prev };
+        delete copy[userKey];
+        return copy;
+      });
     }
     setRemoteStreams(prev => {
       if (!prev[userKey]) return prev;
@@ -222,9 +313,74 @@ export function DevLiveMonitorDock({
   };
 
   const closeAllPeers = () => {
+    clearAllReconnectTimers();
     for (const key of [...peersRef.current.keys()]) {
       closePeerForUser(key);
     }
+  };
+
+  const schedulePeerReconnect = (sock: Socket, userKey: string) => {
+    if (!isUserStillWatched(userKey)) {
+      closePeerForUser(userKey);
+      return;
+    }
+    if (reconnectTimersRef.current.has(userKey)) return;
+    const attempt = reconnectAttemptsRef.current.get(userKey) || 0;
+    if (attempt >= RECONNECT_DELAYS_MS.length) {
+      setReconnectingMap(prev => {
+        if (!prev[userKey]) return prev;
+        const copy = { ...prev };
+        delete copy[userKey];
+        return copy;
+      });
+      return;
+    }
+    const delay = RECONNECT_DELAYS_MS[attempt];
+    reconnectAttemptsRef.current.set(userKey, attempt + 1);
+    setReconnectingMap(prev => (prev[userKey] ? prev : { ...prev, [userKey]: true }));
+
+    const timer = window.setTimeout(() => {
+      reconnectTimersRef.current.delete(userKey);
+      if (!sock.connected || !isUserStillWatched(userKey)) return;
+      const targetUsername = resolveWatchedDisplayName(userKey);
+      if (!targetUsername) return;
+      sock.emit('dev:webrtc_request', {
+        token: authTokenRef.current || undefined,
+        targetUsername,
+        quality: qualityRef.current,
+        forceRestart: true,
+      });
+    }, delay);
+    reconnectTimersRef.current.set(userKey, timer);
+  };
+
+  const forceReconnectUser = (username: string) => {
+    if (!socket) return;
+    sound.click();
+    const key = username.toLowerCase();
+    closePeerForUser(key, true);
+    reconnectAttemptsRef.current.set(key, 0);
+    setReconnectingMap(prev => ({ ...prev, [key]: true }));
+    socket.emit('dev:webrtc_request', {
+      token: authTokenRef.current || undefined,
+      targetUsername: username,
+      quality: qualityRef.current,
+      forceRestart: true,
+    });
+  };
+
+  const cycleQuality = () => {
+    sound.click();
+    setQuality(prev => {
+      const idx = QUALITY_ORDER.indexOf(prev);
+      const next = QUALITY_ORDER[(idx + 1) % QUALITY_ORDER.length];
+      try {
+        window.localStorage.setItem(QUALITY_STORAGE_KEY, next);
+      } catch {
+        // ignore storage error
+      }
+      return next;
+    });
   };
 
   // Zero-churn cleanup sweep: ONLY triggers a re-render when expired ripples/actions actually exist
@@ -256,7 +412,7 @@ export function DevLiveMonitorDock({
     return () => window.clearInterval(id);
   }, [watchingUsers.length, fullscreenUser]);
 
-  // Stable staff-only socket subscription (WebRTC signaling + JPEG frame relay + live input overlay)
+  // Stable staff-only socket subscription (WebRTC signaling + auto-reconnect + JPEG relay + input overlay)
   useEffect(() => {
     if (!socket) return;
 
@@ -264,29 +420,49 @@ export function DevLiveMonitorDock({
       socket.emit('dev:players_subscribe', { token: authTokenRef.current || undefined });
     };
 
-    const resyncWatch = () => {
+    const resyncWatch = (forceRestartRtc = false) => {
       const targetSet = new Set<string>(watchingRef.current.slice(0, 4));
       if (fullscreenRef.current) {
         targetSet.add(fullscreenRef.current);
       }
       const list = [...targetSet].slice(0, 4);
-      if (list.length > 0) {
-        socket.emit('dev:watch_set', {
-          token: authTokenRef.current || undefined,
-          usernames: list,
-          hdUser: fullscreenRef.current || null,
-        });
+      if (list.length === 0) return;
+      socket.emit('dev:watch_set', {
+        token: authTokenRef.current || undefined,
+        usernames: list,
+        hdUser: qualityRef.current === 'hd' ? fullscreenRef.current || list[0] : null,
+        quality: qualityRef.current,
+      });
+      if (forceRestartRtc) {
+        for (const uname of list) {
+          const key = uname.toLowerCase();
+          reconnectAttemptsRef.current.delete(key);
+          clearReconnectTimer(key);
+          socket.emit('dev:webrtc_request', {
+            token: authTokenRef.current || undefined,
+            targetUsername: uname,
+            quality: qualityRef.current,
+            forceRestart: true,
+          });
+        }
       }
     };
 
     const onConnect = () => {
       subscribe();
-      resyncWatch();
+      resyncWatch(true);
     };
 
     const onList = (d: { players?: DevLivePlayer[] }) => {
-      if (Array.isArray(d?.players)) {
-        setPlayers(d.players);
+      if (!Array.isArray(d?.players)) return;
+      setPlayers(d.players);
+      // If a watched player came back online without an active WebRTC peer, reconnect automatically
+      const onlineKeys = new Set(d.players.map(p => p.username.toLowerCase()));
+      for (const uname of [...watchingRef.current, ...(fullscreenRef.current ? [fullscreenRef.current] : [])]) {
+        const key = uname.toLowerCase();
+        if (onlineKeys.has(key) && !peersRef.current.has(key) && !reconnectTimersRef.current.has(key)) {
+          schedulePeerReconnect(socket, key);
+        }
       }
     };
 
@@ -305,12 +481,13 @@ export function DevLiveMonitorDock({
       const key = d.username.toLowerCase();
       const targetSid = d.fromSid;
 
-      closePeerForUser(key);
+      closePeerForUser(key, true);
 
       let pc: RTCPeerConnection;
       try {
         pc = new RTCPeerConnection(RTC_CONFIG);
       } catch {
+        schedulePeerReconnect(socket, key);
         return;
       }
       peersRef.current.set(key, { pc, targetSid });
@@ -318,6 +495,12 @@ export function DevLiveMonitorDock({
       pc.ontrack = ev => {
         const stream = ev.streams?.[0] || new MediaStream([ev.track]);
         setRemoteStreams(prev => ({ ...prev, [key]: stream }));
+        ev.track.onended = () => {
+          if (peersRef.current.get(key)?.pc === pc && isUserStillWatched(key)) {
+            closePeerForUser(key, true);
+            schedulePeerReconnect(socket, key);
+          }
+        };
       };
 
       pc.onicecandidate = ev => {
@@ -330,10 +513,20 @@ export function DevLiveMonitorDock({
       };
 
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-          if (peersRef.current.get(key)?.pc === pc) {
-            closePeerForUser(key);
-          }
+        if (peersRef.current.get(key)?.pc !== pc) return;
+        const state = pc.connectionState;
+        if (state === 'connected') {
+          reconnectAttemptsRef.current.delete(key);
+          clearReconnectTimer(key);
+          setReconnectingMap(prev => {
+            if (!prev[key]) return prev;
+            const copy = { ...prev };
+            delete copy[key];
+            return copy;
+          });
+        } else if (state === 'disconnected' || state === 'failed' || state === 'closed') {
+          closePeerForUser(key, true);
+          schedulePeerReconnect(socket, key);
         }
       };
 
@@ -352,7 +545,8 @@ export function DevLiveMonitorDock({
           sdp: answer,
         });
       } catch {
-        closePeerForUser(key);
+        closePeerForUser(key, true);
+        schedulePeerReconnect(socket, key);
       }
     };
 
@@ -440,7 +634,7 @@ export function DevLiveMonitorDock({
     const onEnded = (d: { username?: string }) => {
       if (!d?.username) return;
       const key = d.username.toLowerCase();
-      closePeerForUser(key);
+      closePeerForUser(key, true);
       setFramesMap(prev => {
         if (!prev[key]) return prev;
         const copy = { ...prev };
@@ -453,6 +647,9 @@ export function DevLiveMonitorDock({
         delete copy[key];
         return copy;
       });
+      if (isUserStillWatched(key)) {
+        setReconnectingMap(prev => ({ ...prev, [key]: true }));
+      }
     };
 
     subscribe();
@@ -493,7 +690,7 @@ export function DevLiveMonitorDock({
     return () => window.clearInterval(retryId);
   }, [socket, authToken, players.length]);
 
-  // Sync desired watch list + HD fullscreen target + prune stale WebRTC peers
+  // Sync desired watch list + quality preset + prune stale WebRTC peers
   useEffect(() => {
     if (!socket) return;
     const targetSet = new Set<string>(watchingUsers.slice(0, 4));
@@ -510,7 +707,8 @@ export function DevLiveMonitorDock({
     socket.emit('dev:watch_set', {
       token: authTokenRef.current || undefined,
       usernames: list,
-      hdUser: fullscreenUser || null,
+      hdUser: quality === 'hd' ? fullscreenUser || list[0] || null : null,
+      quality,
     });
     for (const uname of list) {
       const k = uname.toLowerCase();
@@ -518,10 +716,11 @@ export function DevLiveMonitorDock({
         socket.emit('dev:webrtc_request', {
           token: authTokenRef.current || undefined,
           targetUsername: uname,
+          quality,
         });
       }
     }
-  }, [socket, watchingUsers, fullscreenUser, authToken]);
+  }, [socket, watchingUsers, fullscreenUser, authToken, quality]);
 
   // Keyboard Escape closes Fullscreen Theater
   useEffect(() => {
@@ -609,6 +808,22 @@ export function DevLiveMonitorDock({
   const statusColor = (status: DevLivePlayer['status']) =>
     status === 'playing' ? 'bg-emerald-400' : status === 'lobby' ? 'bg-amber-400' : 'bg-slate-500';
 
+  const qMeta = QUALITY_META[quality];
+
+  const renderQualityButton = (compact = false) => (
+    <button
+      type="button"
+      onClick={cycleQuality}
+      className={`border rounded-md font-extrabold flex items-center gap-1 cursor-pointer transition shrink-0 ${
+        qMeta.badgeClass
+      } ${compact ? 'px-1.5 py-0.5 text-[9px]' : 'px-2.5 py-1 text-[11px] rounded-lg'}`}
+      title={qMeta.title}
+    >
+      <Gauge className={compact ? 'w-2.5 h-2.5' : 'w-3.5 h-3.5'} />
+      <span>{qMeta.label}</span>
+    </button>
+  );
+
   const renderInputOverlay = (username: string, isFullscreen: boolean) => {
     const key = username.toLowerCase();
     const input = inputsMap[key];
@@ -691,12 +906,12 @@ export function DevLiveMonitorDock({
     const meta = players.find(p => p.username.toLowerCase() === key) || null;
     const remoteStream = remoteStreams[key] || null;
     const rtcReady = Boolean(rtcReadyMap[key]);
+    const isReconnecting = Boolean(reconnectingMap[key]);
     const isFreshFrame = Boolean(frame && Date.now() - frame.ts < 15000);
     const hasLiveVisual = rtcReady || isFreshFrame;
 
     return (
       <div className="relative w-full h-full bg-black overflow-hidden">
-        {/* Background animated stage shown only while connecting for the first frame */}
         {!hasLiveVisual && (
           <div
             className={`absolute inset-0 bg-gradient-to-br ${getStageGradient(meta?.screen || 'menu')} flex flex-col items-center justify-center p-4 text-center`}
@@ -714,17 +929,20 @@ export function DevLiveMonitorDock({
                   isFullscreen ? 'text-sm' : 'text-[10px]'
                 }`}
               >
-                {meta?.location || 'Online'}
+                {meta?.location || 'Offline'}
               </div>
               <div className={`${isFullscreen ? 'text-xs' : 'text-[10px]'} text-slate-300/90 max-w-xs flex items-center gap-1.5`}>
                 <span className="w-2 h-2 rounded-full bg-cyan-400 animate-ping" />
-                <span>Connecting live screen stream...</span>
+                <span>
+                  {isReconnecting
+                    ? 'Reconnecting live stream...'
+                    : 'Connecting live screen stream...'}
+                </span>
               </div>
             </div>
           </div>
         )}
 
-        {/* Fallback JPEG frame layer (instant across all screens, even behind strict NAT) */}
         {isFreshFrame && frame && (
           <img
             src={frame.frame}
@@ -735,7 +953,6 @@ export function DevLiveMonitorDock({
           />
         )}
 
-        {/* Low-latency WebRTC video layer (takes priority automatically once ready) */}
         {remoteStream && (
           <div
             className={`absolute inset-0 w-full h-full transition-opacity duration-200 ${
@@ -750,10 +967,8 @@ export function DevLiveMonitorDock({
           </div>
         )}
 
-        {/* Live in-game cursor, click ripples, and key/action pills */}
         {renderInputOverlay(username, isFullscreen)}
 
-        {/* Bottom live telemetry bar */}
         {(meta || frame) && (
           <div
             className={`absolute bottom-2 left-2 right-2 z-10 flex items-center justify-between gap-2 bg-black/70 backdrop-blur-sm rounded-lg px-2.5 py-1 ${
@@ -770,11 +985,26 @@ export function DevLiveMonitorDock({
               💎 {((frame?.blue ?? meta?.blue) || 0).toLocaleString()}
             </span>
             <span
-              className={`uppercase tracking-wide font-extrabold ${
-                rtcReady ? 'text-emerald-300' : isFreshFrame ? 'text-rose-300' : 'text-cyan-300'
+              className={`uppercase tracking-wide font-extrabold flex items-center gap-1 ${
+                isReconnecting
+                  ? 'text-amber-300'
+                  : rtcReady
+                    ? 'text-emerald-300'
+                    : isFreshFrame
+                      ? 'text-rose-300'
+                      : 'text-cyan-300'
               }`}
             >
-              {rtcReady ? 'P2P LIVE' : isFreshFrame ? 'LIVE' : 'SYNC'}
+              {isReconnecting && <RefreshCw className="w-3 h-3 animate-spin" />}
+              <span>
+                {isReconnecting
+                  ? 'Reconnecting'
+                  : rtcReady
+                    ? `P2P · ${qMeta.label}`
+                    : isFreshFrame
+                      ? `LIVE · ${qMeta.label}`
+                      : 'SYNC'}
+              </span>
             </span>
           </div>
         )}
@@ -784,7 +1014,7 @@ export function DevLiveMonitorDock({
 
   return (
     <div data-dev-monitor-ignore="true">
-      {/* FLOATING BOTTOM-LEFT STAFF QUICK-ACCESS BUTTON (CLEAR OF LEADERBOARD & GAME HUD) */}
+      {/* FLOATING BOTTOM-LEFT STAFF QUICK-ACCESS BUTTON */}
       <button
         type="button"
         onClick={() => {
@@ -810,7 +1040,7 @@ export function DevLiveMonitorDock({
 
       {/* EXPANDED STAFF MONITOR DRAWER */}
       {open && (
-        <div className="fixed left-3 bottom-14 z-[66] w-[300px] max-w-[92vw] max-h-[68dvh] flex flex-col rounded-2xl bg-slate-950/95 border-2 border-cyan-400/55 shadow-2xl backdrop-blur-lg text-white overflow-hidden">
+        <div className="fixed left-3 bottom-14 z-[66] w-[310px] max-w-[92vw] max-h-[68dvh] flex flex-col rounded-2xl bg-slate-950/95 border-2 border-cyan-400/55 shadow-2xl backdrop-blur-lg text-white overflow-hidden">
           <div className="px-3 py-2.5 bg-slate-900/90 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-1.5 min-w-0">
               <Radio className="w-4 h-4 text-emerald-400 animate-pulse shrink-0" />
@@ -819,6 +1049,7 @@ export function DevLiveMonitorDock({
               </span>
             </div>
             <div className="flex items-center gap-1 shrink-0">
+              {renderQualityButton(true)}
               {players.length > 0 && (
                 <button
                   type="button"
@@ -948,11 +1179,11 @@ export function DevLiveMonitorDock({
         </div>
       )}
 
-      {/* COLLAPSIBLE FLOATING LIVE STREAM GRID WIDGET (UP TO 4 SIMULTANEOUS IN-GAME STREAMS) */}
+      {/* COLLAPSIBLE FLOATING LIVE STREAM GRID WIDGET */}
       {gridOpen && watchingUsers.length > 0 && !fullscreenUser && (
         <div
           className={`fixed left-3 bottom-14 z-[67] rounded-2xl bg-slate-950/95 border-2 border-cyan-400/70 shadow-2xl overflow-hidden text-white flex flex-col ${
-            watchingUsers.length === 1 ? 'w-[320px] sm:w-[400px]' : 'w-[94vw] sm:w-[680px]'
+            watchingUsers.length === 1 ? 'w-[320px] sm:w-[420px]' : 'w-[94vw] sm:w-[680px]'
           } max-w-[95vw]`}
         >
           <div className="px-3 py-1.5 bg-slate-900 border-b border-white/10 flex items-center justify-between gap-2">
@@ -963,6 +1194,7 @@ export function DevLiveMonitorDock({
               </span>
             </div>
             <div className="flex items-center gap-1 shrink-0">
+              {renderQualityButton(true)}
               {watchingUsers.length === 1 && (
                 <button
                   type="button"
@@ -997,55 +1229,72 @@ export function DevLiveMonitorDock({
               watchingUsers.length === 1 ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'
             }`}
           >
-            {watchingUsers.map(uname => (
-              <div
-                key={uname}
-                className="relative rounded-xl overflow-hidden border border-white/15 bg-black aspect-video group"
-              >
-                {renderVisualTile(uname, false)}
-                <div className="absolute top-1.5 left-1.5 right-1.5 z-30 flex items-center justify-between gap-1 pointer-events-none">
-                  <div className="px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-sm flex items-center gap-1.5 min-w-0">
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full animate-pulse shrink-0 ${
-                        rtcReadyMap[uname.toLowerCase()] ? 'bg-emerald-400' : 'bg-rose-500'
-                      }`}
-                    />
-                    <span className="font-display text-[10px] font-extrabold text-white truncate">
-                      {uname}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-1 pointer-events-auto">
-                    <button
-                      type="button"
-                      onClick={() => openFullscreen(uname)}
-                      className="p-1 rounded-md bg-black/75 hover:bg-sky-600 text-white cursor-pointer"
-                      title="Open Fullscreen"
-                    >
-                      <Maximize2 className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        sound.click();
-                        setGalleryUser(uname);
-                      }}
-                      className="p-1 rounded-md bg-black/75 hover:bg-cyan-600 text-white cursor-pointer"
-                      title="Replay Gallery"
-                    >
-                      <Film className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => toggleWatchUser(uname)}
-                      className="p-1 rounded-md bg-black/75 hover:bg-rose-600 text-white cursor-pointer"
-                      title="Remove from grid"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
+            {watchingUsers.map(uname => {
+              const uKey = uname.toLowerCase();
+              return (
+                <div
+                  key={uname}
+                  className="relative rounded-xl overflow-hidden border border-white/15 bg-black aspect-video group"
+                >
+                  {renderVisualTile(uname, false)}
+                  <div className="absolute top-1.5 left-1.5 right-1.5 z-30 flex items-center justify-between gap-1 pointer-events-none">
+                    <div className="px-2 py-0.5 rounded-md bg-black/75 backdrop-blur-sm flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full animate-pulse shrink-0 ${
+                          reconnectingMap[uKey]
+                            ? 'bg-amber-400'
+                            : rtcReadyMap[uKey]
+                              ? 'bg-emerald-400'
+                              : 'bg-rose-500'
+                        }`}
+                      />
+                      <span className="font-display text-[10px] font-extrabold text-white truncate">
+                        {uname}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 pointer-events-auto">
+                      <button
+                        type="button"
+                        onClick={() => forceReconnectUser(uname)}
+                        className="p-1 rounded-md bg-black/75 hover:bg-amber-500 text-white cursor-pointer"
+                        title="Reconnect WebRTC stream"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${reconnectingMap[uKey] ? 'animate-spin text-amber-300' : ''}`}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openFullscreen(uname)}
+                        className="p-1 rounded-md bg-black/75 hover:bg-sky-600 text-white cursor-pointer"
+                        title="Open Fullscreen"
+                      >
+                        <Maximize2 className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          sound.click();
+                          setGalleryUser(uname);
+                        }}
+                        className="p-1 rounded-md bg-black/75 hover:bg-cyan-600 text-white cursor-pointer"
+                        title="Replay Gallery"
+                      >
+                        <Film className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => toggleWatchUser(uname)}
+                        className="p-1 rounded-md bg-black/75 hover:bg-rose-600 text-white cursor-pointer"
+                        title="Remove from grid"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -1060,7 +1309,11 @@ export function DevLiveMonitorDock({
             <div className="flex items-center gap-2 min-w-0">
               <span
                 className={`w-2.5 h-2.5 rounded-full animate-pulse shrink-0 ${
-                  rtcReadyMap[fullscreenUser.toLowerCase()] ? 'bg-emerald-400' : 'bg-rose-500'
+                  reconnectingMap[fullscreenUser.toLowerCase()]
+                    ? 'bg-amber-400'
+                    : rtcReadyMap[fullscreenUser.toLowerCase()]
+                      ? 'bg-emerald-400'
+                      : 'bg-rose-500'
                 }`}
               />
               <span className="font-display text-base sm:text-lg font-extrabold text-white truncate">
@@ -1068,11 +1321,25 @@ export function DevLiveMonitorDock({
               </span>
               <span className="px-2 py-0.5 rounded-md bg-cyan-500/20 border border-cyan-400/50 text-cyan-200 text-[11px] font-bold truncate">
                 {players.find(p => p.username.toLowerCase() === fullscreenUser.toLowerCase())?.location ||
-                  'Online'}
+                  'Offline'}
               </span>
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {renderQualityButton(false)}
+              <button
+                type="button"
+                onClick={() => forceReconnectUser(fullscreenUser)}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-amber-600 text-white font-display text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                title="Reconnect live stream"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 ${
+                    reconnectingMap[fullscreenUser.toLowerCase()] ? 'animate-spin text-amber-300' : ''
+                  }`}
+                />
+                <span className="hidden md:inline">Reconnect</span>
+              </button>
               <button
                 type="button"
                 onClick={() => {

@@ -276,14 +276,19 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown, true);
     };
 
-    const onWatchActive = (d: { active?: boolean; hd?: boolean; watcherIds?: string[] }) => {
+    const onWatchActive = (d: {
+      active?: boolean;
+      hd?: boolean;
+      quality?: 'hd' | 'fast' | 'low';
+      watcherIds?: string[];
+    }) => {
       const next = Boolean(d?.active);
       const nextHd = Boolean(d?.hd);
       active = next;
       setIsBeingWatchedByStaff(next);
       if (next) {
         attach();
-        publisher.start(nextHd, d?.watcherIds);
+        publisher.start(nextHd, d?.watcherIds, d?.quality);
       } else {
         detach();
         publisher.stop();

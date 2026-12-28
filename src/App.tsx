@@ -5,6 +5,8 @@ import { AdminPanel } from './components/AdminPanel';
 import { AuthScreen } from './components/AuthScreen';
 import { BiddingRoomView } from './components/BiddingRoomView';
 import { SkinThumb } from './components/CharacterPreview';
+import { ChallengeInboxToast } from './components/ChallengeInboxToast';
+import { ChallengePlayerModal } from './components/ChallengePlayerModal';
 import { DailyLuckySpinModal } from './components/DailyLuckySpinModal';
 import { DailyQuestsModal } from './components/DailyQuestsModal';
 import { DevLiveMonitorDock } from './components/DevLiveMonitorDock';
@@ -23,6 +25,7 @@ import { MiniGamesRoom } from './components/MiniGamesRoom';
 import { MultiplayerModal } from './components/MultiplayerModal';
 import { OpenWorld } from './components/OpenWorld';
 import { PrankOverlay } from './components/PrankOverlay';
+import { PreloaderScreen } from './components/PreloaderScreen';
 import { ProfileModal } from './components/ProfileModal';
 import { LandscapePromptBanner, OfflineIndicator } from './components/PWAControls';
 import { RunCrewsModal } from './components/RunCrewsModal';
@@ -51,6 +54,7 @@ import {
   type TradeItemRef,
   type TradeReputationPromptPayload,
   type UserProfile,
+  type WagerChallenge,
 } from './types/game';
 import { apiFetch, SERVER_BASE } from './utils/api';
 import { sound } from './utils/sound';
@@ -106,6 +110,19 @@ export default function App() {
   const [toast, setToast] = useState('');
   const [announcement, setAnnouncement] = useState('');
   const [spamMuteAlert, setSpamMuteAlert] = useState<{ message: string; durationSec: number } | null>(null);
+  const [preloaderDone, setPreloaderDone] = useState(false);
+  const [quickClaimingQuests, setQuickClaimingQuests] = useState(false);
+  const [challenges, setChallenges] = useState<{
+    incoming: WagerChallenge[];
+    outgoing: WagerChallenge[];
+    history: WagerChallenge[];
+  }>({ incoming: [], outgoing: [], history: [] });
+  const [activeChallenge, setActiveChallenge] = useState<WagerChallenge | null>(null);
+  const [challengeModalStats, setChallengeModalStats] = useState<{ score: number; boxjumps: number } | null>(null);
+  const [onlinePlayerNames, setOnlinePlayerNames] = useState<string[]>([]);
+  const [linkChallengePrompt, setLinkChallengePrompt] = useState<WagerChallenge | null>(null);
+  const [beatPrompt, setBeatPrompt] = useState<{ score: number; from: string } | null>(null);
+  const pendingChallengeCodeRef = useRef<string | null>(null);
   // Strictly in-memory Admin Studio session (never persisted in localStorage/sessionStorage), expires after 10 min inactivity
   const [adminSession, setAdminSession] = useState<{
     token: string;
@@ -676,6 +693,47 @@ export default function App() {
       setRepSubmitting(false);
       setActiveRepPrompt(payload);
     });
+    s.on('challenge:received', (d: { challenge?: WagerChallenge }) => {
+      sound.challengeAlert();
+      if (d?.challenge) {
+        showToastRef.current(
+          `⚔️ ${d.challenge.creatorUsername} challenged you for ${d.challenge.itemName}!`,
+        );
+      }
+      void refreshChallengesRef.current();
+    });
+    s.on('challenge:updated', () => {
+      void refreshChallengesRef.current();
+    });
+    s.on('challenge:resolved', (d: { challenge?: WagerChallenge; won?: boolean }) => {
+      if (d?.challenge) {
+        showToastRef.current(
+          d.won
+            ? `⚔️ ${d.challenge.opponentUsername} beat your challenge and won ${d.challenge.itemName}!`
+            : `🛡️ ${d.challenge.opponentUsername} missed your target — ${d.challenge.itemName} returned!`,
+        );
+      }
+      void refreshChallengesRef.current();
+    });
+    s.on('player:toast', (d: { message?: string; from?: string }) => {
+      if (d?.message) {
+        sound.challengeAlert();
+        showToastRef.current(d.from ? `[STAFF ${d.from}] ${d.message}` : d.message);
+      }
+    });
+    s.on('player:frozen', (d: { frozenUntil?: number }) => {
+      setUser(prev => (prev ? { ...prev, frozenUntil: d?.frozenUntil || 0 } : prev));
+      if (d?.frozenUntil && d.frozenUntil > Date.now()) {
+        showToastRef.current('Your session was temporarily frozen by staff.');
+      } else {
+        showToastRef.current('Your session has been unfrozen.');
+      }
+    });
+    s.on('player:session_reset', () => {
+      setActiveChallenge(null);
+      setScreen('menu');
+      showToastRef.current('Staff reset your session to the Main Menu.');
+    });
 
     setSocket(s);
 
@@ -689,6 +747,109 @@ export default function App() {
       s.disconnect();
     };
   }, [token]);
+
+  const refreshChallenges = useCallback(async () => {
+    if (!token) return;
+    try {
+      const res = await apiFetch<{
+        incoming: WagerChallenge[];
+        outgoing: WagerChallenge[];
+        history: WagerChallenge[];
+      }>('/api/challenges', { token });
+      setChallenges({
+        incoming: res.incoming || [],
+        outgoing: res.outgoing || [],
+        history: res.history || [],
+      });
+    } catch {
+      // ignore
+    }
+  }, [token]);
+
+  const refreshChallengesRef = useRef(refreshChallenges);
+  refreshChallengesRef.current = refreshChallenges;
+
+  // Load challenges & online friend names when authenticated
+  useEffect(() => {
+    if (!token || !user) return;
+    void refreshChallenges();
+    apiFetch<{ friends?: FriendStatusEntry[] }>('/api/friends', { token })
+      .then(res => {
+        const online = (res.friends || []).filter(f => f.online).map(f => f.username);
+        setOnlinePlayerNames(online);
+      })
+      .catch(() => undefined);
+  }, [token, user?.username, refreshChallenges]);
+
+  // Parse shareable URL query params (?challenge=<code>, ?beat=<score>&from=<user>, ?ref=<code>)
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const chCode = params.get('challenge');
+      const beatScore = params.get('beat');
+      const beatFrom = params.get('from');
+      if (chCode) {
+        pendingChallengeCodeRef.current = chCode.trim().toUpperCase();
+        apiFetch<{ challenge?: WagerChallenge }>(`/api/challenges/by-code/${encodeURIComponent(chCode.trim())}`)
+          .then(res => {
+            if (res?.challenge) setLinkChallengePrompt(res.challenge);
+          })
+          .catch(() => undefined);
+      }
+      if (beatScore && Number(beatScore) > 0) {
+        setBeatPrompt({ score: Math.floor(Number(beatScore)), from: (beatFrom || 'a player').slice(0, 32) });
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Periodic RTT ping measurement so Dev Live Monitor shows live latency
+  useEffect(() => {
+    if (!socket) return;
+    const ping = () => {
+      const t0 = performance.now();
+      socket.emit('player:ping', Date.now(), () => {
+        const rtt = Math.max(1, Math.round(performance.now() - t0));
+        socket.emit('player:activity', { screen: screenRef.current, pingMs: rtt });
+      });
+    };
+    const id = window.setInterval(ping, 10_000);
+    return () => window.clearInterval(id);
+  }, [socket]);
+
+  const handleQuickClaimQuests = useCallback(async () => {
+    if (!token || !user || quickClaimingQuests) return;
+    const claimable = (user.dailyQuests?.quests || []).filter(q => !q.claimed && q.progress >= q.target);
+    if (!claimable.length) return;
+    setQuickClaimingQuests(true);
+    let latestUser: UserProfile = user;
+    let claimedCount = 0;
+    try {
+      for (const q of claimable) {
+        try {
+          const res = await apiFetch<{ user: UserProfile }>('/api/quests/claim', {
+            method: 'POST',
+            token,
+            body: { questId: q.id },
+          });
+          if (res?.user) {
+            latestUser = res.user;
+            claimedCount += 1;
+          }
+        } catch {
+          // continue claiming remaining
+        }
+      }
+      setUser(latestUser);
+      if (claimedCount > 0) {
+        sound.victory();
+        showToast(`Claimed ${claimedCount} daily quest reward${claimedCount === 1 ? '' : 's'}!`);
+      }
+    } finally {
+      setQuickClaimingQuests(false);
+    }
+  }, [token, user, quickClaimingQuests]);
 
   // Marketplace 1-minute heartbeat for Daily Quest ("Spend 5 minutes in Marketplace")
   useEffect(() => {
@@ -897,6 +1058,10 @@ export default function App() {
     );
   }
 
+  if (!preloaderDone) {
+    return <PreloaderScreen onComplete={() => setPreloaderDone(true)} />;
+  }
+
   if (!token || !user || screen === 'auth') {
     return (
       <>
@@ -927,8 +1092,37 @@ export default function App() {
           onConsumedOpenWager={handleConsumedOpenWager}
           onUserUpdate={setUser}
           onCustomLevelVerified={handleCustomLevelVerified}
-          onExit={handleExitGameCanvas}
+          onExit={() => {
+            setActiveChallenge(null);
+            handleExitGameCanvas();
+          }}
+          activeChallenge={screen === 'single' ? activeChallenge : null}
+          onChallengeFinished={(ch, won, achieved) => {
+            setActiveChallenge(null);
+            void refreshChallenges();
+            if (won) {
+              sound.victory();
+              showToast(`🏆 Won ${ch.itemName}! (${achieved} vs ${ch.targetValue})`);
+            } else {
+              showToast(`Missed target (${achieved}/${ch.targetValue}). Better luck next time!`);
+            }
+          }}
+          onOpenChallengeModal={stats => setChallengeModalStats(stats)}
         />
+        {challengeModalStats && (
+          <ChallengePlayerModal
+            user={user}
+            token={token}
+            defaultScore={challengeModalStats.score}
+            defaultBoxJumps={challengeModalStats.boxjumps}
+            onlinePlayers={onlinePlayerNames}
+            onChallengeCreated={(_, updatedUser) => {
+              if (updatedUser) setUser(updatedUser);
+              void refreshChallenges();
+            }}
+            onClose={() => setChallengeModalStats(null)}
+          />
+        )}
         {isDevOrAdmin && (
           <DevLiveMonitorDock
             socket={socket}
@@ -1089,6 +1283,8 @@ export default function App() {
             setActiveModal(m);
           }}
           onOpenAdminPanel={() => setScreen('admin')}
+          onQuickClaimQuests={() => void handleQuickClaimQuests()}
+          quickClaimingQuests={quickClaimingQuests}
           theme={theme}
           onToggleTheme={() => setTheme(prev => (prev === 'normal' ? 'dark' : 'normal'))}
         />
@@ -1531,6 +1727,118 @@ export default function App() {
           authToken={adminSession?.token || token || ''}
           currentUsername={user?.username}
         />
+      )}
+
+      {token && user && (
+        <ChallengeInboxToast
+          token={token}
+          incoming={challenges.incoming}
+          outgoing={challenges.outgoing}
+          history={challenges.history}
+          onStartAcceptedChallenge={ch => {
+            setActiveChallenge(ch);
+            setActiveCustomLevel(undefined);
+            setVerifyMode(false);
+            setReturnScreen('menu');
+            setScreen('single');
+          }}
+          onRefresh={() => void refreshChallenges()}
+          onUserUpdated={u => setUser(u)}
+        />
+      )}
+
+      {linkChallengePrompt && (
+        <div className="fixed inset-0 z-[130] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-md rounded-3xl border-2 border-amber-400/60 bg-slate-950/95 p-5 text-center text-white shadow-2xl">
+            <div className="text-3xl mb-2">⚔️</div>
+            <h3 className="text-xl font-black text-amber-300">Wager Challenge Link!</h3>
+            <p className="mt-2 text-sm text-slate-200">
+              <b>{linkChallengePrompt.creatorUsername}</b> wagered{' '}
+              <b className="text-amber-300">{linkChallengePrompt.itemName}</b>! Beat{' '}
+              <b>
+                {linkChallengePrompt.targetValue.toLocaleString()}{' '}
+                {linkChallengePrompt.targetType === 'boxjumps' ? 'Box Jumps' : 'Score'}
+              </b>{' '}
+              to claim it.
+            </p>
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                onClick={() => setLinkChallengePrompt(null)}
+                className="flex-1 rounded-xl border border-white/15 bg-white/10 py-2.5 text-xs font-bold"
+              >
+                Later
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const ch = linkChallengePrompt;
+                  setLinkChallengePrompt(null);
+                  if (ch.status === 'pending' && token) {
+                    void apiFetch<{ challenge: WagerChallenge }>(
+                      `/api/challenges/${encodeURIComponent(ch.id)}/respond`,
+                      { method: 'POST', token, body: { accept: true } },
+                    )
+                      .then(r => {
+                        setActiveChallenge(r.challenge);
+                        setScreen('single');
+                      })
+                      .catch(e => showToast(e instanceof Error ? e.message : 'Unable to start challenge'));
+                  } else if (ch.status === 'accepted') {
+                    setActiveChallenge(ch);
+                    setScreen('single');
+                  } else {
+                    showToast(`Challenge status: ${ch.status}`);
+                  }
+                }}
+                className="flex-1 rounded-xl bg-amber-400 py-2.5 text-xs font-black text-slate-950 hover:bg-amber-300"
+              >
+                Accept & Run!
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {beatPrompt && !linkChallengePrompt && (
+        <div className="fixed inset-0 z-[130] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-3xl border-2 border-emerald-400/60 bg-slate-950/95 p-5 text-center text-white shadow-2xl">
+            <div className="text-3xl mb-2">🏆</div>
+            <h3 className="text-xl font-black text-emerald-300">Beat My Score!</h3>
+            <p className="mt-2 text-sm text-slate-200">
+              Can you beat <b>{beatPrompt.from}</b>&apos;s record of{' '}
+              <b className="text-amber-300">{beatPrompt.score.toLocaleString()}m</b>?
+            </p>
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                onClick={() => setBeatPrompt(null)}
+                className="flex-1 rounded-xl border border-white/15 bg-white/10 py-2.5 text-xs font-bold"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setBeatPrompt(null);
+                  setActiveCustomLevel(undefined);
+                  setVerifyMode(false);
+                  setReturnScreen('menu');
+                  setScreen('single');
+                }}
+                className="flex-1 rounded-xl bg-emerald-400 py-2.5 text-xs font-black text-slate-950 hover:bg-emerald-300"
+              >
+                Play Now!
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {user?.frozenUntil && user.frozenUntil > Date.now() && (
+        <div className="fixed inset-x-4 top-4 z-[140] mx-auto max-w-md rounded-2xl border-2 border-sky-400 bg-slate-950/95 px-4 py-2.5 text-center text-xs font-bold text-sky-200 shadow-2xl">
+          ❄️ Your session is temporarily frozen by staff. Please wait briefly.
+        </div>
       )}
 
       {toast && (

@@ -145,6 +145,8 @@ import {
   type TradeSideOffer,
   type UserProfile,
   type UserRank,
+  type WagerChallenge,
+  type WagerChallengeTargetType,
   type WeeklyCycleInfo,
   type WheelSegmentDef,
 } from '../src/types/game.ts';
@@ -648,6 +650,7 @@ interface DatabaseSchema {
   customAvatarFrames: CustomAvatarFrameDef[];
   referralConfig: ReferralConfig;
   referralLogs: ReferralLogEntry[];
+  wagerChallenges: Record<string, WagerChallenge>;
   analyticsDaily?: Record<
     string,
     {
@@ -813,6 +816,7 @@ let db: DatabaseSchema = {
   customAvatarFrames: DEFAULT_AVATAR_FRAMES.map(f => ({ ...f })),
   referralConfig: { ...DEFAULT_REFERRAL_CONFIG },
   referralLogs: [],
+  wagerChallenges: {},
   analyticsDaily: {},
 };
 
@@ -958,6 +962,7 @@ const KV_KEYS = [
   'customAvatarFrames',
   'referralConfig',
   'referralLogs',
+  'wagerChallenges',
 ] as const;
 
 const streakMetaMap = new Map<string, StreakMetaRecord>();
@@ -1369,6 +1374,10 @@ function hydrateMemoryFromCloudRows(payload: {
     referralLogs: Array.isArray(kvMap.get('referralLogs'))
       ? (kvMap.get('referralLogs') as ReferralLogEntry[]).slice(-500)
       : [],
+    wagerChallenges:
+      kvMap.get('wagerChallenges') && typeof kvMap.get('wagerChallenges') === 'object'
+        ? (kvMap.get('wagerChallenges') as Record<string, WagerChallenge>)
+        : {},
   };
 
   if (payload.uploadRows.length > 0) {
@@ -1516,15 +1525,15 @@ export function getISOWeekKey(ts = Date.now()): string {
 }
 
 function generateDailyQuests(dateKey: string): DailyQuestsState {
-  // Always surface core action missions (run 5000m, win 3 races, collect coins, use power-ups) with variety
-  const coreIds = ['dq_dist_5000', 'dq_win_3', 'dq_coins_150', 'dq_powerups_5'];
+  // Surface core action missions plus rotating viral mini-quests (Play 3 rounds, Send 1 Challenge, etc.)
+  const coreIds = ['dq_dist_5000', 'dq_runs_3', 'dq_challenge_1', 'dq_coins_150'];
   const core = DAILY_QUEST_POOL.filter(q => coreIds.includes(q.id));
   const extras = DAILY_QUEST_POOL.filter(q => !coreIds.includes(q.id));
   for (let i = extras.length - 1; i > 0; i -= 1) {
     const j = Math.floor(Math.random() * (i + 1));
     [extras[i], extras[j]] = [extras[j], extras[i]];
   }
-  const chosenPool = core.length >= 4 ? core.slice(0, 4) : [...core, ...extras].slice(0, 4);
+  const chosenPool = [...core, ...extras.slice(0, 1)].slice(0, 5);
   const picked: DailyQuestItem[] = chosenPool.map(q => ({
     id: q.id,
     title: q.title,
@@ -1982,6 +1991,8 @@ function ensureUserShape(u: StoredUser): StoredUser {
   if (typeof u.level !== 'number') u.level = 1;
   if (typeof u.roundsWon !== 'number') u.roundsWon = 0;
   if (typeof u.roundsLost !== 'number') u.roundsLost = 0;
+  if (typeof u.wagerWins !== 'number') u.wagerWins = 0;
+  if (typeof u.frozenUntil !== 'number') u.frozenUntil = 0;
   if (typeof u.boxjumps !== 'number') u.boxjumps = 0;
   if (typeof u.totalEarnings !== 'number') u.totalEarnings = u.gold || 0;
   if (typeof u.bestLevelTimeMs !== 'number') u.bestLevelTimeMs = null;
@@ -2095,6 +2106,7 @@ export function toPublicUser(u: StoredUser): UserProfile {
     ...(u.customColors ? { customColors: u.customColors } : {}),
     muted: u.muted,
     mutedUntil: u.mutedUntil || 0,
+    frozenUntil: u.frozenUntil && u.frozenUntil > Date.now() ? u.frozenUntil : 0,
     gold: u.gold,
     blue: u.blue,
     best: u.best,
@@ -2103,6 +2115,7 @@ export function toPublicUser(u: StoredUser): UserProfile {
     gamesPlayed: u.gamesPlayed,
     roundsWon: u.roundsWon,
     roundsLost: u.roundsLost,
+    wagerWins: u.wagerWins || 0,
     boxjumps: u.boxjumps,
     totalDistance: u.totalDistance,
     totalEarnings: u.totalEarnings || 0,
@@ -4877,7 +4890,7 @@ export const store = {
   },
 
   getGlobalLeaderboard(
-    category: 'coins' | 'tc' | 'mpWins' | 'playtime' = 'coins',
+    category: 'coins' | 'tc' | 'mpWins' | 'playtime' | 'score' | 'boxjumps' | 'wagerWins' = 'coins',
   ): GlobalLeaderboardEntry[] {
     const smartNames = new Set(
       (db.botConfig?.smartBots || []).map(b => b.username.toLowerCase()),
@@ -4901,6 +4914,8 @@ export const store = {
           earnings: u.totalEarnings || 0,
           bestLevelTimeMs: u.bestLevelTimeMs ?? null,
           bestDistance: u.best || 0,
+          boxjumps: Math.max(0, Math.floor(u.boxjumps || 0)),
+          wagerWins: Math.max(0, Math.floor(u.wagerWins || 0)),
           crewTag: u.crewTag,
           crewColor: u.crewColor,
           equippedTitle: u.equippedTitle || 'rookie',
@@ -4917,6 +4932,15 @@ export const store = {
       }
       if (category === 'playtime') {
         return b.playtimeMinutes - a.playtimeMinutes || b.wins - a.wins || b.bestDistance - a.bestDistance;
+      }
+      if (category === 'score') {
+        return b.bestDistance - a.bestDistance || b.wins - a.wins || b.level - a.level;
+      }
+      if (category === 'boxjumps') {
+        return (b.boxjumps || 0) - (a.boxjumps || 0) || b.bestDistance - a.bestDistance;
+      }
+      if (category === 'wagerWins') {
+        return (b.wagerWins || 0) - (a.wagerWins || 0) || b.wins - a.wins || b.bestDistance - a.bestDistance;
       }
       return b.gold - a.gold || b.blue - a.blue || b.bestDistance - a.bestDistance;
     });
@@ -7764,6 +7788,11 @@ export const store = {
       referralLogs: Array.isArray((data as Partial<DatabaseSchema>).referralLogs)
         ? (data as Partial<DatabaseSchema>).referralLogs!.slice(-500)
         : [],
+      wagerChallenges:
+        (data as Partial<DatabaseSchema>).wagerChallenges &&
+        typeof (data as Partial<DatabaseSchema>).wagerChallenges === 'object'
+          ? (data as Partial<DatabaseSchema>).wagerChallenges!
+          : {},
     };
     syncCatalogRegistry();
     save(true);
@@ -9015,6 +9044,7 @@ export const store = {
       customAvatarFrames: DEFAULT_AVATAR_FRAMES.map(f => ({ ...f })),
       referralConfig: { ...DEFAULT_REFERRAL_CONFIG },
       referralLogs: [],
+      wagerChallenges: {},
     };
     syncCatalogRegistry();
     save(true);
@@ -9611,5 +9641,320 @@ export const store = {
         uniqueReferrers,
       },
     };
+  },
+
+  // ========== PLAYER FREEZE & INVENTORY COUNT HELPERS ==========
+  setUserFrozen(username: string, durationSec: number) {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return { error: 'Player not found' };
+    ensureUserShape(u);
+    const secs = Math.max(0, Math.min(3600, Math.floor(Number(durationSec) || 0)));
+    u.frozenUntil = secs > 0 ? Date.now() + secs * 1000 : 0;
+    save(true);
+    void syncSingleUserImmediate(u.username.toLowerCase(), u);
+    return { user: toPublicUser(u), frozenUntil: u.frozenUntil };
+  },
+
+  getUserTotalItemCount(username: string): number {
+    const u = db.users[(username || '').toLowerCase()];
+    if (!u) return 0;
+    ensureUserShape(u);
+    let total = 0;
+    total += (u.ownedSkins || []).length;
+    total += (u.ownedBgs || []).length;
+    total += (u.dog?.owned || []).filter(d => d && d !== 'none').length;
+    for (const cat of Object.values(u.ownedItems || {})) {
+      if (Array.isArray(cat)) total += cat.length;
+    }
+    total += Math.max(0, Math.floor(u.packs || 0));
+    return total;
+  },
+
+  // ========== SINGLEPLAYER-TO-PLAYER ITEM WAGER CHALLENGES (ESCROWED) ==========
+  expireStaleWagerChallenges(): Array<{ challenge: WagerChallenge; creatorUser?: UserProfile }> {
+    if (!db.wagerChallenges || typeof db.wagerChallenges !== 'object') {
+      db.wagerChallenges = {};
+      return [];
+    }
+    const now = Date.now();
+    const expired: Array<{ challenge: WagerChallenge; creatorUser?: UserProfile }> = [];
+    let dirty = false;
+    for (const ch of Object.values(db.wagerChallenges)) {
+      if ((ch.status === 'pending' || ch.status === 'accepted') && ch.expiresAt <= now) {
+        ch.status = 'expired';
+        ch.resolvedAt = now;
+        const creator = db.users[ch.creatorUsername.toLowerCase()];
+        if (creator) {
+          ensureUserShape(creator);
+          incrementItemCount(creator, ch.itemRef.kind, ch.itemRef.id, 1);
+          void syncSingleUserImmediate(creator.username.toLowerCase(), creator);
+          expired.push({ challenge: { ...ch }, creatorUser: toPublicUser(creator) });
+        } else {
+          expired.push({ challenge: { ...ch } });
+        }
+        dirty = true;
+      }
+    }
+    if (dirty) save(true);
+    return expired;
+  },
+
+  resolveChallengeItemMeta(itemRef: TradeItemRef): { name: string; rarity: string } {
+    if (itemRef.kind === 'skin') {
+      const s = getSkinDef(itemRef.id);
+      return { name: s?.name || itemRef.id, rarity: s?.rarity || 'normal' };
+    }
+    if (itemRef.kind === 'bg') {
+      const b = getBgDef(itemRef.id);
+      return { name: b?.name || itemRef.id, rarity: b?.rarity || 'normal' };
+    }
+    if (itemRef.kind === 'dog') {
+      const d = DOGS.find(x => x.id === itemRef.id);
+      return { name: d?.name || itemRef.id, rarity: d?.currency === 'blue' ? 'rare' : 'normal' };
+    }
+    if (itemRef.kind === 'pack') {
+      const p = getMysteryPackDef(itemRef.id);
+      return { name: p?.name || itemRef.id, rarity: p?.category || 'normal' };
+    }
+    const it = getItemDef(itemRef.kind as OutfitCategory, itemRef.id);
+    return { name: it?.name || itemRef.id, rarity: it?.rarity || 'normal' };
+  },
+
+  createWagerChallenge(
+    creatorUsername: string,
+    payload: {
+      opponentUsername?: string;
+      targetType: WagerChallengeTargetType;
+      targetValue: number;
+      itemRef: TradeItemRef;
+    },
+  ): { challenge: WagerChallenge; creatorUser: UserProfile } | { error: string } {
+    if (!db.wagerChallenges || typeof db.wagerChallenges !== 'object') db.wagerChallenges = {};
+    this.expireStaleWagerChallenges();
+
+    const creator = db.users[(creatorUsername || '').toLowerCase()];
+    if (!creator || creator.banned) return { error: 'Creator account not found' };
+    ensureUserShape(creator);
+
+    const oppRaw = String(payload.opponentUsername || '').trim();
+    const opp = oppRaw ? db.users[oppRaw.toLowerCase()] : null;
+    if (!opp || opp.banned) {
+      return { error: 'Opponent player not found.' };
+    }
+    if (opp.username.toLowerCase() === creator.username.toLowerCase()) {
+      return { error: 'You cannot challenge yourself!' };
+    }
+
+    const targetType: WagerChallengeTargetType =
+      payload.targetType === 'boxjumps' ? 'boxjumps' : 'score';
+    const targetValue = Math.max(
+      targetType === 'boxjumps' ? 1 : 50,
+      Math.min(targetType === 'boxjumps' ? 500 : 50000, Math.floor(Number(payload.targetValue) || 0)),
+    );
+
+    const itemRef = payload.itemRef;
+    if (!itemRef || !itemRef.kind || !itemRef.id) {
+      return { error: 'Please select an item to wager.' };
+    }
+    const allowedKinds = new Set(['skin', 'bg', 'dog', 'pack', 'head', 'eyes', 'mouth', 'neck', 'hands', 'shoes', 'wings']);
+    if (!allowedKinds.has(itemRef.kind)) {
+      return { error: 'Invalid wager item category.' };
+    }
+    if (itemRef.kind === 'dog' && itemRef.id === 'none') {
+      return { error: 'Please pick a real companion pet.' };
+    }
+    if (isItemBlacklistedTrade(itemRef.kind, itemRef.id)) {
+      return { error: 'This item cannot be wagered.' };
+    }
+    const ownedCount = getUserItemCount(creator, itemRef.kind, itemRef.id);
+    if (ownedCount < 1) {
+      return { error: 'You do not own this item.' };
+    }
+    if (itemRef.kind === 'skin' && ownedCount === 1 && creator.ownedSkins.length <= 1) {
+      return { error: 'You cannot wager your last remaining skin.' };
+    }
+
+    // Limit active outgoing pending challenges to prevent spam/escrow clutter
+    const activeCount = Object.values(db.wagerChallenges).filter(
+      c => c.creatorUsername.toLowerCase() === creator.username.toLowerCase() && (c.status === 'pending' || c.status === 'accepted'),
+    ).length;
+    if (activeCount >= 5) {
+      return { error: 'You already have 5 active challenges. Wait for one to resolve or cancel it.' };
+    }
+
+    // ATOMIC ESCROW: remove item from creator inventory right now so it cannot be duplicated or traded
+    decrementItemCount(creator, itemRef.kind, itemRef.id);
+    advanceDailyQuest(creator, 'challenges', 1);
+
+    const meta = this.resolveChallengeItemMeta(itemRef);
+    const id = `chg_${crypto.randomBytes(6).toString('hex')}`;
+    const code = crypto.randomBytes(4).toString('hex').toUpperCase();
+    const now = Date.now();
+    const challenge: WagerChallenge = {
+      id,
+      code,
+      creatorUsername: creator.username,
+      creatorSkin: creator.skin || 'ember',
+      creatorLevel: creator.level || 1,
+      opponentUsername: opp.username,
+      opponentSkin: opp.skin || 'ember',
+      targetType,
+      targetValue,
+      itemRef: { kind: itemRef.kind, id: itemRef.id, name: meta.name },
+      itemName: meta.name,
+      itemRarity: meta.rarity,
+      status: 'pending',
+      createdAt: now,
+      expiresAt: now + 24 * 60 * 60 * 1000,
+      shareUrl: `${PUBLIC_CLIENT_URL}?challenge=${encodeURIComponent(code)}`,
+    };
+    db.wagerChallenges[id] = challenge;
+    save(true);
+    void syncSingleUserImmediate(creator.username.toLowerCase(), creator);
+    return { challenge: { ...challenge }, creatorUser: toPublicUser(creator) };
+  },
+
+  listWagerChallenges(username: string): {
+    incoming: WagerChallenge[];
+    outgoing: WagerChallenge[];
+    history: WagerChallenge[];
+  } {
+    this.expireStaleWagerChallenges();
+    const key = (username || '').toLowerCase();
+    const all = Object.values(db.wagerChallenges || {});
+    const incoming = all
+      .filter(c => c.opponentUsername.toLowerCase() === key && (c.status === 'pending' || c.status === 'accepted'))
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const outgoing = all
+      .filter(c => c.creatorUsername.toLowerCase() === key && (c.status === 'pending' || c.status === 'accepted'))
+      .sort((a, b) => b.createdAt - a.createdAt);
+    const history = all
+      .filter(
+        c =>
+          (c.creatorUsername.toLowerCase() === key || c.opponentUsername.toLowerCase() === key) &&
+          c.status !== 'pending' &&
+          c.status !== 'accepted',
+      )
+      .sort((a, b) => (b.resolvedAt || b.createdAt) - (a.resolvedAt || a.createdAt))
+      .slice(0, 15);
+    return { incoming, outgoing, history };
+  },
+
+  getWagerChallengeByCode(codeRaw: string): WagerChallenge | null {
+    this.expireStaleWagerChallenges();
+    const code = String(codeRaw || '').trim().toUpperCase();
+    if (!code) return null;
+    const found = Object.values(db.wagerChallenges || {}).find(c => c.code === code);
+    return found ? { ...found } : null;
+  },
+
+  respondWagerChallenge(
+    username: string,
+    challengeId: string,
+    accept: boolean,
+  ): { challenge: WagerChallenge; updatedUsers: Record<string, UserProfile> } | { error: string } {
+    this.expireStaleWagerChallenges();
+    const ch = db.wagerChallenges?.[challengeId];
+    if (!ch) return { error: 'Challenge not found or expired.' };
+    if (ch.opponentUsername.toLowerCase() !== (username || '').toLowerCase()) {
+      return { error: 'Only the challenged player can accept or decline.' };
+    }
+    if (ch.status !== 'pending') {
+      return { error: `Challenge is already ${ch.status.replace(/_/g, ' ')}.` };
+    }
+    const updatedUsers: Record<string, UserProfile> = {};
+    if (!accept) {
+      ch.status = 'declined';
+      ch.resolvedAt = Date.now();
+      const creator = db.users[ch.creatorUsername.toLowerCase()];
+      if (creator) {
+        ensureUserShape(creator);
+        incrementItemCount(creator, ch.itemRef.kind, ch.itemRef.id, 1);
+        updatedUsers[creator.username] = toPublicUser(creator);
+        void syncSingleUserImmediate(creator.username.toLowerCase(), creator);
+      }
+      save(true);
+      return { challenge: { ...ch }, updatedUsers };
+    }
+    ch.status = 'accepted';
+    ch.acceptedAt = Date.now();
+    save(true);
+    return { challenge: { ...ch }, updatedUsers };
+  },
+
+  cancelWagerChallenge(
+    username: string,
+    challengeId: string,
+  ): { challenge: WagerChallenge; creatorUser: UserProfile } | { error: string } {
+    this.expireStaleWagerChallenges();
+    const ch = db.wagerChallenges?.[challengeId];
+    if (!ch) return { error: 'Challenge not found.' };
+    if (ch.creatorUsername.toLowerCase() !== (username || '').toLowerCase()) {
+      return { error: 'Only the challenger can cancel this challenge.' };
+    }
+    if (ch.status !== 'pending') {
+      return { error: 'Only pending challenges can be cancelled.' };
+    }
+    const creator = db.users[ch.creatorUsername.toLowerCase()];
+    if (!creator) return { error: 'Creator account not found.' };
+    ensureUserShape(creator);
+    ch.status = 'cancelled';
+    ch.resolvedAt = Date.now();
+    incrementItemCount(creator, ch.itemRef.kind, ch.itemRef.id, 1);
+    save(true);
+    void syncSingleUserImmediate(creator.username.toLowerCase(), creator);
+    return { challenge: { ...ch }, creatorUser: toPublicUser(creator) };
+  },
+
+  submitWagerChallengeResult(
+    username: string,
+    challengeId: string,
+    achievedRaw: number,
+  ): { challenge: WagerChallenge; won: boolean; updatedUsers: Record<string, UserProfile> } | { error: string } {
+    this.expireStaleWagerChallenges();
+    const ch = db.wagerChallenges?.[challengeId];
+    if (!ch) return { error: 'Challenge not found or expired.' };
+    if (ch.opponentUsername.toLowerCase() !== (username || '').toLowerCase()) {
+      return { error: 'Only the challenged player can submit an attempt.' };
+    }
+    if (ch.status !== 'accepted') {
+      return { error: `Challenge is not active (${ch.status.replace(/_/g, ' ')}).` };
+    }
+    const achieved = Math.max(0, Math.floor(Number(achievedRaw) || 0));
+    const opp = db.users[ch.opponentUsername.toLowerCase()];
+    const creator = db.users[ch.creatorUsername.toLowerCase()];
+    if (!opp || !creator) return { error: 'Challenge participants not found.' };
+    ensureUserShape(opp);
+    ensureUserShape(creator);
+
+    const won = achieved >= ch.targetValue;
+    ch.opponentAchieved = achieved;
+    ch.resolvedAt = Date.now();
+    const updatedUsers: Record<string, UserProfile> = {};
+
+    if (won) {
+      ch.status = 'won_by_opponent';
+      ch.winnerUsername = opp.username;
+      incrementItemCount(opp, ch.itemRef.kind, ch.itemRef.id, 1);
+      opp.wagerWins = (opp.wagerWins || 0) + 1;
+      opp.gold += 100;
+      addEarnings(opp, 100, 0);
+      addXpAndCheckAchievements(opp, 120);
+    } else {
+      ch.status = 'won_by_creator';
+      ch.winnerUsername = creator.username;
+      incrementItemCount(creator, ch.itemRef.kind, ch.itemRef.id, 1);
+      creator.wagerWins = (creator.wagerWins || 0) + 1;
+      creator.gold += 60;
+      addEarnings(creator, 60, 0);
+      addXpAndCheckAchievements(creator, 80);
+    }
+
+    updatedUsers[opp.username] = toPublicUser(opp);
+    updatedUsers[creator.username] = toPublicUser(creator);
+    save(true);
+    void syncSingleUserImmediate(opp.username.toLowerCase(), opp);
+    void syncSingleUserImmediate(creator.username.toLowerCase(), creator);
+    return { challenge: { ...ch }, won, updatedUsers };
   },
 };

@@ -37,6 +37,7 @@ import {
   type RaceWagerState,
   type TradeItemRef,
   type UserProfile,
+  type WagerChallenge,
 } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { drawRunnerCharacter } from '../utils/drawCharacter';
@@ -78,6 +79,9 @@ interface GameCanvasProps {
   onUserUpdate: (u: UserProfile) => void;
   onCustomLevelVerified?: (level: CustomLevelData) => void;
   onExit: () => void;
+  activeChallenge?: WagerChallenge | null;
+  onChallengeFinished?: (challenge: WagerChallenge, won: boolean, achieved: number) => void;
+  onOpenChallengeModal?: (stats: { score: number; boxjumps: number }) => void;
 }
 
 type GamePhase =
@@ -201,6 +205,9 @@ export function GameCanvas({
   onUserUpdate,
   onCustomLevelVerified,
   onExit,
+  activeChallenge = null,
+  onChallengeFinished,
+  onOpenChallengeModal,
 }: GameCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const canViewPlayerIds = isStaffRank(user.rank) || hasAnyCommandPermission(user);
@@ -309,23 +316,59 @@ export function GameCanvas({
     };
   }, []);
 
-  // Live in-game telemetry for developer monitor dock (in-game stats only)
+  const challengeSubmittedRef = useRef(false);
+  useEffect(() => {
+    challengeSubmittedRef.current = false;
+  }, [activeChallenge?.id]);
+
+  // Live in-game telemetry for developer monitor dock + continuous replay HUD sync
   useEffect(() => {
     if (!socket) return;
     const sendMeta = () => {
       const g = gRef.current;
+      const oppName = activeChallenge
+        ? activeChallenge.creatorUsername
+        : mode === 'multi'
+          ? Array.from(opponentsRef.current.values()).map(o => o.username).slice(0, 2).join(', ')
+          : undefined;
       socket.emit('player:activity', {
         screen: mode,
         phase: g.phase,
         score: Math.floor(g.score || 0),
+        boxjumps: Math.floor(g.boxjumps || 0),
         gold: Math.floor(g.gold || 0),
         blue: Math.floor(g.blue || 0),
+        round: mode === 'multi' ? currentRound : undefined,
+        maxRounds: mode === 'multi' ? maxRounds : undefined,
+        opponent: oppName || undefined,
+        wagerText: activeChallenge ? `${activeChallenge.itemName}` : undefined,
       });
     };
     sendMeta();
     const id = window.setInterval(sendMeta, 2000);
     return () => window.clearInterval(id);
-  }, [socket, mode, phase]);
+  }, [socket, mode, phase, currentRound, maxRounds, activeChallenge]);
+
+  // Push compact HUD snapshot to active video recorder & mark combo highlights
+  useEffect(() => {
+    const rec = recorderRef.current;
+    if (!rec || !rec.isRecording()) return;
+    const leader = liveRivals.length > 0
+      ? [...liveRivals].sort((a, b) => b.score - a.score)[0]
+      : null;
+    rec.updateHud?.({
+      score: hud.score,
+      boxjumps: hud.boxjumps,
+      gold: hud.gold,
+      blue: hud.blue,
+      round: mode === 'multi' ? currentRound : undefined,
+      maxRounds: mode === 'multi' ? maxRounds : undefined,
+      leaderName: leader && leader.score > hud.score ? leader.username : userRef.current.username,
+    });
+    if (hud.boxjumps > 0 && hud.boxjumps % 5 === 0) {
+      rec.markHighlight?.(`${hud.boxjumps} Box Jumps!`, 'highlight');
+    }
+  }, [hud.score, hud.boxjumps, hud.gold, hud.blue, mode, currentRound, maxRounds, liveRivals]);
 
   const startAutoRecording = useCallback(() => {
     if (!autoRecordEnabledRef.current || autoRecordDisabledByUserRef.current) return;
@@ -971,6 +1014,7 @@ export function GameCanvas({
       setSpectateTargetId(null);
       setSpectateTargetName('');
       beginCountdown(data.seed);
+      recorderRef.current?.markRound?.(data.round, data.maxRounds || 3);
     };
 
     const onRoundStart = (data: { round: number; maxRounds: number; seed: number }) => {
@@ -1003,6 +1047,9 @@ export function GameCanvas({
         setPhase('playing');
         sound.countdown(true);
       }
+      const names = [userRef.current.username, ...Array.from(opponentsRef.current.values()).map(o => o.username)];
+      recorderRef.current?.setPlayers?.(names);
+      recorderRef.current?.markRound?.(data.round, data.maxRounds || 3);
     };
 
     const onFinish = (res: RaceFinishResult) => {
@@ -1042,10 +1089,12 @@ export function GameCanvas({
         mode: 'multi',
         username: userRef.current.username,
         score: meStanding?.score ?? Math.floor(gRef.current.score),
+        boxjumps: gRef.current.boxjumps,
         gold: gRef.current.gold + (meStanding?.prizeGold || 0),
         blue: gRef.current.blue,
         rank: meStanding?.rank,
         won: res.winnerId === socket.id,
+        players: res.standings.map(s => s.username),
       });
       if (res.winnerId === socket.id) sound.victory();
       else sound.roundEnd();
@@ -1515,11 +1564,32 @@ export function GameCanvas({
       mode: 'single',
       username: userRef.current.username,
       score: finalScore,
+      boxjumps: g.boxjumps,
       gold: finalGold,
       blue: finalBlue,
       won: false,
       label: 'RUN COMPLETE!',
     });
+
+    // Auto-submit active Item Wager Challenge attempt
+    if (activeChallenge && !challengeSubmittedRef.current && token) {
+      challengeSubmittedRef.current = true;
+      const achieved = activeChallenge.targetType === 'boxjumps' ? g.boxjumps : finalScore;
+      apiFetch<{ challenge: WagerChallenge; won: boolean; updatedUsers?: Record<string, UserProfile> }>(
+        `/api/challenges/${encodeURIComponent(activeChallenge.id)}/submit`,
+        {
+          method: 'POST',
+          token,
+          body: { achieved },
+        },
+      )
+        .then(res => {
+          const meUpdated = res.updatedUsers?.[userRef.current.username.toLowerCase()];
+          if (meUpdated) onUserUpdateRef.current(meUpdated);
+          onChallengeFinished?.(res.challenge, res.won, achieved);
+        })
+        .catch(() => undefined);
+    }
 
     if (raceSubmittedRef.current) return;
     raceSubmittedRef.current = true;
@@ -4154,6 +4224,33 @@ export function GameCanvas({
         );
       })()}
 
+      {/* ACTIVE CHALLENGE TARGET HUD */}
+      {activeChallenge && mode === 'single' && phase === 'playing' && (() => {
+        const currentVal = activeChallenge.targetType === 'boxjumps' ? hud.boxjumps : hud.score;
+        const pct = Math.min(100, Math.round((currentVal / Math.max(1, activeChallenge.targetValue)) * 100));
+        const beating = currentVal >= activeChallenge.targetValue;
+        return (
+          <div className="pointer-events-none absolute top-14 left-1/2 -translate-x-1/2 z-20 w-[min(90vw,310px)] rounded-2xl border border-amber-400/70 bg-slate-950/80 px-3 py-1.5 backdrop-blur-sm text-white shadow-lg">
+            <div className="flex items-center justify-between text-[11px] font-black">
+              <span className="text-amber-300 truncate">
+                ⚔️ vs {activeChallenge.creatorUsername} ({activeChallenge.itemName})
+              </span>
+              <span className={beating ? 'text-emerald-300' : 'text-sky-200'}>
+                {currentVal}/{activeChallenge.targetValue}
+              </span>
+            </div>
+            <div className="mt-1 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className={`h-full transition-all duration-150 ${
+                  beating ? 'bg-emerald-400' : 'bg-gradient-to-r from-amber-400 to-orange-400'
+                }`}
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+          </div>
+        );
+      })()}
+
       {/* YOU FAILED / RACE VICTORY OVERLAY */}
       {phase === 'failed' && (() => {
         const isRaceWinner =
@@ -4260,6 +4357,23 @@ export function GameCanvas({
               >
                 <Film className="w-4 h-4" />
                 <span>{finishingVideo ? 'Finalizing...' : 'Watch & Share'}</span>
+              </button>
+            )}
+
+            {mode === 'single' && onOpenChallengeModal && !activeChallenge && !verifyMode && (
+              <button
+                type="button"
+                onClick={() => {
+                  sound.click();
+                  onOpenChallengeModal({
+                    score: failStats.score,
+                    boxjumps: failStats.boxjumps,
+                  });
+                }}
+                className="arcade-btn px-4 py-2.5 rounded-xl bg-gradient-to-b from-amber-300 to-orange-500 border-[3px] border-slate-900 text-slate-950 font-display text-base font-bold flex items-center gap-2 shadow-lg cursor-pointer"
+              >
+                <Swords className="w-4 h-4" />
+                <span>Challenge a Player</span>
               </button>
             )}
 

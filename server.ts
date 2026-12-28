@@ -468,15 +468,23 @@ app.get('/api/leaderboard', (_req, res) => {
 });
 
 app.get('/api/leaderboard/global', (req, res) => {
-  const categoryRaw = String(req.query.category || req.query.sortBy || 'coins');
-  const category: 'coins' | 'tc' | 'mpWins' | 'playtime' =
+  const categoryRaw = String(req.query.category || req.query.sortBy || 'score');
+  const category: 'coins' | 'tc' | 'mpWins' | 'playtime' | 'score' | 'boxjumps' | 'wagerWins' | 'crews' =
     categoryRaw === 'tc' || categoryRaw === 'blue'
       ? 'tc'
       : categoryRaw === 'mpWins' || categoryRaw === 'wins'
         ? 'mpWins'
         : categoryRaw === 'playtime' || categoryRaw === 'time'
           ? 'playtime'
-          : 'coins';
+          : categoryRaw === 'score' || categoryRaw === 'best'
+            ? 'score'
+            : categoryRaw === 'boxjumps' || categoryRaw === 'jumps'
+              ? 'boxjumps'
+              : categoryRaw === 'wagerWins' || categoryRaw === 'wagers'
+                ? 'wagerWins'
+                : categoryRaw === 'crews' || categoryRaw === 'crew'
+                  ? 'crews'
+                  : 'coins';
   store.checkAndRolloverWeeklyCycle();
   const authHeader = String(req.headers.authorization || '');
   const tok = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -484,7 +492,10 @@ app.get('/api/leaderboard/global', (req, res) => {
   let myBestRank: number | null = null;
   let myBestCategoryLabel = '';
   if (authUser) {
-    const cats: Array<{ key: 'coins' | 'tc' | 'mpWins' | 'playtime'; label: string }> = [
+    const cats: Array<{ key: 'coins' | 'tc' | 'mpWins' | 'playtime' | 'score' | 'boxjumps' | 'wagerWins'; label: string }> = [
+      { key: 'score', label: 'Top Score' },
+      { key: 'boxjumps', label: 'Most Box Jumps' },
+      { key: 'wagerWins', label: 'Most Wager Wins' },
       { key: 'coins', label: 'Top 10 Coins' },
       { key: 'tc', label: 'Top 10 TC' },
       { key: 'mpWins', label: 'Top 10 MP Winners' },
@@ -500,6 +511,19 @@ app.get('/api/leaderboard/global', (req, res) => {
     }
   }
   const todayUtc = new Date().toISOString().slice(0, 10);
+  if (category === 'crews') {
+    const crewsState = store.getCrewsState(authUser?.username);
+    res.json({
+      entries: [],
+      crewEntries: (crewsState.crews || []).slice(0, 10),
+      category,
+      weeklyCycle: store.getWeeklyCycleInfo(),
+      myBestRank,
+      myBestCategoryLabel,
+      todayUtc,
+    });
+    return;
+  }
   res.json({
     entries: store.getGlobalLeaderboard(category),
     category,
@@ -1342,6 +1366,226 @@ app.post('/api/quests/bonus', requireAuth, (req, res) => {
 app.post('/api/quests/heartbeat', requireAuth, (req, res) => {
   const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
   res.json(store.tickMarketplaceTime(user.username));
+});
+
+// ---------- SINGLEPLAYER-TO-PLAYER ITEM WAGER CHALLENGES (ESCROWED) ----------
+app.get('/api/challenges', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  res.json(store.listWagerChallenges(user.username));
+});
+
+app.get('/api/challenges/by-code/:code', (req, res) => {
+  const ch = store.getWagerChallengeByCode(String(req.params.code || ''));
+  if (!ch) {
+    res.status(404).json({ error: 'Challenge code not found or expired.' });
+    return;
+  }
+  res.json({ challenge: ch });
+});
+
+app.post('/api/challenges/create', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.createWagerChallenge(user.username, {
+    opponentUsername: typeof req.body?.opponentUsername === 'string' ? req.body.opponentUsername : undefined,
+    targetType: req.body?.targetType === 'boxjumps' ? 'boxjumps' : 'score',
+    targetValue: Number(req.body?.targetValue) || 0,
+    itemRef: req.body?.itemRef,
+  });
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  pushUpdatedUserToSockets(user.username, r.creatorUser);
+  recordPlayerEvent(user.username, `Challenged ${r.challenge.opponentUsername} (${r.challenge.itemName})`);
+  for (const sid of findSocketsByUsername(r.challenge.opponentUsername)) {
+    io.to(sid).emit('challenge:received', { challenge: r.challenge });
+  }
+  res.json(r);
+});
+
+app.post('/api/challenges/:id/respond', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const accept = Boolean(req.body?.accept);
+  const r = store.respondWagerChallenge(user.username, String(req.params.id || ''), accept);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  for (const [uname, pubUser] of Object.entries(r.updatedUsers)) {
+    pushUpdatedUserToSockets(uname, pubUser);
+  }
+  recordPlayerEvent(user.username, `${accept ? 'Accepted' : 'Declined'} challenge from ${r.challenge.creatorUsername}`);
+  for (const sid of findSocketsByUsername(r.challenge.creatorUsername)) {
+    io.to(sid).emit('challenge:updated', { challenge: r.challenge });
+  }
+  for (const sid of findSocketsByUsername(r.challenge.opponentUsername)) {
+    io.to(sid).emit('challenge:updated', { challenge: r.challenge });
+  }
+  res.json(r);
+});
+
+app.post('/api/challenges/:id/cancel', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.cancelWagerChallenge(user.username, String(req.params.id || ''));
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  pushUpdatedUserToSockets(user.username, r.creatorUser);
+  for (const sid of findSocketsByUsername(r.challenge.opponentUsername)) {
+    io.to(sid).emit('challenge:updated', { challenge: r.challenge });
+  }
+  res.json(r);
+});
+
+app.post('/api/challenges/:id/submit', requireAuth, (req, res) => {
+  const user = (req as express.Request & { authUser: NonNullable<ReturnType<typeof store.userByToken>> }).authUser;
+  const r = store.submitWagerChallengeResult(user.username, String(req.params.id || ''), Number(req.body?.achieved) || 0);
+  if ('error' in r) {
+    res.status(400).json(r);
+    return;
+  }
+  for (const [uname, pubUser] of Object.entries(r.updatedUsers)) {
+    pushUpdatedUserToSockets(uname, pubUser);
+  }
+  recordPlayerEvent(
+    user.username,
+    `${r.won ? 'Won' : 'Lost'} wager challenge vs ${r.challenge.creatorUsername} (${r.challenge.opponentAchieved ?? 0}/${r.challenge.targetValue})`,
+  );
+  for (const sid of [
+    ...findSocketsByUsername(r.challenge.creatorUsername),
+    ...findSocketsByUsername(r.challenge.opponentUsername),
+  ]) {
+    io.to(sid).emit('challenge:resolved', { challenge: r.challenge, won: r.won });
+  }
+  res.json(r);
+});
+
+// ---------- DEV MONITOR STAFF QUICK ACTIONS ----------
+app.post('/api/dev/player/toast', async (req, res) => {
+  const authHeader = String(req.headers.authorization || '');
+  const tok = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!tok || !(await authorizeDevToken(tok))) {
+    res.status(403).json({ error: 'Staff authorization required.' });
+    return;
+  }
+  const targetUsername = String(req.body?.username || '').trim();
+  const message = String(req.body?.message || '').trim().slice(0, 220);
+  if (!targetUsername || !message) {
+    res.status(400).json({ error: 'Target username and message are required.' });
+    return;
+  }
+  const actorUser = store.userByToken(tok);
+  const actorAdmin = !actorUser ? await store.adminByTokenAsync(tok) : null;
+  const fromName = actorUser?.username || actorAdmin?.actor || 'STAFF';
+  const sids = findSocketsByUsername(targetUsername);
+  for (const sid of sids) {
+    io.to(sid).emit('player:toast', { from: fromName, message, ts: Date.now() });
+  }
+  recordPlayerEvent(targetUsername, `Staff message from ${fromName}`);
+  store.recordAdminAudit('dev.toast', fromName, `Sent direct toast to ${targetUsername}: ${message}`, targetUsername);
+  res.json({ ok: true, deliveredSockets: sids.length });
+});
+
+app.post('/api/dev/player/moderate', async (req, res) => {
+  const authHeader = String(req.headers.authorization || '');
+  const tok = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!tok || !(await authorizeDevToken(tok))) {
+    res.status(403).json({ error: 'Staff authorization required.' });
+    return;
+  }
+  const targetUsername = String(req.body?.username || '').trim();
+  const action = String(req.body?.action || '').trim();
+  if (!targetUsername || !action) {
+    res.status(400).json({ error: 'Username and action required.' });
+    return;
+  }
+  const target = store.userByUsername(targetUsername);
+  if (!target) {
+    res.status(404).json({ error: 'Player not found.' });
+    return;
+  }
+  const actorUser = store.userByToken(tok);
+  const actorAdmin = !actorUser ? await store.adminByTokenAsync(tok) : null;
+  const fromName = actorUser?.username || actorAdmin?.actor || 'STAFF';
+  const sids = findSocketsByUsername(targetUsername);
+
+  if (action === 'kick') {
+    for (const sid of sids) {
+      io.to(sid).emit('player:session_reset', { reason: `Removed from lobby/match by ${fromName}.` });
+      io.to(sid).emit('player:toast', { from: fromName, message: 'You were kicked from the active lobby/match.', ts: Date.now() });
+      removeFromRaceLobby(sid);
+      removeFromMiniGameTable(sid);
+      socketPlayerScreen.set(sid, 'menu');
+    }
+    recordPlayerEvent(targetUsername, `Kicked from lobby/match by ${fromName}`);
+    store.recordAdminAudit('dev.kick', fromName, `Kicked ${targetUsername} from lobby/match`, targetUsername);
+    broadcastDevPlayersList();
+    res.json({ ok: true, action });
+    return;
+  }
+
+  if (action === 'mute' || action === 'unmute') {
+    const currentlyMuted = Boolean(target.muted && (!target.mutedUntil || target.mutedUntil > Date.now()));
+    const wantMuted = action === 'mute';
+    let r: { user?: UserProfile | ReturnType<typeof store.userByUsername>; muted?: boolean; error?: string } = { user: target, muted: currentlyMuted };
+    if (currentlyMuted !== wantMuted) {
+      const toggled = store.toggleMute(targetUsername);
+      if ('error' in toggled) {
+        res.status(400).json(toggled);
+        return;
+      }
+      r = toggled;
+    }
+    if (r.user) pushUpdatedUserToSockets(targetUsername, r.user);
+    for (const sid of sids) {
+      io.to(sid).emit('player:toast', {
+        from: fromName,
+        message: wantMuted ? 'Your chat has been muted by staff.' : 'Your chat mute has been lifted.',
+        ts: Date.now(),
+      });
+    }
+    recordPlayerEvent(targetUsername, `${wantMuted ? 'Muted' : 'Unmuted'} by ${fromName}`);
+    store.recordAdminAudit(`dev.${action}`, fromName, `${action} ${targetUsername}`, targetUsername);
+    broadcastDevPlayersList();
+    res.json({ ok: true, action, muted: wantMuted });
+    return;
+  }
+
+  if (action === 'freeze' || action === 'unfreeze') {
+    const durationSec = action === 'freeze' ? Math.max(10, Math.min(600, Number(req.body?.seconds) || 60)) : 0;
+    const r = store.setUserFrozen(targetUsername, durationSec);
+    if ('error' in r) {
+      res.status(400).json(r);
+      return;
+    }
+    if (r.user) pushUpdatedUserToSockets(targetUsername, r.user);
+    for (const sid of sids) {
+      io.to(sid).emit('player:frozen', { frozenUntil: r.frozenUntil, by: fromName });
+    }
+    recordPlayerEvent(targetUsername, `${action === 'freeze' ? `Frozen (${durationSec}s)` : 'Unfrozen'} by ${fromName}`);
+    store.recordAdminAudit(`dev.${action}`, fromName, `${action} ${targetUsername}`, targetUsername);
+    broadcastDevPlayersList();
+    res.json({ ok: true, action, frozenUntil: r.frozenUntil });
+    return;
+  }
+
+  if (action === 'reset_session') {
+    for (const sid of sids) {
+      removeFromRaceLobby(sid);
+      removeFromMiniGameTable(sid);
+      socketPlayerScreen.set(sid, 'menu');
+      socketPlayerMeta.set(sid, { screen: 'menu', phase: '', score: 0, updatedAt: Date.now() });
+      io.to(sid).emit('player:session_reset', { reason: `Session reset by ${fromName}. Returning to Main Menu.` });
+    }
+    recordPlayerEvent(targetUsername, `Session state reset by ${fromName}`);
+    store.recordAdminAudit('dev.reset_session', fromName, `Reset stuck session for ${targetUsername}`, targetUsername);
+    broadcastDevPlayersList();
+    res.json({ ok: true, action });
+    return;
+  }
+
+  res.status(400).json({ error: 'Unknown moderation action.' });
 });
 
 // ---------- RUN CREWS (CLANS & WEEKLY WARS) ----------
@@ -3703,10 +3947,37 @@ const socketSessionTokens = new Map<string, string>();
 const socketPlayerScreen = new Map<string, string>();
 const socketPlayerMeta = new Map<
   string,
-  { screen: string; phase?: string; score?: number; gold?: number; blue?: number; updatedAt: number }
+  {
+    screen: string;
+    phase?: string;
+    score?: number;
+    gold?: number;
+    blue?: number;
+    boxjumps?: number;
+    round?: number;
+    maxRounds?: number;
+    opponent?: string;
+    wagerText?: string;
+    pingMs?: number;
+    updatedAt: number;
+  }
 >();
 const socketConnectedAt = new Map<string, number>();
+const socketPingMs = new Map<string, number>();
+const playerRecentEvents = new Map<string, Array<{ ts: number; text: string }>>();
 const devMonitorSockets = new Set<string>();
+
+function recordPlayerEvent(username: string, text: string) {
+  const key = (username || '').trim().toLowerCase();
+  if (!key || !text) return;
+  const clean = String(text).trim().slice(0, 120);
+  if (!clean) return;
+  const list = playerRecentEvents.get(key) || [];
+  if (list[0]?.text === clean && Date.now() - list[0].ts < 2500) return;
+  list.unshift({ ts: Date.now(), text: clean });
+  if (list.length > 10) list.length = 10;
+  playerRecentEvents.set(key, list);
+}
 
 function isSocketDevMonitorAuthorized(sock: { id: string; isAdminSocket?: boolean; username?: string }): boolean {
   if (sock.isAdminSocket) return true;
@@ -3734,17 +4005,29 @@ function buildLivePlayersSnapshot() {
     status: 'playing' | 'lobby' | 'idle';
     phase: string;
     score: number;
+    boxjumps: number;
+    round?: number;
+    maxRounds?: number;
+    opponent?: string;
+    wagerText?: string;
+    pingMs?: number;
     gold: number;
     blue: number;
+    totalItems: number;
     best: number;
     gamesPlayed: number;
     roundsWon: number;
     roundsLost: number;
+    wagerWins: number;
+    muted: boolean;
+    frozenUntil: number;
     crewTag?: string;
     crewName?: string;
     crewColor?: string;
+    crewRole?: string;
     bio?: string;
     roomPeers: string[];
+    recentEvents: Array<{ ts: number; text: string }>;
     onlineSince: number;
     isStaff: boolean;
   }> = [];
@@ -3871,6 +4154,8 @@ function buildLivePlayersSnapshot() {
       activityDetail = `Viewing ${cap}`;
     }
 
+    const crewsData = u?.crewId ? store.getCrewsState(u.username).myCrew : null;
+    const crewMember = crewsData?.members?.find(m => m.username.toLowerCase() === key);
     out.push({
       username: uname,
       playerId: u?.playerId,
@@ -3887,17 +4172,29 @@ function buildLivePlayersSnapshot() {
       status,
       phase: meta?.phase || '',
       score: Math.floor(meta?.score || 0),
+      boxjumps: Math.floor(meta?.boxjumps || 0),
+      round: meta?.round,
+      maxRounds: meta?.maxRounds,
+      opponent: meta?.opponent || (roomPeers[0] || undefined),
+      wagerText: meta?.wagerText,
+      pingMs: socketPingMs.get(s.id) ?? meta?.pingMs,
       gold: Math.floor(meta?.gold || u?.gold || 0),
       blue: Math.floor(meta?.blue || u?.blue || 0),
+      totalItems: store.getUserTotalItemCount(uname),
       best: Math.floor(u?.best || 0),
       gamesPlayed: Math.floor(u?.gamesPlayed || 0),
       roundsWon: Math.floor(u?.roundsWon || 0),
       roundsLost: Math.floor(u?.roundsLost || 0),
+      wagerWins: Math.floor(u?.wagerWins || 0),
+      muted: Boolean(u?.muted && (!u.mutedUntil || u.mutedUntil > Date.now())),
+      frozenUntil: u?.frozenUntil && u.frozenUntil > Date.now() ? u.frozenUntil : 0,
       crewTag: u?.crewTag,
       crewName: u?.crewName,
       crewColor: u?.crewColor,
+      crewRole: crewMember?.role,
       bio: u?.bio || '',
       roomPeers,
+      recentEvents: playerRecentEvents.get(key) || [],
       onlineSince: socketConnectedAt.get(s.id) || Date.now(),
       isStaff: isDevMonitorRank(u?.rank),
     });
@@ -6609,6 +6906,22 @@ setInterval(() => {
     io.to('bidding').emit('bidding:state', tick.state);
   }
 }, 1000);
+
+// 60-second stale wager challenge expiration & escrow refund sweep
+setInterval(() => {
+  const expired = store.expireStaleWagerChallenges();
+  for (const item of expired) {
+    if (item.creatorUser) {
+      pushUpdatedUserToSockets(item.creatorUser.username, item.creatorUser);
+    }
+    for (const sid of [
+      ...findSocketsByUsername(item.challenge.creatorUsername),
+      ...findSocketsByUsername(item.challenge.opponentUsername),
+    ]) {
+      io.to(sid).emit('challenge:updated', item.challenge);
+    }
+  }
+}, 60_000);
 
 io.on('connection', socket => {
   socket.emit('catalog:sync', store.getCatalogSync());
@@ -9602,24 +9915,86 @@ io.on('connection', socket => {
 
   socket.on(
     'player:activity',
-    (payload: { screen?: string; phase?: string; score?: number; gold?: number; blue?: number }) => {
+    (payload: {
+      screen?: string;
+      phase?: string;
+      score?: number;
+      boxjumps?: number;
+      gold?: number;
+      blue?: number;
+      round?: number;
+      maxRounds?: number;
+      opponent?: string;
+      wagerText?: string;
+      pingMs?: number;
+    }) => {
       const screen = String(payload?.screen || '').trim().toLowerCase().slice(0, 32);
       if (screen) socketPlayerScreen.set(socket.id, screen);
       else socketPlayerScreen.delete(socket.id);
       const prev = socketPlayerMeta.get(socket.id);
+      const uname = onlineUsers.get(socket.id);
+      const pingVal = Number.isFinite(Number(payload?.pingMs))
+        ? Math.max(0, Math.min(9999, Math.round(Number(payload?.pingMs))))
+        : prev?.pingMs ?? socketPingMs.get(socket.id);
+      if (Number.isFinite(Number(payload?.pingMs))) {
+        socketPingMs.set(socket.id, pingVal as number);
+      }
+      const nextPhase = typeof payload?.phase === 'string' ? payload.phase.slice(0, 24) : prev?.phase;
       socketPlayerMeta.set(socket.id, {
         screen: screen || prev?.screen || 'menu',
-        phase: typeof payload?.phase === 'string' ? payload.phase.slice(0, 24) : prev?.phase,
+        phase: nextPhase,
         score: Number.isFinite(Number(payload?.score)) ? Math.floor(Number(payload.score)) : prev?.score,
+        boxjumps: Number.isFinite(Number(payload?.boxjumps)) ? Math.floor(Number(payload.boxjumps)) : prev?.boxjumps,
         gold: Number.isFinite(Number(payload?.gold)) ? Math.floor(Number(payload.gold)) : prev?.gold,
         blue: Number.isFinite(Number(payload?.blue)) ? Math.floor(Number(payload.blue)) : prev?.blue,
+        round: Number.isFinite(Number(payload?.round)) ? Math.floor(Number(payload.round)) : prev?.round,
+        maxRounds: Number.isFinite(Number(payload?.maxRounds)) ? Math.floor(Number(payload.maxRounds)) : prev?.maxRounds,
+        opponent: typeof payload?.opponent === 'string' ? payload.opponent.slice(0, 40) : prev?.opponent,
+        wagerText: typeof payload?.wagerText === 'string' ? payload.wagerText.slice(0, 80) : prev?.wagerText,
+        pingMs: pingVal,
         updatedAt: Date.now(),
       });
-      if (screen && screen !== prev?.screen) {
+      if (uname && screen && screen !== prev?.screen) {
+        const pretty: Record<string, string> = {
+          menu: 'Returned to Main Menu',
+          single: 'Entered Singleplayer',
+          multi: 'Entered Multiplayer',
+          inventory: 'Opened Inventory',
+          marketplace: 'Visited Marketplace',
+          shop: 'Visited Shop',
+          world: 'Entered Open World',
+          crews: 'Opened Run Crews',
+          casino: 'Visited Casino',
+          leaderboard: 'Viewed Leaderboards',
+          missions: 'Checked Daily Missions',
+          replay: 'Watching Replays',
+        };
+        recordPlayerEvent(uname, pretty[screen] || `Switched to ${screen}`);
+      }
+      if (screen && (screen !== prev?.screen || nextPhase !== prev?.phase)) {
         broadcastDevPlayersList();
       }
     },
   );
+
+  socket.on('player:event', (payload: { text?: string }) => {
+    const uname = onlineUsers.get(socket.id);
+    if (!uname) return;
+    const text = String(payload?.text || '').trim().slice(0, 120);
+    if (!text) return;
+    recordPlayerEvent(uname, text);
+    broadcastDevPlayersList();
+  });
+
+  socket.on('player:ping', (sentAt?: number, ack?: (serverTime: number) => void) => {
+    if (typeof ack === 'function') {
+      ack(Date.now());
+    }
+    if (typeof sentAt === 'number' && Number.isFinite(sentAt)) {
+      const approx = Math.max(0, Math.min(9999, Math.round(Date.now() - sentAt)));
+      if (approx < 5000) socketPingMs.set(socket.id, approx);
+    }
+  });
 
   socket.on('disconnect', () => {
     const leavingUsername = onlineUsers.get(socket.id);
@@ -9628,6 +10003,7 @@ io.on('connection', socket => {
     socketSessionTokens.delete(socket.id);
     socketPlayerScreen.delete(socket.id);
     socketPlayerMeta.delete(socket.id);
+    socketPingMs.delete(socket.id);
     devMonitorSockets.delete(socket.id);
     broadcastDevPlayersList();
     socketIps.delete(socket.id);

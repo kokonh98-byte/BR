@@ -59,6 +59,8 @@ interface MainMenuProps {
   onOpenInventory: () => void;
   onOpenModal: (m: ActiveModal) => void;
   onOpenAdminPanel?: () => void;
+  onQuickClaimQuests?: () => void;
+  quickClaimingQuests?: boolean;
   theme?: 'dark' | 'normal';
   onToggleTheme?: () => void;
 }
@@ -74,6 +76,8 @@ export function MainMenu({
   onOpenInventory,
   onOpenModal,
   onOpenAdminPanel,
+  onQuickClaimQuests,
+  quickClaimingQuests = false,
   theme: uiTheme = 'dark',
   onToggleTheme,
 }: MainMenuProps) {
@@ -716,6 +720,25 @@ export function MainMenu({
               <span>Leaderboard</span>
             </button>
           </div>
+
+          {claimableQuests > 0 && onQuickClaimQuests && (
+            <button
+              type="button"
+              disabled={quickClaimingQuests}
+              onClick={() => {
+                sound.click();
+                onQuickClaimQuests();
+              }}
+              className="arcade-btn w-full h-9 px-3 rounded-xl bg-gradient-to-r from-emerald-400 via-teal-300 to-emerald-400 border border-white/40 text-slate-950 font-display text-xs font-black flex items-center justify-center gap-1.5 shadow-[0_0_20px_rgba(52,211,153,0.65)] hover:brightness-110 disabled:opacity-60 cursor-pointer"
+            >
+              <Target className="w-3.5 h-3.5" />
+              <span>
+                {quickClaimingQuests
+                  ? 'Claiming Rewards...'
+                  : `Quick Claim ${claimableQuests} Daily Quest${claimableQuests === 1 ? '' : 's'}!`}
+              </span>
+            </button>
+          )}
 
           {/* FRIENDS LIST & PRIVATE RACE INVITES */}
           <button

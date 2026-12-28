@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Award, CheckCircle2, Clock, Coins, Crown, Gem, Gift, Sparkles, Trophy, X } from 'lucide-react';
-import { DAILY_LEADERBOARD_REWARDS, WEEKLY_LEADERBOARD_REWARDS } from '../data/catalog';
-import type { GlobalLeaderboardEntry, UserProfile, WeeklyCycleInfo } from '../types/game';
+import { Award, Check, CheckCircle2, Clock, Coins, Crown, Flame, Gem, Gift, Share2, Shield, Sparkles, Swords, Trophy, X } from 'lucide-react';
+import { DAILY_LEADERBOARD_REWARDS, PUBLIC_APP_URL, WEEKLY_LEADERBOARD_REWARDS } from '../data/catalog';
+import type { CrewLeaderboardEntry, GlobalLeaderboardEntry, UserProfile, WeeklyCycleInfo } from '../types/game';
 import { apiFetch } from '../utils/api';
 import { sound } from '../utils/sound';
 import { CharacterPreview } from './CharacterPreview';
@@ -17,7 +17,7 @@ interface GlobalLeaderboardModalProps {
   onClose: () => void;
 }
 
-type LeaderboardCategory = 'coins' | 'tc' | 'mpWins' | 'playtime';
+type LeaderboardCategory = 'score' | 'boxjumps' | 'wagerWins' | 'crews' | 'coins' | 'tc' | 'mpWins' | 'playtime';
 
 const CATEGORY_TABS: Array<{
   id: LeaderboardCategory;
@@ -27,29 +27,57 @@ const CATEGORY_TABS: Array<{
   accent: string;
 }> = [
   {
-    id: 'coins',
-    label: 'Top 10 Coins',
-    subtitle: 'Richest Gold Coin holders',
-    icon: Coins,
+    id: 'score',
+    label: 'Top Score',
+    subtitle: 'All-Time Singleplayer High Scores',
+    icon: Trophy,
     accent: 'bg-amber-400 border-amber-200 text-slate-950',
   },
   {
+    id: 'boxjumps',
+    label: 'Box Jumps',
+    subtitle: 'Most Total Box Jumps Landed',
+    icon: Flame,
+    accent: 'bg-orange-400 border-orange-200 text-slate-950',
+  },
+  {
+    id: 'wagerWins',
+    label: 'Wager Wins',
+    subtitle: 'Top Challenge & Item Wager Champions',
+    icon: Swords,
+    accent: 'bg-rose-400 border-rose-200 text-slate-950',
+  },
+  {
+    id: 'crews',
+    label: 'Top Crews',
+    subtitle: 'Weekly Crew Wars Standings',
+    icon: Shield,
+    accent: 'bg-cyan-400 border-cyan-200 text-slate-950',
+  },
+  {
+    id: 'coins',
+    label: 'Coins',
+    subtitle: 'Richest Gold Coin holders',
+    icon: Coins,
+    accent: 'bg-yellow-400 border-yellow-200 text-slate-950',
+  },
+  {
     id: 'tc',
-    label: 'Top 10 TC',
-    subtitle: 'Highest Trade Coins (💎) balances',
+    label: 'Top TC',
+    subtitle: 'Highest Trade Coins balances',
     icon: Gem,
     accent: 'bg-sky-400 border-sky-200 text-slate-950',
   },
   {
     id: 'mpWins',
-    label: 'Top 10 MP Winners',
+    label: 'MP Wins',
     subtitle: 'Weekly Multiplayer Race Victories (7-Day Reset)',
     icon: Award,
     accent: 'bg-emerald-400 border-emerald-200 text-slate-950',
   },
   {
     id: 'playtime',
-    label: 'Top 10 Time in Game',
+    label: 'Playtime',
     subtitle: 'Weekly Active Playtime (7-Day Reset)',
     icon: Clock,
     accent: 'bg-purple-400 border-purple-200 text-slate-950',
@@ -81,8 +109,10 @@ export function GlobalLeaderboardModal({
   onClose,
 }: GlobalLeaderboardModalProps) {
   const { handleClose, backdropClass, panelClass } = useSpringClose(onClose);
-  const [category, setCategory] = useState<LeaderboardCategory>('coins');
+  const [category, setCategory] = useState<LeaderboardCategory>('score');
   const [entries, setEntries] = useState<GlobalLeaderboardEntry[]>([]);
+  const [crewEntries, setCrewEntries] = useState<CrewLeaderboardEntry[]>([]);
+  const [beatCopied, setBeatCopied] = useState(false);
   const [weeklyCycle, setWeeklyCycle] = useState<WeeklyCycleInfo | null>(null);
   const [myBestRank, setMyBestRank] = useState<number | null>(null);
   const [myBestCategoryLabel, setMyBestCategoryLabel] = useState('');
@@ -98,6 +128,7 @@ export function GlobalLeaderboardModal({
     setLoading(true);
     return apiFetch<{
       entries: GlobalLeaderboardEntry[];
+      crewEntries?: CrewLeaderboardEntry[];
       category: LeaderboardCategory;
       weeklyCycle?: WeeklyCycleInfo;
       myBestRank?: number | null;
@@ -106,6 +137,7 @@ export function GlobalLeaderboardModal({
     }>(`/api/leaderboard/global?category=${cat}`, token ? { token } : undefined)
       .then(res => {
         setEntries((res.entries || []).slice(0, 10));
+        setCrewEntries((res.crewEntries || []).slice(0, 10));
         if (res.weeklyCycle) setWeeklyCycle(res.weeklyCycle);
         if (typeof res.myBestRank !== 'undefined') setMyBestRank(res.myBestRank);
         if (typeof res.myBestCategoryLabel === 'string') setMyBestCategoryLabel(res.myBestCategoryLabel);
@@ -113,6 +145,7 @@ export function GlobalLeaderboardModal({
       })
       .catch(() => {
         setEntries([]);
+        setCrewEntries([]);
       })
       .finally(() => {
         setLoading(false);
@@ -227,6 +260,23 @@ export function GlobalLeaderboardModal({
 
           <div className="flex items-center gap-2">
             <button
+              type="button"
+              onClick={() => {
+                sound.click();
+                const score = Math.max(0, Math.floor(user?.best || 0));
+                const url = `${PUBLIC_APP_URL}?beat=${score}&from=${encodeURIComponent(currentUsername)}`;
+                void navigator.clipboard?.writeText(
+                  `Can you beat my ${score}m high score in Ball Run? ${url}`,
+                );
+                setBeatCopied(true);
+                window.setTimeout(() => setBeatCopied(false), 2000);
+              }}
+              className="arcade-btn px-3 py-1.5 rounded-xl border border-emerald-400/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/35 text-xs font-display font-bold flex items-center gap-1.5 cursor-pointer"
+            >
+              {beatCopied ? <Check className="w-3.5 h-3.5" /> : <Share2 className="w-3.5 h-3.5" />}
+              <span>{beatCopied ? 'Link Copied!' : 'Beat My Score'}</span>
+            </button>
+            <button
               onClick={() => {
                 sound.click();
                 setShowPrizes(v => !v);
@@ -238,7 +288,7 @@ export function GlobalLeaderboardModal({
               }`}
             >
               <Gift className="w-3.5 h-3.5" />
-              <span>{showPrizes ? 'Hide Weekly Prizes' : 'Weekly #1–#10 Prizes'}</span>
+              <span>{showPrizes ? 'Hide Prizes' : 'Weekly Prizes'}</span>
             </button>
             <button
               onClick={() => {
@@ -415,6 +465,49 @@ export function GlobalLeaderboardModal({
             <div className="py-16 text-center font-display text-lg text-slate-400">
               Loading Top 10 rankings...
             </div>
+          ) : category === 'crews' ? (
+            crewEntries.length === 0 ? (
+              <div className="py-16 text-center text-sm text-slate-400">
+                No crews ranked yet. Create a Run Crew to claim #1!
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {crewEntries.map((crew, idx) => (
+                  <div
+                    key={crew.id}
+                    className="rounded-2xl border border-cyan-400/30 bg-slate-800/85 p-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-10 h-10 rounded-xl border-2 border-cyan-300/60 bg-slate-950 text-cyan-300 font-num text-sm font-extrabold flex items-center justify-center shrink-0">
+                        #{idx + 1}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span
+                            className="px-2 py-0.5 rounded-lg text-[11px] font-black text-slate-950"
+                            style={{ backgroundColor: crew.color || '#38bdf8' }}
+                          >
+                            [{crew.tag}]
+                          </span>
+                          <span className="font-display font-bold text-base text-white truncate">
+                            {crew.name}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-400 mt-0.5">
+                          Leader: {crew.leaderUsername} · {crew.memberCount} members
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className="text-[10px] uppercase font-bold text-cyan-300/80">Weekly Score</div>
+                      <div className="font-num text-base font-extrabold text-cyan-300">
+                        {(crew.weeklyPoints || 0).toLocaleString()} pts
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
           ) : entries.length === 0 ? (
             <div className="py-16 text-center text-sm text-slate-400">
               No ranked players recorded in this category yet.
@@ -516,6 +609,30 @@ export function GlobalLeaderboardModal({
 
                     {/* Right: Metric Pills */}
                     <div className="flex items-center gap-2 sm:gap-3 shrink-0 ml-auto">
+                      {category === 'score' && (
+                        <div className="px-3 py-1.5 rounded-xl border bg-amber-400/15 border-amber-400/60 text-amber-300 text-right">
+                          <div className="text-[9px] uppercase font-bold opacity-75">High Score</div>
+                          <div className="font-num text-xs sm:text-sm font-extrabold">
+                            {(entry.bestDistance || 0).toLocaleString()}m
+                          </div>
+                        </div>
+                      )}
+                      {category === 'boxjumps' && (
+                        <div className="px-3 py-1.5 rounded-xl border bg-orange-400/15 border-orange-400/60 text-orange-300 text-right">
+                          <div className="text-[9px] uppercase font-bold opacity-75">Box Jumps</div>
+                          <div className="font-num text-xs sm:text-sm font-extrabold">
+                            {(entry.boxjumps || 0).toLocaleString()}
+                          </div>
+                        </div>
+                      )}
+                      {category === 'wagerWins' && (
+                        <div className="px-3 py-1.5 rounded-xl border bg-rose-400/15 border-rose-400/60 text-rose-300 text-right">
+                          <div className="text-[9px] uppercase font-bold opacity-75">Wager Wins</div>
+                          <div className="font-num text-xs sm:text-sm font-extrabold">
+                            {(entry.wagerWins || 0).toLocaleString()}
+                          </div>
+                        </div>
+                      )}
                       <div
                         className={`px-3 py-1.5 rounded-xl border text-right ${
                           category === 'coins'

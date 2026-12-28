@@ -1,15 +1,35 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer';
+import { PUBLIC_APP_URL } from '../data/catalog';
 import { resolveServerUrl } from './api';
+
+export interface ReplayChapterMarker {
+  label: string;
+  timeSec: number;
+  kind: 'round' | 'highlight' | 'lead' | 'finish';
+}
+
+export interface ReplayHudSnapshot {
+  score?: number;
+  boxjumps?: number;
+  gold?: number;
+  blue?: number;
+  round?: number;
+  maxRounds?: number;
+  leaderName?: string;
+}
 
 export interface ReplayEndStats {
   mode: 'single' | 'multi';
   username: string;
   score: number;
+  boxjumps?: number;
   gold: number;
   blue: number;
   rank?: number;
   won?: boolean;
   label?: string;
+  players?: string[];
+  dateLabel?: string;
 }
 
 export interface RecordedReplay {
@@ -22,6 +42,7 @@ export interface RecordedReplay {
   durationSec: number;
   thumbnailDataUrl: string;
   stats: ReplayEndStats;
+  chapters?: ReplayChapterMarker[];
   galleryId?: string;
 }
 
@@ -29,6 +50,10 @@ export interface GameVideoRecorder {
   stop: (endStats: ReplayEndStats) => Promise<RecordedReplay | null>;
   cancel: () => void;
   isRecording: () => boolean;
+  markRound?: (round: number, maxRounds?: number) => void;
+  markHighlight?: (label: string, kind?: ReplayChapterMarker['kind']) => void;
+  updateHud?: (hud: ReplayHudSnapshot) => void;
+  setPlayers?: (names: string[]) => void;
 }
 
 interface SupportedCodecInfo {
@@ -296,6 +321,8 @@ function drawIntroFrame(
   progress: number,
   mode: 'single' | 'multi',
   username: string,
+  players: string[] = [],
+  dateLabel?: string,
 ) {
   const grad = ctx.createLinearGradient(0, 0, w, h);
   grad.addColorStop(0, '#090d1f');
@@ -326,11 +353,11 @@ function drawIntroFrame(
   ctx.translate(w / 2, h / 2);
   ctx.scale(scale, scale);
 
-  const badgeText = mode === 'multi' ? 'MULTIPLAYER RACE REPLAY' : 'SINGLEPLAYER RUN REPLAY';
+  const badgeText = mode === 'multi' ? 'FULL MULTIPLAYER MATCH REPLAY' : 'SINGLEPLAYER RUN REPLAY';
   ctx.fillStyle = 'rgba(56,189,248,0.22)';
   ctx.strokeStyle = 'rgba(56,189,248,0.85)';
   ctx.lineWidth = 2.5;
-  drawRoundedRect(ctx, -195, -148, 390, 44, 22);
+  drawRoundedRect(ctx, -230, -168, 460, 44, 22);
   ctx.fill();
   ctx.stroke();
 
@@ -338,33 +365,35 @@ function drawIntroFrame(
   ctx.font = '800 18px system-ui, -apple-system, sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(badgeText, 0, -126);
+  ctx.fillText(badgeText, 0, -146);
 
   ctx.font = '900 92px system-ui, -apple-system, sans-serif';
   ctx.lineWidth = 10;
   ctx.strokeStyle = '#0f172a';
-  ctx.strokeText('BALL RUN', 0, -34);
-  const titleGrad = ctx.createLinearGradient(-220, -70, 220, 0);
+  ctx.strokeText('BALL RUN', 0, -54);
+  const titleGrad = ctx.createLinearGradient(-220, -90, 220, -20);
   titleGrad.addColorStop(0, '#ffffff');
   titleGrad.addColorStop(0.55, '#fde047');
   titleGrad.addColorStop(1, '#f97316');
   ctx.fillStyle = titleGrad;
-  ctx.fillText('BALL RUN', 0, -34);
+  ctx.fillText('BALL RUN', 0, -54);
 
   ctx.fillStyle = 'rgba(15,23,42,0.9)';
   ctx.strokeStyle = 'rgba(250,204,21,0.85)';
   ctx.lineWidth = 2.5;
-  drawRoundedRect(ctx, -210, 42, 420, 64, 32);
+  drawRoundedRect(ctx, -290, 22, 580, 62, 31);
   ctx.fill();
   ctx.stroke();
 
+  const roster = players.length > 0 ? players.slice(0, 4).join(' · ') : username;
+  const trimmedRoster = roster.length > 42 ? `${roster.slice(0, 41)}…` : roster;
   ctx.fillStyle = '#fef08a';
-  ctx.font = '800 28px system-ui, -apple-system, sans-serif';
-  ctx.fillText(`RUNNER: ${username.toUpperCase()}`, 0, 74);
+  ctx.font = '800 24px system-ui, -apple-system, sans-serif';
+  ctx.fillText(mode === 'multi' && players.length > 1 ? trimmedRoster : `RUNNER: ${username.toUpperCase()}`, 0, 53);
 
-  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.fillStyle = 'rgba(226,232,240,0.88)';
   ctx.font = '700 18px system-ui, -apple-system, sans-serif';
-  ctx.fillText('GET READY...', 0, 148);
+  ctx.fillText(`${dateLabel || new Date().toLocaleDateString()} · ${PUBLIC_APP_URL.replace(/^https?:\/\//, '')}`, 0, 128);
   ctx.restore();
 }
 
@@ -413,7 +442,9 @@ function drawOutroFrame(
 
   const cards = [
     { label: 'DISTANCE', val: `${stats.score.toLocaleString()} m`, color: '#38bdf8' },
-    { label: 'GOLD COINS', val: `+${stats.gold.toLocaleString()}`, color: '#fbbf24' },
+    stats.boxjumps
+      ? { label: 'BOX JUMPS', val: `${stats.boxjumps.toLocaleString()}`, color: '#34d399' }
+      : { label: 'GOLD COINS', val: `+${stats.gold.toLocaleString()}`, color: '#fbbf24' },
     { label: 'TC GEMS', val: `+${stats.blue.toLocaleString()}`, color: '#a78bfa' },
   ];
   const cardW = 240;
@@ -440,11 +471,15 @@ function drawOutroFrame(
   });
 
   ctx.fillStyle = '#fde047';
-  drawRoundedRect(ctx, w / 2 - 200, h * 0.74, 400, 62, 31);
+  drawRoundedRect(ctx, w / 2 - 260, h * 0.72, 520, 62, 31);
   ctx.fill();
   ctx.fillStyle = '#0f172a';
-  ctx.font = '900 26px system-ui, -apple-system, sans-serif';
-  ctx.fillText('PLAY BALL RUN NOW!', w / 2, h * 0.74 + 31);
+  ctx.font = '900 22px system-ui, -apple-system, sans-serif';
+  ctx.fillText('PLAY NOW · kokonh98-byte.github.io/BR/', w / 2, h * 0.72 + 31);
+
+  ctx.fillStyle = 'rgba(226,232,240,0.75)';
+  ctx.font = '700 15px system-ui, -apple-system, sans-serif';
+  ctx.fillText(stats.dateLabel || new Date().toLocaleDateString(), w / 2, h * 0.87);
 
   ctx.restore();
 }
@@ -509,16 +544,27 @@ export function startGameVideoRecorder(
   const uiScale = outW / 1280;
   const wm = makeWatermarkCanvas(opts.username);
 
+  const dateLabel = new Date().toLocaleDateString();
+  let playersList: string[] = [opts.username];
+  let liveHud: ReplayHudSnapshot = { score: 0, boxjumps: 0, gold: 0, blue: 0 };
+  const chapters: ReplayChapterMarker[] = [];
+  let roundBannerText = '';
+  let roundBannerUntil = 0;
+
   const drawScaledIntro = (p: number) => {
     ctx.save();
     ctx.scale(uiScale, uiScale);
-    drawIntroFrame(ctx, 1280, 720, p, opts.mode, opts.username);
+    drawIntroFrame(ctx, 1280, 720, p, opts.mode, opts.username, playersList, dateLabel);
     ctx.restore();
   };
   const drawScaledOutro = (p: number, s: ReplayEndStats) => {
     ctx.save();
     ctx.scale(uiScale, uiScale);
-    drawOutroFrame(ctx, 1280, 720, p, s);
+    drawOutroFrame(ctx, 1280, 720, p, {
+      ...s,
+      players: s.players || playersList,
+      dateLabel: s.dateLabel || dateLabel,
+    });
     ctx.restore();
   };
 
@@ -534,6 +580,8 @@ export function startGameVideoRecorder(
   let thumbnailDataUrl = '';
   let liveFramesDrawn = 0;
   let resolvedOnce = false;
+
+  const elapsedSec = () => Math.max(0, Number(((performance.now() - startedAt) / 1000).toFixed(1)));
 
   const resolveStop = (val: RecordedReplay | null) => {
     if (resolvedOnce) return;
@@ -555,6 +603,53 @@ export function startGameVideoRecorder(
 
   const INTRO_MS = 1200;
   const OUTRO_MS = 1800;
+
+  const paintLiveOverlays = (now: number) => {
+    // Persistent compact live HUD pill along top edge
+    const parts: string[] = [];
+    if (liveHud.round) parts.push(`R${liveHud.round}${liveHud.maxRounds ? `/${liveHud.maxRounds}` : ''}`);
+    parts.push(`${Math.floor(liveHud.score || 0)}m`);
+    if (liveHud.boxjumps !== undefined) parts.push(`Jumps ${Math.floor(liveHud.boxjumps)}`);
+    if (liveHud.gold) parts.push(`+${Math.floor(liveHud.gold)}c`);
+    if (liveHud.leaderName && opts.mode === 'multi') parts.push(`Lead: ${liveHud.leaderName}`);
+    const hudText = parts.join('  ·  ');
+    ctx.save();
+    ctx.font = '800 13px system-ui, -apple-system, sans-serif';
+    const textW = ctx.measureText(hudText).width;
+    const pillW = Math.min(outW - 28, Math.max(150, textW + 28));
+    const pillX = (outW - pillXOffset(pillW)) / 2;
+    ctx.fillStyle = 'rgba(10,16,32,0.72)';
+    ctx.strokeStyle = 'rgba(56,189,248,0.45)';
+    ctx.lineWidth = 1.5;
+    drawRoundedRect(ctx, pillX, 10, pillW, 26, 13);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(hudText, outW / 2, 23);
+
+    // Animated Round Marker Banner (e.g. ROUND 1, ROUND 2, ROUND 3)
+    if (roundBannerText && now < roundBannerUntil) {
+      const remain = roundBannerUntil - now;
+      const alpha = remain < 350 ? remain / 350 : 1;
+      ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+      ctx.fillStyle = 'rgba(15,23,42,0.88)';
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 3;
+      drawRoundedRect(ctx, outW / 2 - 150, outH * 0.16, 300, 56, 20);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fde047';
+      ctx.font = '900 26px system-ui, -apple-system, sans-serif';
+      ctx.fillText(roundBannerText, outW / 2, outH * 0.16 + 29);
+    }
+    ctx.restore();
+  };
+
+  function pillXOffset(w: number) {
+    return w;
+  }
 
   const paintCurrentStage = (now: number): boolean => {
     if (stage === 'intro') {
@@ -603,6 +698,7 @@ export function startGameVideoRecorder(
       } catch {
         // Ignore transient tainted canvas frame
       }
+      paintLiveOverlays(now);
       ctx.drawImage(wm, 14, outH - 44);
       liveFramesDrawn += 1;
       if (liveFramesDrawn === 6) {
@@ -744,6 +840,7 @@ export function startGameVideoRecorder(
                 durationSec,
                 thumbnailDataUrl: thumbnailDataUrl || captureThumbnail(comp),
                 stats: outroStats,
+                chapters: [...chapters],
               });
             } catch {
               resolveStop(null);
@@ -855,6 +952,7 @@ export function startGameVideoRecorder(
         durationSec,
         thumbnailDataUrl: thumbnailDataUrl || captureThumbnail(comp),
         stats: outroStats,
+        chapters: [...chapters],
       });
     };
 
@@ -919,13 +1017,43 @@ export function startGameVideoRecorder(
 
   return {
     isRecording: () => !stopped && !cancelled,
+    markRound: (round: number, maxRounds?: number) => {
+      if (stopped || cancelled) return;
+      const label = `ROUND ${round}${maxRounds ? ` / ${maxRounds}` : ''}`;
+      roundBannerText = label;
+      roundBannerUntil = performance.now() + 1900;
+      liveHud = { ...liveHud, round, maxRounds };
+      if (!chapters.some(c => c.kind === 'round' && c.label === label)) {
+        chapters.push({ label, timeSec: elapsedSec(), kind: 'round' });
+      }
+    },
+    markHighlight: (label: string, kind: ReplayChapterMarker['kind'] = 'highlight') => {
+      if (stopped || cancelled || chapters.length >= 18) return;
+      const t = elapsedSec();
+      const prev = chapters[chapters.length - 1];
+      if (prev && Math.abs(prev.timeSec - t) < 2.2 && prev.label === label) return;
+      chapters.push({ label: label.slice(0, 32), timeSec: t, kind });
+    },
+    updateHud: (hud: ReplayHudSnapshot) => {
+      if (stopped || cancelled) return;
+      liveHud = { ...liveHud, ...hud };
+    },
+    setPlayers: (names: string[]) => {
+      const clean = names.filter(Boolean).slice(0, 6);
+      if (clean.length > 0) playersList = clean;
+    },
     stop: (endStats: ReplayEndStats) =>
       new Promise<RecordedReplay | null>(resolve => {
         if (stopped || cancelled || resolvedOnce) {
           resolve(null);
           return;
         }
-        outroStats = endStats;
+        chapters.push({ label: 'Finish', timeSec: elapsedSec(), kind: 'finish' });
+        outroStats = {
+          ...endStats,
+          players: endStats.players || playersList,
+          dateLabel: endStats.dateLabel || dateLabel,
+        };
         outroStartedAt = performance.now();
         stage = 'outro';
         stopResolve = resolve;
@@ -954,3 +1082,169 @@ export function startGameVideoRecorder(
     },
   };
 }
+
+/**
+ * Exports a vertical 9:16 (720×1280) shareable clip ready for TikTok, Reels & Shorts
+ * with branded Ball Run intro header, centered gameplay, live stats overlay, and URL footer.
+ */
+export async function exportVerticalReplayClip(
+  replay: RecordedReplay,
+  onProgress?: (pct: number) => void,
+): Promise<{ blob: Blob; fileName: string; format: 'mp4' | 'webm' } | null> {
+  if (typeof window === 'undefined' || typeof MediaRecorder === 'undefined') return null;
+
+  const vw = 720;
+  const vh = 1280;
+  const canvas = document.createElement('canvas');
+  canvas.width = vw;
+  canvas.height = vh;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) return null;
+
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.crossOrigin = 'anonymous';
+  video.src = replay.url;
+
+  await new Promise<void>(resolve => {
+    const done = () => resolve();
+    video.onloadedmetadata = done;
+    video.onerror = done;
+    window.setTimeout(done, 4000);
+  });
+
+  const { mimeType, ext } = pickMediaRecorderMime();
+  const stream = canvas.captureStream(24);
+  let recorder: MediaRecorder;
+  try {
+    recorder = mimeType
+      ? new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 1_800_000 })
+      : new MediaRecorder(stream, { videoBitsPerSecond: 1_800_000 });
+  } catch {
+    stream.getTracks().forEach(t => t.stop());
+    return null;
+  }
+
+  const chunks: Blob[] = [];
+  recorder.ondataavailable = e => {
+    if (e.data && e.data.size > 0) chunks.push(e.data);
+  };
+
+  const drawVerticalBackdrop = (headline: string, sub: string) => {
+    const grad = ctx.createLinearGradient(0, 0, vw, vh);
+    grad.addColorStop(0, '#060a18');
+    grad.addColorStop(0.5, '#17153b');
+    grad.addColorStop(1, '#091a2e');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, vw, vh);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#fde047';
+    ctx.font = '900 54px system-ui, -apple-system, sans-serif';
+    ctx.fillText('BALL RUN', vw / 2, 130);
+
+    ctx.fillStyle = '#bae6fd';
+    ctx.font = '800 22px system-ui, -apple-system, sans-serif';
+    ctx.fillText(headline, vw / 2, 195);
+
+    ctx.fillStyle = 'rgba(226,232,240,0.88)';
+    ctx.font = '700 20px system-ui, -apple-system, sans-serif';
+    ctx.fillText(sub, vw / 2, 240);
+
+    // Bottom CTA footer
+    ctx.fillStyle = '#fde047';
+    drawRoundedRect(ctx, 70, vh - 175, vw - 140, 68, 34);
+    ctx.fill();
+    ctx.fillStyle = '#0f172a';
+    ctx.font = '900 24px system-ui, -apple-system, sans-serif';
+    ctx.fillText('PLAY FREE NOW!', vw / 2, vh - 141);
+
+    ctx.fillStyle = '#93c5fd';
+    ctx.font = '700 18px system-ui, -apple-system, sans-serif';
+    ctx.fillText(PUBLIC_APP_URL.replace(/^https?:\/\//, ''), vw / 2, vh - 78);
+  };
+
+  recorder.start(500);
+  const clipDuration = Math.min(28, Math.max(4, video.duration || replay.durationSec || 10));
+  const headline =
+    replay.stats.mode === 'multi'
+      ? replay.stats.won
+        ? 'MULTIPLAYER VICTORY!'
+        : `RANK #${replay.stats.rank || '-'} RACE`
+      : `${replay.stats.score.toLocaleString()}m RUN!`;
+  const sub = `${replay.stats.username}${replay.stats.boxjumps ? ` · ${replay.stats.boxjumps} Box Jumps` : ''}`;
+
+  try {
+    await video.play();
+  } catch {
+    // Fallback frame draw
+  }
+
+  const maxMs = clipDuration * 1000;
+  const started = performance.now();
+  await new Promise<void>(resolve => {
+    const draw = () => {
+      const elapsed = performance.now() - started;
+      const pct = Math.min(100, Math.round((elapsed / maxMs) * 100));
+      onProgress?.(pct);
+
+      drawVerticalBackdrop(headline, sub);
+
+      const srcW = video.videoWidth || 16;
+      const srcH = video.videoHeight || 9;
+      const aspect = srcW / srcH;
+      const targetW = vw - 24;
+      const targetH = Math.min(620, Math.round(targetW / aspect));
+      const boxY = Math.round((vh - targetH) / 2);
+
+      ctx.fillStyle = '#000';
+      drawRoundedRect(ctx, 8, boxY - 4, targetW + 8, targetH + 8, 20);
+      ctx.fill();
+      ctx.save();
+      drawRoundedRect(ctx, 12, boxY, targetW, targetH, 16);
+      ctx.clip();
+      try {
+        ctx.drawImage(video, 12, boxY, targetW, targetH);
+      } catch {
+        // Skip transient frame
+      }
+      ctx.restore();
+
+      if (elapsed >= maxMs || video.ended) {
+        resolve();
+        return;
+      }
+      window.setTimeout(draw, 42);
+    };
+    draw();
+  });
+
+  video.pause();
+  const blob = await new Promise<Blob | null>(resolve => {
+    recorder.onstop = () => {
+      stream.getTracks().forEach(t => t.stop());
+      if (!chunks.length) {
+        resolve(null);
+        return;
+      }
+      resolve(new Blob(chunks, { type: ext === 'mp4' ? 'video/mp4' : 'video/webm' }));
+    };
+    try {
+      if (recorder.state !== 'inactive') recorder.stop();
+      else resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+
+  if (!blob) return null;
+  const safeName = (replay.stats.username || 'player').replace(/[^a-z0-9_-]/gi, '_');
+  return {
+    blob,
+    format: ext,
+    fileName: `ball-run-vertical-${safeName}-${replay.stats.score}m.${ext}`,
+  };
+}
+

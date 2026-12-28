@@ -58,7 +58,8 @@ export type DailyQuestMetric =
   | 'boxjumps'
   | 'distance'
   | 'marketplaceMinutes'
-  | 'powerups';
+  | 'powerups'
+  | 'challenges';
 
 export interface DailyQuestItem {
   id: string;
@@ -349,6 +350,7 @@ export interface UserProfile {
   customColors?: CustomSkinColors;
   muted?: boolean;
   mutedUntil?: number;
+  frozenUntil?: number;
   gold: number;
   blue: number;
   best: number;
@@ -357,6 +359,7 @@ export interface UserProfile {
   gamesPlayed: number;
   roundsWon: number;
   roundsLost: number;
+  wagerWins?: number;
   boxjumps: number;
   totalDistance: number;
   totalEarnings: number;
@@ -710,10 +713,45 @@ export interface GlobalLeaderboardEntry {
   earnings: number;
   bestLevelTimeMs: number | null;
   bestDistance: number;
+  boxjumps?: number;
+  wagerWins?: number;
   crewTag?: string;
   crewColor?: string;
   equippedTitle?: string;
   victoryAnim?: string;
+}
+
+export type WagerChallengeTargetType = 'score' | 'boxjumps';
+export type WagerChallengeStatus =
+  | 'pending'
+  | 'accepted'
+  | 'won_by_opponent'
+  | 'won_by_creator'
+  | 'declined'
+  | 'cancelled'
+  | 'expired';
+
+export interface WagerChallenge {
+  id: string;
+  code: string;
+  creatorUsername: string;
+  creatorSkin: string;
+  creatorLevel?: number;
+  opponentUsername: string;
+  opponentSkin?: string;
+  targetType: WagerChallengeTargetType;
+  targetValue: number;
+  itemRef: TradeItemRef;
+  itemName: string;
+  itemRarity: string;
+  status: WagerChallengeStatus;
+  createdAt: number;
+  expiresAt: number;
+  acceptedAt?: number;
+  resolvedAt?: number;
+  opponentAchieved?: number;
+  winnerUsername?: string;
+  shareUrl?: string;
 }
 
 export interface WeeklyCycleInfo {

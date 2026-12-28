@@ -1316,10 +1316,12 @@ export function getSkinCardTheme(skinId: string): SkinCardTheme {
   }
 }
 
+export const PUBLIC_APP_URL = 'https://kokonh98-byte.github.io/BR/';
+
 export const DAILY_QUEST_POOL: Array<{
   id: string;
   title: string;
-  metric: 'mpWins' | 'runs' | 'coins' | 'trades' | 'customClears' | 'boxjumps' | 'distance' | 'marketplaceMinutes' | 'powerups';
+  metric: 'mpWins' | 'runs' | 'coins' | 'trades' | 'customClears' | 'boxjumps' | 'distance' | 'marketplaceMinutes' | 'powerups' | 'challenges';
   target: number;
   rewardGold: number;
   rewardBlue: number;
@@ -1329,9 +1331,10 @@ export const DAILY_QUEST_POOL: Array<{
   { id: 'dq_win_3', title: 'Win 3 Multiplayer Races', metric: 'mpWins', target: 3, rewardGold: 300, rewardBlue: 5, rewardXp: 180 },
   { id: 'dq_coins_150', title: 'Collect 150 Coins in Runs', metric: 'coins', target: 150, rewardGold: 200, rewardBlue: 3, rewardXp: 120 },
   { id: 'dq_powerups_5', title: 'Use 5 Power-Ups in Runs', metric: 'powerups', target: 5, rewardGold: 180, rewardBlue: 3, rewardXp: 110 },
+  { id: 'dq_runs_3', title: 'Play 3 Rounds (Solo or MP)', metric: 'runs', target: 3, rewardGold: 140, rewardBlue: 2, rewardXp: 85 },
+  { id: 'dq_challenge_1', title: 'Send 1 Player Challenge', metric: 'challenges', target: 1, rewardGold: 180, rewardBlue: 3, rewardXp: 100 },
   { id: 'dq_win_2', title: 'Win 2 Multiplayer Races', metric: 'mpWins', target: 2, rewardGold: 180, rewardBlue: 2, rewardXp: 100 },
   { id: 'dq_market_5m', title: 'Spend 5 minutes in Marketplace', metric: 'marketplaceMinutes', target: 5, rewardGold: 140, rewardBlue: 2, rewardXp: 80 },
-  { id: 'dq_runs_3', title: 'Complete 3 Classic or MP Runs', metric: 'runs', target: 3, rewardGold: 110, rewardBlue: 1, rewardXp: 70 },
   { id: 'dq_trade_1', title: 'Complete 1 Marketplace Deal', metric: 'trades', target: 1, rewardGold: 150, rewardBlue: 2, rewardXp: 85 },
   { id: 'dq_level_1', title: 'Finish 1 Community Custom Level', metric: 'customClears', target: 1, rewardGold: 140, rewardBlue: 2, rewardXp: 80 },
   { id: 'dq_box_15', title: 'Land 15 Boxjumps', metric: 'boxjumps', target: 15, rewardGold: 120, rewardBlue: 1, rewardXp: 70 },

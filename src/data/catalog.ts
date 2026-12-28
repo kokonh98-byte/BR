@@ -18,8 +18,17 @@ import type {
   UserProfile,
   WheelSegmentDef,
 } from '../types/game';
+const BASE_URL = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
 
-export const MYSTERY_PACK_IMAGE_URL = '/src/assets/images/mystery_pack_crate_1797186941492.jpg';
+function resolveAssetUrl(path: string): string {
+  if (!path || /^https?:\/\//i.test(path) || path.startsWith('data:')) return path;
+  if (path.startsWith('/src/')) return path;
+  return `${BASE_URL}${path.replace(/^\/+/, '')}`;
+}
+
+export const MYSTERY_PACK_IMAGE_URL = resolveAssetUrl(
+  '/src/assets/images/mystery_pack_crate_1797186941492.jpg',
+);
 
 export const SKINS: SkinDef[] = [
   {

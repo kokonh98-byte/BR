@@ -3611,6 +3611,7 @@ app.post('/api/admin/settings/update', requireAdmin, requireAdminPerm('tab_setti
   store.recordAdminAudit('settings.update', getAdminActor(req), 'Updated global server economy & access settings.');
   if (!(await commitAdminMutation(res))) return;
   broadcastWorldConfig();
+  io.emit('catalog:sync', store.getCatalogSync());
   for (const [rId, br] of roomBallRaces.entries()) {
     if (br.status !== 'racing') {
       br.multiplier = Math.max(1, Number(r.settings.ballRaceMultiplier) || 4);
@@ -3618,6 +3619,36 @@ app.post('/api/admin/settings/update', requireAdmin, requireAdminPerm('tab_setti
     }
   }
   res.json(r);
+});
+
+app.post('/api/admin/settings/loading-bg/upload', requireAdmin, requireAdminPerm('tab_settings'), async (req, res) => {
+  const dataUrl = String(req.body?.dataUrl || '');
+  const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i);
+  if (!match) {
+    res.status(400).json({ error: 'Please select a valid PNG, JPG, or WEBP image file.' });
+    return;
+  }
+  const buf = Buffer.from(match[2], 'base64');
+  if (buf.length > 6 * 1024 * 1024) {
+    res.status(400).json({ error: 'Image file must be under 6 MB.' });
+    return;
+  }
+  const rawExt = match[1].toLowerCase();
+  const ext = rawExt === 'webp' ? 'webp' : rawExt === 'png' ? 'png' : 'jpg';
+  const filename = `loading_bg_${Date.now()}_${crypto.randomBytes(4).toString('hex')}.${ext}`;
+  try {
+    await store.saveUploadFileAsync(filename, dataUrl);
+    const url = `/uploads/${filename}`;
+    const updated = store.updateSettings({ loadingBackgroundUrl: url });
+    store.recordAdminAudit('settings.loading_bg', getAdminActor(req), `Uploaded loading background ${filename}`, filename);
+    if (!(await commitAdminMutation(res))) return;
+    io.emit('catalog:sync', store.getCatalogSync());
+    res.json({ url, settings: updated.settings });
+  } catch (err) {
+    res.status(503).json({
+      error: err instanceof Error ? err.message : 'Failed to store loading background image.',
+    });
+  }
 });
 
 app.post('/api/admin/world/station-lock', requireAdmin, requireAdminPerm('tab_world'), async (req, res) => {

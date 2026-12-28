@@ -117,7 +117,7 @@ import {
   type WheelSegmentDef,
 } from '../types/game';
 import { OPEN_WORLD_STATION_LOCKS } from '../data/worldLayout';
-import { apiFetch, SERVER_BASE } from '../utils/api';
+import { apiFetch, resolveServerUrl, SERVER_BASE } from '../utils/api';
 import { getRarityMeta, normalizeRarity, RARITY_LIST } from '../utils/rarity';
 import { sound } from '../utils/sound';
 import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
@@ -302,6 +302,9 @@ interface ServerSettings {
   maintenanceMode: boolean;
   ballRaceMultiplier?: number;
   lockedStations?: Record<string, boolean>;
+  loadingBackgroundUrl?: string;
+  loadingBackgroundPreset?: string;
+  loadingBackgroundDim?: number;
 }
 
 const OUTFIT_CATEGORIES: OutfitCategory[] = ['head', 'eyes', 'mouth', 'neck', 'hands', 'shoes', 'wings'];
@@ -1540,6 +1543,31 @@ export function AdminPanel({
     });
     flash('Server settings saved!');
     loadAll(adminToken);
+  }
+
+  async function handleLoadingBgUpload(file: File | null | undefined) {
+    if (!file || !adminToken) return;
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      const res = await apiFetch<{ url: string; settings?: ServerSettings }>(
+        '/api/admin/settings/loading-bg/upload',
+        {
+          method: 'POST',
+          token: adminToken,
+          body: { dataUrl },
+        },
+      );
+      if (res?.url) {
+        setSettings(prev => ({
+          ...prev,
+          loadingBackgroundUrl: res.url,
+          ...(res.settings || {}),
+        }));
+        flash('Loading screen background uploaded & applied live!');
+      }
+    } catch (e) {
+      flash(e instanceof Error ? e.message : 'Failed to upload loading background');
+    }
   }
 
   async function exportDb() {
@@ -5893,6 +5921,153 @@ export function AdminPanel({
               >
                 Save All Server Settings
               </button>
+            </div>
+
+            {/* LOADING SCREEN BACKGROUND CUSTOMIZER */}
+            <div className="bg-white/15 backdrop-blur-sm border border-amber-400/45 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="font-display text-lg font-bold text-amber-300">
+                  Loading Screen Background
+                </h3>
+                <span className="text-[11px] font-bold text-emerald-300">Live Sync</span>
+              </div>
+
+              {/* Live Preview */}
+              {(() => {
+                const presetMap: Record<string, string> = {
+                  'sunset-track': 'linear-gradient(160deg, #1d1042 0%, #5b1b5e 38%, #c94b3a 74%, #f59e0b 100%)',
+                  'arcade-cosmic': 'linear-gradient(155deg, #0b1033 0%, #24195c 42%, #0d4b7a 78%, #0891b2 100%)',
+                  'emerald-arena': 'linear-gradient(160deg, #06211c 0%, #0b4a3e 42%, #0f766e 76%, #34d399 100%)',
+                  'golden-stadium': 'linear-gradient(155deg, #1c1308 0%, #4d2c0b 40%, #9a5812 78%, #fbbf24 100%)',
+                  'deep-space': 'radial-gradient(circle at 25% 25%, #1d4ed8 0%, #0f172a 48%, #050814 100%)',
+                };
+                const presetCss = presetMap[settings.loadingBackgroundPreset || 'sunset-track'] || presetMap['sunset-track'];
+                const dim = Math.max(0, Math.min(85, Number(settings.loadingBackgroundDim ?? 38))) / 100;
+                const imgUrl = settings.loadingBackgroundUrl ? resolveServerUrl(settings.loadingBackgroundUrl) : '';
+                return (
+                  <div
+                    className="relative h-32 w-full overflow-hidden rounded-xl border border-white/25 flex flex-col items-center justify-center"
+                    style={{ background: presetCss }}
+                  >
+                    {imgUrl && (
+                      <img
+                        src={imgUrl}
+                        alt="Loading preview"
+                        crossOrigin="anonymous"
+                        className="absolute inset-0 h-full w-full object-cover"
+                      />
+                    )}
+                    <div className="absolute inset-0" style={{ backgroundColor: `rgba(6,10,22,${dim})` }} />
+                    <div className="relative z-10 text-center">
+                      <div className="font-display text-lg font-black text-white drop-shadow">
+                        BALL <span className="text-amber-300">RUN</span>
+                      </div>
+                      <div className="mt-1.5 h-2 w-40 rounded-full bg-slate-950/75 border border-white/20 p-0.5 mx-auto">
+                        <div className="h-full w-2/3 rounded-full bg-gradient-to-r from-sky-400 to-amber-300" />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Upload or URL */}
+              <div className="space-y-2">
+                <label className="block text-xs text-white/80 font-bold">
+                  Custom Image URL (or upload below)
+                </label>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="text"
+                    placeholder="https://... or /uploads/loading_bg.png"
+                    value={settings.loadingBackgroundUrl || ''}
+                    onChange={e => setSettings({ ...settings, loadingBackgroundUrl: e.target.value })}
+                    className="flex-1 min-w-[180px] px-3 py-2 rounded-lg bg-slate-950/75 border border-white/20 text-xs text-white"
+                  />
+                  <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Upload Image</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      className="hidden"
+                      onChange={e => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        void handleLoadingBgUpload(f);
+                      }}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {/* Preset Theme Picker */}
+              <div>
+                <label className="block text-xs text-white/80 font-bold mb-1.5">
+                  Preset Theme (used when no custom image is set)
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    { id: 'sunset-track', label: 'Neon Sunset' },
+                    { id: 'arcade-cosmic', label: 'Arcade Cosmic' },
+                    { id: 'emerald-arena', label: 'Emerald Arena' },
+                    { id: 'golden-stadium', label: 'Golden Stadium' },
+                    { id: 'deep-space', label: 'Deep Space' },
+                  ].map(p => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setSettings({ ...settings, loadingBackgroundPreset: p.id })}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                        (settings.loadingBackgroundPreset || 'sunset-track') === p.id
+                          ? 'bg-amber-400 text-slate-950 border-white'
+                          : 'bg-slate-950/60 text-white/80 border-white/20 hover:bg-slate-900'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Dimmer Slider */}
+              <div>
+                <div className="flex items-center justify-between text-xs font-bold text-white/80 mb-1">
+                  <span>Background Dim Overlay</span>
+                  <span className="font-num text-amber-300">{settings.loadingBackgroundDim ?? 38}%</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={85}
+                  value={settings.loadingBackgroundDim ?? 38}
+                  onChange={e => setSettings({ ...settings, loadingBackgroundDim: Number(e.target.value) })}
+                  className="w-full accent-amber-400"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={saveSettings}
+                  className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-display font-bold text-xs cursor-pointer"
+                >
+                  Save Loading Background
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setSettings({
+                      ...settings,
+                      loadingBackgroundUrl: '',
+                      loadingBackgroundPreset: 'sunset-track',
+                      loadingBackgroundDim: 38,
+                    })
+                  }
+                  className="px-3 py-2 rounded-xl bg-slate-900/75 hover:bg-slate-800 border border-white/20 text-white text-xs font-bold cursor-pointer"
+                >
+                  Reset to Default
+                </button>
+              </div>
             </div>
 
             {/* SUPABASE CLOUD DATABASE & MIGRATION PANEL */}

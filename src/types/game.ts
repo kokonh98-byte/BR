@@ -617,6 +617,9 @@ export interface CatalogSyncPayload {
   mysteryPackPool?: MysteryPackPoolConfig;
   mysteryPacks?: MysteryPackDef[];
   avatarFrames?: CustomAvatarFrameDef[];
+  loadingBackgroundUrl?: string;
+  loadingBackgroundPreset?: string;
+  loadingBackgroundDim?: number;
 }
 
 export type AchievementBadgeTier = 'bronze' | 'silver' | 'gold' | 'diamond';

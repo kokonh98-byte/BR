@@ -870,6 +870,32 @@ export function applyCatalogState(payload?: Partial<CatalogSyncPayload> | null) 
     Array.isArray(payload.avatarFrames) && payload.avatarFrames.length > 0
       ? payload.avatarFrames
       : null;
+  if (
+    payload.loadingBackgroundUrl !== undefined ||
+    payload.loadingBackgroundPreset !== undefined ||
+    payload.loadingBackgroundDim !== undefined
+  ) {
+    const nextCfg: LoadingScreenConfig = {
+      url:
+        typeof payload.loadingBackgroundUrl === 'string'
+          ? payload.loadingBackgroundUrl
+          : runtimeLoadingScreenConfig.url,
+      preset:
+        typeof payload.loadingBackgroundPreset === 'string' && payload.loadingBackgroundPreset
+          ? payload.loadingBackgroundPreset
+          : runtimeLoadingScreenConfig.preset,
+      dim:
+        Number.isFinite(Number(payload.loadingBackgroundDim))
+          ? Math.max(0, Math.min(85, Math.round(Number(payload.loadingBackgroundDim))))
+          : runtimeLoadingScreenConfig.dim,
+    };
+    runtimeLoadingScreenConfig = nextCfg;
+    try {
+      localStorage.setItem(LOADING_BG_CACHE_KEY, JSON.stringify(nextCfg));
+    } catch {
+      // ignore storage errors
+    }
+  }
   catalogVersion += 1;
   for (const fn of catalogListeners) {
     try {
@@ -878,6 +904,66 @@ export function applyCatalogState(payload?: Partial<CatalogSyncPayload> | null) 
       // ignore listener errors
     }
   }
+}
+
+export interface LoadingScreenConfig {
+  url: string;
+  preset: string;
+  dim: number;
+}
+
+export const LOADING_BG_PRESETS: Array<{ id: string; label: string; css: string }> = [
+  {
+    id: 'sunset-track',
+    label: 'Neon Sunset Track',
+    css: 'linear-gradient(160deg, #1d1042 0%, #5b1b5e 38%, #c94b3a 74%, #f59e0b 100%)',
+  },
+  {
+    id: 'arcade-cosmic',
+    label: 'Arcade Cosmic',
+    css: 'linear-gradient(155deg, #0b1033 0%, #24195c 42%, #0d4b7a 78%, #0891b2 100%)',
+  },
+  {
+    id: 'emerald-arena',
+    label: 'Emerald Arena',
+    css: 'linear-gradient(160deg, #06211c 0%, #0b4a3e 42%, #0f766e 76%, #34d399 100%)',
+  },
+  {
+    id: 'golden-stadium',
+    label: 'Golden Stadium',
+    css: 'linear-gradient(155deg, #1c1308 0%, #4d2c0b 40%, #9a5812 78%, #fbbf24 100%)',
+  },
+  {
+    id: 'deep-space',
+    label: 'Deep Space',
+    css: 'radial-gradient(circle at 25% 25%, #1d4ed8 0%, #0f172a 48%, #050814 100%)',
+  },
+];
+
+const LOADING_BG_CACHE_KEY = 'ballrun_loading_bg_v1';
+
+function readCachedLoadingBg(): LoadingScreenConfig {
+  try {
+    const raw = localStorage.getItem(LOADING_BG_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<LoadingScreenConfig>;
+      return {
+        url: typeof parsed.url === 'string' ? parsed.url : '',
+        preset: typeof parsed.preset === 'string' && parsed.preset ? parsed.preset : 'sunset-track',
+        dim: Number.isFinite(Number(parsed.dim)) ? Math.max(0, Math.min(85, Math.round(Number(parsed.dim)))) : 38,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { url: '', preset: 'sunset-track', dim: 38 };
+}
+
+let runtimeLoadingScreenConfig: LoadingScreenConfig =
+  typeof window !== 'undefined' ? readCachedLoadingBg() : { url: '', preset: 'sunset-track', dim: 38 };
+
+export function getLoadingScreenConfig(): LoadingScreenConfig {
+  return runtimeLoadingScreenConfig;
 }
 
 export function getItemOffset(category: string, id: string): ItemOffsetConfig {

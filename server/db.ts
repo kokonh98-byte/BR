@@ -335,6 +335,9 @@ export interface ServerSettings {
   maintenanceMode: boolean;
   ballRaceMultiplier: number;
   lockedStations: Partial<Record<OpenWorldStationKey, boolean>>;
+  loadingBackgroundUrl?: string;
+  loadingBackgroundPreset?: string;
+  loadingBackgroundDim?: number;
 }
 
 export function normalizeClientIp(raw?: string | null): string {
@@ -756,6 +759,9 @@ const DEFAULT_SETTINGS: ServerSettings = {
   maintenanceMode: false,
   ballRaceMultiplier: 4,
   lockedStations: {},
+  loadingBackgroundUrl: '',
+  loadingBackgroundPreset: 'sunset-track',
+  loadingBackgroundDim: 38,
 };
 
 const DEFAULT_PREM_ITEMS: PremShopItem[] = [
@@ -7315,6 +7321,13 @@ export const store = {
         Array.isArray(db.customAvatarFrames) && db.customAvatarFrames.length > 0
           ? db.customAvatarFrames
           : DEFAULT_AVATAR_FRAMES,
+      loadingBackgroundUrl: typeof db.settings?.loadingBackgroundUrl === 'string' ? db.settings.loadingBackgroundUrl : '',
+      loadingBackgroundPreset: typeof db.settings?.loadingBackgroundPreset === 'string' && db.settings.loadingBackgroundPreset
+        ? db.settings.loadingBackgroundPreset
+        : 'sunset-track',
+      loadingBackgroundDim: Number.isFinite(Number(db.settings?.loadingBackgroundDim))
+        ? Math.max(0, Math.min(85, Math.round(Number(db.settings.loadingBackgroundDim))))
+        : 38,
     };
   },
 
@@ -7726,6 +7739,25 @@ export const store = {
         settings.lockedStations && typeof settings.lockedStations === 'object'
           ? { ...settings.lockedStations }
           : { ...prev.lockedStations },
+      loadingBackgroundUrl: (() => {
+        if (settings.loadingBackgroundUrl === undefined) return prev.loadingBackgroundUrl || '';
+        const raw = String(settings.loadingBackgroundUrl || '').trim().slice(0, 500);
+        if (!raw) return '';
+        if (raw.startsWith('/uploads/') || /^https?:\/\//i.test(raw)) return raw;
+        return prev.loadingBackgroundUrl || '';
+      })(),
+      loadingBackgroundPreset: (() => {
+        if (settings.loadingBackgroundPreset === undefined) return prev.loadingBackgroundPreset || 'sunset-track';
+        const allowed = ['sunset-track', 'arcade-cosmic', 'emerald-arena', 'golden-stadium', 'deep-space'];
+        const val = String(settings.loadingBackgroundPreset || '').trim();
+        return allowed.includes(val) ? val : 'sunset-track';
+      })(),
+      loadingBackgroundDim:
+        settings.loadingBackgroundDim !== undefined
+          ? Math.max(0, Math.min(85, Math.round(Number(settings.loadingBackgroundDim) || 0)))
+          : Number.isFinite(Number(prev.loadingBackgroundDim))
+            ? Number(prev.loadingBackgroundDim)
+            : 38,
     };
     save();
     return { success: true, settings: this.getSettings() };

@@ -1,3 +1,4 @@
+import { resolveServerUrl } from '../utils/api';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
@@ -854,7 +855,8 @@ export function MarketplaceView({
                   const isMe = tr.username === user.username;
                   const skinDef = getSkinDef(tr.skin);
                   const skinTheme = getSkinCardTheme(tr.skin);
-                  const marketBanner = skinDef?.marketImageUrl;
+                  const rawUrl = skin.marketImageUrl || skin.shopImageUrl || skin.imageUrl;
+                  const imgSrc = rawUrl ? resolveServerUrl(rawUrl) : undefined;
                   const isBusy = busyTraderSet.has(tr.username.toLowerCase());
                   return (
                     <div

@@ -64,10 +64,13 @@ export function ItemVisualTile({
   const ringCls = selected ? 'ring-2 ring-white scale-105' : '';
   const frameCls = `${meta.borderClass} ${meta.bgClass} ${meta.glowClass} ${meta.shineClass} ${ringCls}`;
 
+
+  
   const renderArtwork = () => {
         if (item.kind === 'pack') {
-      const pack = getMysteryPackDef(item.id);
-      const rawPackUrl = pack.imageUrl || MYSTERY_PACK_IMAGE_URL;
+      const rawSrc = pack.imageUrl || MYSTERY_PACK_IMAGE_URL;
+const src = rawSrc ? resolveServerUrl(rawSrc) : undefined;
+
       return (
         <img
           src={rawPackUrl ? resolveServerUrl(rawPackUrl) : undefined}

@@ -856,15 +856,17 @@ export function MarketplaceView({
 
       
                 filteredTraders.map(tr => {
+  
                   const isMe = tr.username === user.username;
                   const skinDef = getSkinDef(tr.skin);
                   const skinTheme = getSkinCardTheme(tr.skin);
                   
-                  const rawUrl = skinDef?.marketImageUrl || skinDef?.shopImageUrl || skinDef?.imageUrl;
-                  const imgSrc = rawUrl ? resolveServerUrl(rawUrl) : undefined;
-                  const marketBanner = skinDef?.marketImageUrl;
-                  
-                  const isBusy = busyTraderSet.has(tr.username.toLowerCase());
+                  const rawBannerUrl = skinDef?.marketImageUrl;
+                  const marketBanner = rawBannerUrl ? resolveServerUrl(rawBannerUrl) : undefined;
+                  const rawThumbUrl = skinDef?.marketImageUrl || skinDef?.shopImageUrl || skinDef?.imageUrl;
+                  const imgSrc = rawThumbUrl ? resolveServerUrl(rawThumbUrl) : undefined;
+                   const isBusy = busyTraderSet.has(tr.username.toLowerCase());
+
                   return (
                     <div
                       key={tr.socketId}

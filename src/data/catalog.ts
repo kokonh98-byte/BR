@@ -18,7 +18,7 @@ import type {
   UserProfile,
   WheelSegmentDef,
 } from '../types/game';
-const BASE_URL = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
+const BASE_URL = (import.meta.env?.BASE_URL || '/').replace(/\/?$/, '/');
 
 function resolveAssetUrl(path: string): string {
   if (!path || /^https?:\/\//i.test(path) || path.startsWith('data:')) return path;

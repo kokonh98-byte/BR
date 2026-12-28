@@ -855,8 +855,10 @@ export function MarketplaceView({
                   const isMe = tr.username === user.username;
                   const skinDef = getSkinDef(tr.skin);
                   const skinTheme = getSkinCardTheme(tr.skin);
-                  const rawUrl = skin.marketImageUrl || skin.shopImageUrl || skin.imageUrl;
+                  
+                  const rawUrl = skinDef?.marketImageUrl || skinDef?.shopImageUrl || skinDef?.imageUrl;
                   const imgSrc = rawUrl ? resolveServerUrl(rawUrl) : undefined;
+                  
                   const isBusy = busyTraderSet.has(tr.username.toLowerCase());
                   return (
                     <div

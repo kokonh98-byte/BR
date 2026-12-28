@@ -541,10 +541,12 @@ export function InventoryScreen({
                           className="relative flex items-center gap-1.5 px-2 py-1 rounded-xl bg-slate-900 border"
                         >
                           <img
-                            src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+                            src={resolveServerUrl(pack.imageUrl || MYSTERY_PACK_IMAGE_URL)}
                             alt={pack.name}
+                            referrerPolicy="no-referrer"
                             className="w-6 h-6 rounded object-cover"
                           />
+
                           <span className="text-[11px] font-bold text-white truncate max-w-[110px]">{pack.name}</span>
                           <span className="font-num text-[11px] font-extrabold text-amber-300">×{qty}</span>
                         </div>

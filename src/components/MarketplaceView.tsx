@@ -851,6 +851,10 @@ export function MarketplaceView({
                   No traders match &ldquo;{traderSearch}&rdquo;
                 </div>
               ) : (
+
+
+
+      
                 filteredTraders.map(tr => {
                   const isMe = tr.username === user.username;
                   const skinDef = getSkinDef(tr.skin);
@@ -858,6 +862,7 @@ export function MarketplaceView({
                   
                   const rawUrl = skinDef?.marketImageUrl || skinDef?.shopImageUrl || skinDef?.imageUrl;
                   const imgSrc = rawUrl ? resolveServerUrl(rawUrl) : undefined;
+                  const marketBanner = skinDef?.marketImageUrl;
                   
                   const isBusy = busyTraderSet.has(tr.username.toLowerCase());
                   return (

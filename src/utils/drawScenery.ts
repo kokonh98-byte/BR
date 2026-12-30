@@ -1,16 +1,8 @@
 import { getBgDef } from '../data/catalog';
-
-const bgImageCache = new Map<string, HTMLImageElement>();
+import { getCachedImageSync } from './assetCache';
 
 function getCachedBgImage(url: string): HTMLImageElement | null {
-  if (typeof window === 'undefined' || !url) return null;
-  let img = bgImageCache.get(url);
-  if (!img) {
-    img = new Image();
-    img.src = url;
-    bgImageCache.set(url, img);
-  }
-  return img.complete && img.naturalWidth > 0 ? img : null;
+  return getCachedImageSync(url);
 }
 
 export function drawScenery(

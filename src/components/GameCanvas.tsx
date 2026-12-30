@@ -224,6 +224,8 @@ export function GameCanvas({
   const hudPrevRef = useRef({ score: 0, gold: 0, blue: 0, scoreMilestone: 0 });
   const hudFloaterSeqRef = useRef(1);
   const [liveRivals, setLiveRivals] = useState<Array<{ id: string; username: string; score: number; alive: boolean }>>([]);
+  const liveRivalsRef = useRef(liveRivals);
+  liveRivalsRef.current = liveRivals;
   const [rankDeltas, setRankDeltas] = useState<Record<string, { dir: 'up' | 'down'; diff: number; seq: number }>>({});
   const prevRankMapRef = useRef<Record<string, number>>({});
   const rankDeltaSeqRef = useRef(1);
@@ -353,8 +355,9 @@ export function GameCanvas({
   useEffect(() => {
     const rec = recorderRef.current;
     if (!rec || !rec.isRecording()) return;
-    const leader = liveRivals.length > 0
-      ? [...liveRivals].sort((a, b) => b.score - a.score)[0]
+    const rivals = liveRivalsRef.current;
+    const leader = rivals.length > 0
+      ? [...rivals].sort((a, b) => b.score - a.score)[0]
       : null;
     rec.updateHud?.({
       score: hud.score,
@@ -368,7 +371,7 @@ export function GameCanvas({
     if (hud.boxjumps > 0 && hud.boxjumps % 5 === 0) {
       rec.markHighlight?.(`${hud.boxjumps} Box Jumps!`, 'highlight');
     }
-  }, [hud.score, hud.boxjumps, hud.gold, hud.blue, mode, currentRound, maxRounds, liveRivals]);
+  }, [hud.score, hud.boxjumps, hud.gold, hud.blue, mode, currentRound, maxRounds]);
 
   const startAutoRecording = useCallback(() => {
     if (!autoRecordEnabledRef.current || autoRecordDisabledByUserRef.current) return;
@@ -1775,7 +1778,7 @@ export function GameCanvas({
       const dt = g.lastFrameMs ? Math.min(2.0, Math.max(0.4, (now - g.lastFrameMs) / 16.6667)) : 1;
       g.lastFrameMs = now;
 
-      const dpr = window.devicePixelRatio || 1;
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       const w = cv.clientWidth || window.innerWidth;
       const h = cv.clientHeight || window.innerHeight;
       if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {

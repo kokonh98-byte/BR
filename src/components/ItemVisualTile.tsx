@@ -75,6 +75,8 @@ const src = rawSrc ? resolveServerUrl(rawSrc) : undefined;
         <img
           src={rawPackUrl ? resolveServerUrl(rawPackUrl) : undefined}
           alt={item.name || pack.name || 'Mystery Pack'}
+          crossOrigin="anonymous"
+          decoding="async"
           referrerPolicy="no-referrer"
           className="w-full h-full object-cover pointer-events-none"
         />
@@ -101,6 +103,8 @@ const src = rawSrc ? resolveServerUrl(rawSrc) : undefined;
             <img
               src={resolveServerUrl(bg.imageUrl)}
               alt={bg.name}
+              crossOrigin="anonymous"
+              decoding="async"
               referrerPolicy="no-referrer"
               className="absolute inset-0 w-full h-full object-cover pointer-events-none"
             />
@@ -119,6 +123,8 @@ const src = rawSrc ? resolveServerUrl(rawSrc) : undefined;
           <img
             src={resolveServerUrl(dog.imageUrl)}
             alt={dog.name}
+            crossOrigin="anonymous"
+            decoding="async"
             referrerPolicy="no-referrer"
             style={{ width: thumbSize, height: thumbSize }}
             className="object-contain rounded pointer-events-none"

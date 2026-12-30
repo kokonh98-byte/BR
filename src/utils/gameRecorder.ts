@@ -604,8 +604,11 @@ export function startGameVideoRecorder(
   const INTRO_MS = 1200;
   const OUTRO_MS = 1800;
 
+  let hudCacheCanvas: HTMLCanvasElement | null = null;
+  let lastHudText = '';
+
   const paintLiveOverlays = (now: number) => {
-    // Persistent compact live HUD pill along top edge
+    // Persistent compact live HUD pill along top edge (cached offscreen so we skip measureText/roundRect per frame)
     const parts: string[] = [];
     if (liveHud.round) parts.push(`R${liveHud.round}${liveHud.maxRounds ? `/${liveHud.maxRounds}` : ''}`);
     parts.push(`${Math.floor(liveHud.score || 0)}m`);
@@ -613,26 +616,44 @@ export function startGameVideoRecorder(
     if (liveHud.gold) parts.push(`+${Math.floor(liveHud.gold)}c`);
     if (liveHud.leaderName && opts.mode === 'multi') parts.push(`Lead: ${liveHud.leaderName}`);
     const hudText = parts.join('  ·  ');
-    ctx.save();
-    ctx.font = '800 13px system-ui, -apple-system, sans-serif';
-    const textW = ctx.measureText(hudText).width;
-    const pillW = Math.min(outW - 28, Math.max(150, textW + 28));
-    const pillX = (outW - pillXOffset(pillW)) / 2;
-    ctx.fillStyle = 'rgba(10,16,32,0.72)';
-    ctx.strokeStyle = 'rgba(56,189,248,0.45)';
-    ctx.lineWidth = 1.5;
-    drawRoundedRect(ctx, pillX, 10, pillW, 26, 13);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = '#f8fafc';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(hudText, outW / 2, 23);
+
+    if (hudText !== lastHudText || !hudCacheCanvas) {
+      lastHudText = hudText;
+      if (!hudCacheCanvas) {
+        hudCacheCanvas = document.createElement('canvas');
+      }
+      const hctx = hudCacheCanvas.getContext('2d');
+      if (hctx) {
+        hctx.font = '800 13px system-ui, -apple-system, sans-serif';
+        const textW = hctx.measureText(hudText).width;
+        const pillW = Math.ceil(Math.min(outW - 28, Math.max(150, textW + 28)));
+        const pillH = 26;
+        hudCacheCanvas.width = pillW + 4;
+        hudCacheCanvas.height = pillH + 4;
+        hctx.clearRect(0, 0, hudCacheCanvas.width, hudCacheCanvas.height);
+        hctx.fillStyle = 'rgba(10,16,32,0.72)';
+        hctx.strokeStyle = 'rgba(56,189,248,0.45)';
+        hctx.lineWidth = 1.5;
+        drawRoundedRect(hctx, 2, 2, pillW, pillH, 13);
+        hctx.fill();
+        hctx.stroke();
+        hctx.font = '800 13px system-ui, -apple-system, sans-serif';
+        hctx.fillStyle = '#f8fafc';
+        hctx.textAlign = 'center';
+        hctx.textBaseline = 'middle';
+        hctx.fillText(hudText, hudCacheCanvas.width / 2, hudCacheCanvas.height / 2 + 0.5);
+      }
+    }
+
+    if (hudCacheCanvas) {
+      ctx.drawImage(hudCacheCanvas, Math.round((outW - hudCacheCanvas.width) / 2), 8);
+    }
 
     // Animated Round Marker Banner (e.g. ROUND 1, ROUND 2, ROUND 3)
     if (roundBannerText && now < roundBannerUntil) {
       const remain = roundBannerUntil - now;
       const alpha = remain < 350 ? remain / 350 : 1;
+      ctx.save();
       ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
       ctx.fillStyle = 'rgba(15,23,42,0.88)';
       ctx.strokeStyle = '#fde047';
@@ -641,15 +662,13 @@ export function startGameVideoRecorder(
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = '#fde047';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
       ctx.font = '900 26px system-ui, -apple-system, sans-serif';
       ctx.fillText(roundBannerText, outW / 2, outH * 0.16 + 29);
+      ctx.restore();
     }
-    ctx.restore();
   };
-
-  function pillXOffset(w: number) {
-    return w;
-  }
 
   const paintCurrentStage = (now: number): boolean => {
     if (stage === 'intro') {

@@ -2,16 +2,42 @@ import { resolveServerUrl } from './api';
 
 const imageCache = new Map<string, HTMLImageElement>();
 const inflightImages = new Map<string, Promise<HTMLImageElement | null>>();
+const failedUrls = new Set<string>();
+
+/**
+ * Single shared CORS-safe image lookup used by drawCharacter, drawScenery,
+ * PreloaderScreen, and UI canvases so every asset is fetched & decoded ONCE.
+ */
+export function getCachedImageSync(rawUrl: string): HTMLImageElement | null {
+  if (typeof window === 'undefined' || !rawUrl) return null;
+  const url = resolveServerUrl(rawUrl);
+  if (!url) return null;
+
+  let img = imageCache.get(url);
+  if (!img) {
+    if (failedUrls.has(url)) return null;
+    img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+    img.onerror = () => {
+      failedUrls.add(url);
+    };
+    img.src = url;
+    imageCache.set(url, img);
+  }
+  return img.complete && img.naturalWidth > 0 ? img : null;
+}
 
 export function getCachedImage(rawUrl: string): HTMLImageElement | null {
   const url = resolveServerUrl(rawUrl);
-  return imageCache.get(url) || null;
+  const img = imageCache.get(url);
+  return img && img.complete && img.naturalWidth > 0 ? img : null;
 }
 
 export function preloadImage(rawUrl: string, timeoutMs = 4500): Promise<HTMLImageElement | null> {
   if (!rawUrl || typeof Image === 'undefined') return Promise.resolve(null);
   const url = resolveServerUrl(rawUrl);
-  if (!url) return Promise.resolve(null);
+  if (!url || failedUrls.has(url)) return Promise.resolve(null);
 
   const cached = imageCache.get(url);
   if (cached && cached.complete && cached.naturalWidth > 0) {
@@ -21,9 +47,12 @@ export function preloadImage(rawUrl: string, timeoutMs = 4500): Promise<HTMLImag
   if (existing) return existing;
 
   const p = new Promise<HTMLImageElement | null>(resolve => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.decoding = 'async';
+    const img = cached || new Image();
+    if (!cached) {
+      img.crossOrigin = 'anonymous';
+      img.decoding = 'async';
+      imageCache.set(url, img);
+    }
 
     let settled = false;
     const finish = (val: HTMLImageElement | null) => {
@@ -35,12 +64,31 @@ export function preloadImage(rawUrl: string, timeoutMs = 4500): Promise<HTMLImag
     };
 
     const timer = window.setTimeout(() => finish(null), timeoutMs);
-    img.onload = () => {
-      imageCache.set(url, img);
-      finish(img);
+
+    const onLoad = () => {
+      // Pre-decode off the main thread so frame 1 drawing causes zero stutter
+      if (typeof img.decode === 'function') {
+        img.decode().catch(() => undefined).finally(() => finish(img));
+      } else {
+        finish(img);
+      }
     };
-    img.onerror = () => finish(null);
-    img.src = url;
+    const onError = () => {
+      failedUrls.add(url);
+      finish(null);
+    };
+
+    if (img.complete) {
+      if (img.naturalWidth > 0) onLoad();
+      else onError();
+      return;
+    }
+
+    img.addEventListener('load', onLoad, { once: true });
+    img.addEventListener('error', onError, { once: true });
+    if (!cached) {
+      img.src = url;
+    }
   });
 
   inflightImages.set(url, p);
@@ -57,14 +105,14 @@ export interface AssetPreloadProgress {
 export async function preloadImagesBatched(
   rawUrls: string[],
   onProgress?: (p: AssetPreloadProgress) => void,
-  concurrency = 6,
+  concurrency = 10,
 ): Promise<number> {
   const unique: string[] = [];
   const seen = new Set<string>();
   for (const raw of rawUrls) {
     if (!raw || typeof raw !== 'string') continue;
     const resolved = resolveServerUrl(raw);
-    if (!resolved || seen.has(resolved)) continue;
+    if (!resolved || seen.has(resolved) || failedUrls.has(resolved)) continue;
     seen.add(resolved);
     unique.push(resolved);
   }
@@ -83,7 +131,7 @@ export async function preloadImagesBatched(
     while (idx < total) {
       const currentIdx = idx++;
       const url = unique[currentIdx];
-      const img = await preloadImage(url, 3800);
+      const img = await preloadImage(url, 4000);
       loaded += 1;
       if (img) success += 1;
       onProgress?.({

@@ -52,10 +52,17 @@ export function CharacterPreview({
 
     let raf = 0;
     let tick = 0;
+    let lastDrawMs = 0;
 
-    const render = () => {
-      tick += 1;
-      const dpr = window.devicePixelRatio || 1;
+    const render = (now: number) => {
+      if (animated && lastDrawMs > 0 && now - lastDrawMs < 32) {
+        raf = requestAnimationFrame(render);
+        return;
+      }
+      const deltaTicks = lastDrawMs > 0 ? Math.min(3, (now - lastDrawMs) / 16.6667) : 1;
+      lastDrawMs = now;
+      tick += deltaTicks;
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       const targetW = Math.round(width * dpr);
       const targetH = Math.round(height * dpr);
       if (cv.width !== targetW || cv.height !== targetH) {
@@ -82,7 +89,7 @@ export function CharacterPreview({
       }
     };
 
-    render();
+    render(performance.now());
     return () => {
       if (raf) cancelAnimationFrame(raf);
     };
@@ -124,7 +131,7 @@ export function ItemThumb({ category, itemId, size = 38 }: ItemThumbProps) {
     if (!cv) return;
     const ctx = cv.getContext('2d');
     if (!ctx) return;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     cv.width = size * dpr;
     cv.height = size * dpr;
     ctx.save();
@@ -139,6 +146,7 @@ export function ItemThumb({ category, itemId, size = 38 }: ItemThumbProps) {
         src={resolveServerUrl(imgUrl)}
         alt={def?.name || itemId}
         crossOrigin="anonymous"
+        decoding="async"
         referrerPolicy="no-referrer"
         style={{ width: size, height: size }}
         className="object-contain rounded pointer-events-none"
@@ -170,6 +178,7 @@ export function SkinThumb({ skinId, size = 48 }: SkinThumbProps) {
         src={resolveServerUrl(thumbUrl)}
         alt={skin.name}
         crossOrigin="anonymous"
+        decoding="async"
         referrerPolicy="no-referrer"
         style={{ width: size, height: size }}
         className="rounded-lg object-cover pointer-events-none"

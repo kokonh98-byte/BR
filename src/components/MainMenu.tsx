@@ -82,6 +82,8 @@ export function MainMenu({
   onToggleTheme,
 }: MainMenuProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const userRef = useRef(user);
+  userRef.current = user;
   const [musicOn, setMusicOn] = useState(sound.musicEnabled);
   const [sfxOn, setSfxOn] = useState(sound.sfxEnabled);
   const [masterMuted, setMasterMuted] = useState(sound.masterMuted);
@@ -164,7 +166,8 @@ export function MainMenu({
 
     const render = () => {
       tick += 1;
-      const dpr = window.devicePixelRatio || 1;
+      const u = userRef.current;
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       const w = cv.clientWidth || window.innerWidth;
       const h = cv.clientHeight || window.innerHeight;
       if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
@@ -174,21 +177,21 @@ export function MainMenu({
 
       ctx.save();
       ctx.scale(dpr, dpr);
-      drawScenery(ctx, w, h, user.bg, tick * 0.65, 'menu');
+      drawScenery(ctx, w, h, u.bg, tick * 0.65, 'menu');
 
       const trackGroundY = Math.round(h * 0.9);
       const hopY = hopRef.current > 0 ? Math.sin((hopRef.current / 22) * Math.PI) * -46 : 0;
       if (hopRef.current > 0) hopRef.current -= 1;
 
       drawRunnerCharacter(ctx, w * 0.5, trackGroundY + hopY, {
-        skinId: user.skin,
-        equipped: user.equipped,
-        dogId: user.dog.equipped,
+        skinId: u.skin,
+        equipped: u.equipped,
+        dogId: u.dog.equipped,
         scale: Math.min(2.1, Math.max(1.2, h / 410)),
         animTime: tick,
         running: false,
         jumping: hopRef.current > 0,
-        customColors: user.customColors,
+        customColors: u.customColors,
       });
 
       ctx.restore();
@@ -197,7 +200,7 @@ export function MainMenu({
 
     render();
     return () => cancelAnimationFrame(raf);
-  }, [user]);
+  }, []);
 
   const todayKey = new Date().toISOString().slice(0, 10);
   const streakReady = user.lastStreakClaimDate !== todayKey;
@@ -253,10 +256,10 @@ export function MainMenu({
           {/* DAILY LOGIN STREAK BADGE */}
           <button
             onClick={() => { sound.tab(); onOpenModal('streak'); }}
-            className={`arcade-btn flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full border shadow-lg backdrop-blur-md cursor-pointer ${
+            className={`arcade-btn flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full border shadow-lg cursor-pointer ${
               streakReady
                 ? 'bg-gradient-to-b from-amber-300 to-orange-500 border-amber-200/70 text-slate-950 animate-pulse'
-                : 'bg-slate-950/70 border-white/20 text-amber-300'
+                : 'bg-slate-950/88 border-white/20 text-amber-300'
             }`}
           >
             <Flame className="w-3.5 h-3.5 sm:w-4 sm:h-4 fill-orange-500 text-orange-500" />
@@ -277,10 +280,10 @@ export function MainMenu({
               <button
                 onClick={() => { sound.tab(); onOpenModal('luckySpin'); }}
                 title="Daily Lucky Spin Wheel (Gold, Mystery Packs & Rare Skins)"
-                className={`arcade-btn flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full border shadow-lg backdrop-blur-md cursor-pointer ${
+                className={`arcade-btn flex items-center gap-1.5 px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-full border shadow-lg cursor-pointer ${
                   spinReady
                     ? 'bg-gradient-to-r from-fuchsia-500 via-pink-500 to-amber-400 border-amber-200/80 text-white animate-pulse'
-                    : 'bg-slate-950/70 border-white/20 text-fuchsia-300'
+                    : 'bg-slate-950/88 border-white/20 text-fuchsia-300'
                 }`}
               >
                 <span className="text-sm leading-none">🎡</span>
@@ -294,7 +297,7 @@ export function MainMenu({
           {/* TC (Trade Coins) */}
           <div
             title="TC (Trade Coins)"
-            className="relative flex items-center gap-1.5 bg-slate-950/75 backdrop-blur-md border border-sky-400/35 rounded-full pl-2 pr-1 py-0.5 sm:py-1 shadow-lg"
+            className="relative flex items-center gap-1.5 bg-slate-950/88 border border-sky-400/35 rounded-full pl-2 pr-1 py-0.5 sm:py-1 shadow-lg"
           >
             <span className="w-4 h-4 sm:w-5 sm:h-5 rounded-full bg-gradient-to-b from-sky-300 to-blue-600 border border-white/80 shadow-inner" />
             <span className="text-[10px] font-display font-extrabold text-sky-300 hidden sm:inline">TC</span>
@@ -325,7 +328,7 @@ export function MainMenu({
           {/* Gold Coins */}
           <div
             title="Gold Coins"
-            className="relative flex items-center gap-1.5 bg-slate-950/75 backdrop-blur-md border border-amber-400/35 rounded-full pl-2 pr-1 py-0.5 sm:py-1 shadow-lg"
+            className="relative flex items-center gap-1.5 bg-slate-950/88 border border-amber-400/35 rounded-full pl-2 pr-1 py-0.5 sm:py-1 shadow-lg"
           >
             <span className="w-4 h-4 sm:w-5 sm:h-5 rounded-full bg-gradient-to-b from-yellow-300 to-amber-500 border border-yellow-100 shadow-inner" />
             <span key={menuHudPop.gold} className={`font-num text-xs sm:text-sm font-bold text-white px-0.5 sm:px-1 inline-block ${menuHudPop.gold ? 'animate-hud-pop' : ''}`}>
@@ -353,7 +356,7 @@ export function MainMenu({
           {/* Quick-access Master Volume Slider & Mute Toggle */}
           <div
             title="Master Volume"
-            className="hidden sm:flex items-center gap-1.5 bg-slate-950/75 backdrop-blur-md border border-white/20 rounded-xl px-2 py-1 h-8 sm:h-10 shadow-lg"
+            className="hidden sm:flex items-center gap-1.5 bg-slate-950/88 border border-white/20 rounded-xl px-2 py-1 h-8 sm:h-10 shadow-lg"
           >
             <button
               type="button"
@@ -393,7 +396,7 @@ export function MainMenu({
             <button
               onClick={() => { sound.click(); onToggleTheme(); }}
               title={uiTheme === 'normal' ? 'Switch to Dark Mode' : 'Switch to Normal (Light) Mode'}
-              className="arcade-btn w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-slate-950/70 backdrop-blur-md border border-white/20 text-amber-300 flex items-center justify-center shadow-lg cursor-pointer"
+              className="arcade-btn w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-slate-950/88 border border-white/20 text-amber-300 flex items-center justify-center shadow-lg cursor-pointer"
             >
               {uiTheme === 'normal' ? <Moon className="w-4 h-4 sm:w-5 sm:h-5" /> : <Sun className="w-4 h-4 sm:w-5 sm:h-5" />}
             </button>
@@ -402,7 +405,7 @@ export function MainMenu({
           <button
             onClick={() => { sound.click(); onOpenModal('settings'); }}
             title="Settings"
-            className="arcade-btn w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-slate-950/70 backdrop-blur-md border border-white/20 text-white flex items-center justify-center shadow-lg cursor-pointer"
+            className="arcade-btn w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-slate-950/88 border border-white/20 text-white flex items-center justify-center shadow-lg cursor-pointer"
           >
             <Settings className="w-4 h-4 sm:w-5 sm:h-5" />
           </button>
@@ -462,7 +465,7 @@ export function MainMenu({
 
           {/* Dynamic Skin-Themed Player Profile Card */}
           <div
-            className={`relative mt-0.5 rounded-2xl backdrop-blur-md border p-3 [@media(max-height:500px)]:p-2.5 shadow-2xl transition-all overflow-hidden ${
+            className={`relative mt-0.5 rounded-2xl border p-3 [@media(max-height:500px)]:p-2.5 shadow-2xl transition-all overflow-hidden ${
               menuBannerUrl ? 'border-white/25 text-white' : `${theme.cardClass} ${theme.textPrimary}`
             }`}
           >
@@ -664,7 +667,7 @@ export function MainMenu({
           <div className="grid grid-cols-2 gap-2">
             <button
               onClick={() => { sound.click(); onOpenModal('achievements'); }}
-              className="arcade-btn w-full py-2 [@media(max-height:500px)]:py-1 px-2.5 rounded-2xl bg-slate-950/75 backdrop-blur-md border border-white/15 text-white shadow-lg flex flex-col items-center cursor-pointer"
+              className="arcade-btn w-full py-2 [@media(max-height:500px)]:py-1 px-2.5 rounded-2xl bg-slate-950/88 border border-white/15 text-white shadow-lg flex flex-col items-center cursor-pointer"
             >
               <div className="flex items-center gap-1 font-display text-xs sm:text-sm font-bold">
                 <Award className="w-4 h-4 text-amber-400" />
@@ -677,7 +680,7 @@ export function MainMenu({
 
             <button
               onClick={() => { sound.click(); onOpenModal('crews'); }}
-              className="arcade-btn w-full py-2 [@media(max-height:500px)]:py-1 px-2.5 rounded-2xl bg-slate-950/75 backdrop-blur-md border border-cyan-400/35 text-white shadow-lg flex flex-col items-center cursor-pointer"
+              className="arcade-btn w-full py-2 [@media(max-height:500px)]:py-1 px-2.5 rounded-2xl bg-slate-950/88 border border-cyan-400/35 text-white shadow-lg flex flex-col items-center cursor-pointer"
             >
               <div className="flex items-center gap-1 font-display text-xs sm:text-sm font-bold">
                 <Shield className="w-4 h-4 text-cyan-400" />
@@ -692,7 +695,7 @@ export function MainMenu({
           <div className="grid grid-cols-2 gap-2">
             <button
               onClick={() => { sound.click(); onOpenModal('missions'); }}
-              className={`arcade-btn relative h-10 [@media(max-height:500px)]:h-9 px-2 rounded-xl bg-slate-950/75 backdrop-blur-md text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg cursor-pointer transition-all ${
+              className={`arcade-btn relative h-10 [@media(max-height:500px)]:h-9 px-2 rounded-xl bg-slate-950/88 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg cursor-pointer transition-all ${
                 claimableQuests > 0
                   ? 'border border-emerald-400 shadow-[0_0_16px_rgba(52,211,153,0.55)] ring-1 ring-emerald-300/60'
                   : 'border border-white/15'
@@ -714,7 +717,7 @@ export function MainMenu({
             </button>
             <button
               onClick={() => { sound.click(); onOpenModal('leaderboard'); }}
-              className="arcade-btn h-10 [@media(max-height:500px)]:h-9 px-2 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/15 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
+              className="arcade-btn h-10 [@media(max-height:500px)]:h-9 px-2 rounded-xl bg-slate-950/88 border border-white/15 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
             >
               <Trophy className="w-3.5 h-3.5 text-amber-400" />
               <span>Leaderboard</span>
@@ -808,7 +811,7 @@ export function MainMenu({
 
           <button
             onClick={() => { sound.click(); onOpenModal('report'); }}
-            className="arcade-btn h-9 px-3 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/15 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
+            className="arcade-btn h-9 px-3 rounded-xl bg-slate-950/88 border border-white/15 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-lg cursor-pointer"
           >
             <Flag className="w-3.5 h-3.5 text-rose-400" />
             <span>Report Player</span>
@@ -819,7 +822,7 @@ export function MainMenu({
       {/* BOTTOM-RIGHT UTILITY ICONS */}
       <div className="fixed lg:absolute right-3 sm:right-5 bottom-3 z-20 flex flex-col items-end gap-2">
         {audioPanelOpen && (
-          <div className="w-64 rounded-2xl bg-slate-950/92 backdrop-blur-xl border border-sky-400/35 p-3.5 shadow-[0_14px_40px_rgba(2,6,23,0.85)] text-white space-y-3 animate-modal-spring-in">
+          <div className="w-64 rounded-2xl bg-slate-950/95 border border-sky-400/35 p-3.5 shadow-[0_14px_40px_rgba(2,6,23,0.85)] text-white space-y-3 animate-modal-spring-in">
             <div className="flex items-center justify-between">
               <span className="font-display text-xs font-extrabold uppercase tracking-wider text-sky-300 flex items-center gap-1.5">
                 <SlidersHorizontal className="w-3.5 h-3.5" />
@@ -1047,7 +1050,7 @@ export function MainMenu({
           <button
             onClick={() => { sound.click(); onOpenModal('streak'); }}
             title="Daily Login Streak"
-            className="arcade-btn w-10 h-10 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/20 text-orange-400 flex items-center justify-center shadow-lg cursor-pointer"
+            className="arcade-btn w-10 h-10 rounded-xl bg-slate-950/88 border border-white/20 text-orange-400 flex items-center justify-center shadow-lg cursor-pointer"
           >
             <Flame className="w-5 h-5" />
           </button>
@@ -1058,12 +1061,12 @@ export function MainMenu({
               setAudioPanelOpen(prev => !prev);
             }}
             title={masterMuted ? 'Audio Settings (All Muted)' : 'Audio Volume Settings'}
-            className={`arcade-btn w-10 h-10 rounded-xl border backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
+            className={`arcade-btn w-10 h-10 rounded-xl border flex items-center justify-center shadow-lg cursor-pointer ${
               audioPanelOpen
                 ? 'bg-emerald-500/90 border-emerald-300 text-slate-950'
                 : masterMuted
                 ? 'bg-rose-500/25 border-rose-400/70 text-rose-300'
-                : 'bg-slate-950/75 border-white/20 text-sky-300'
+                : 'bg-slate-950/88 border-white/20 text-sky-300'
             }`}
           >
             <SlidersHorizontal className="w-4 h-4" />
@@ -1084,7 +1087,7 @@ export function MainMenu({
               setMusicOn(next);
             }}
             title={masterMuted ? 'Audio Muted · Click to Enable Music' : musicOn ? 'Mute Music' : 'Enable Music'}
-            className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
+            className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 flex items-center justify-center shadow-lg cursor-pointer ${
               !masterMuted && musicOn ? 'bg-sky-500/90 text-white' : 'bg-slate-950/75 text-slate-300'
             }`}
           >
@@ -1106,7 +1109,7 @@ export function MainMenu({
               setSfxOn(next);
             }}
             title={masterMuted ? 'Audio Muted · Click to Enable SFX' : sfxOn ? 'Mute SFX' : 'Enable SFX'}
-            className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 backdrop-blur-md flex items-center justify-center shadow-lg cursor-pointer ${
+            className={`arcade-btn w-10 h-10 rounded-xl border border-white/20 flex items-center justify-center shadow-lg cursor-pointer ${
               !masterMuted && sfxOn ? 'bg-sky-500/90 text-white' : 'bg-slate-950/75 text-slate-300'
             }`}
           >
@@ -1118,7 +1121,7 @@ export function MainMenu({
               else requestLandscapeFullscreen().catch(() => {});
             }}
             title="Fullscreen Landscape"
-            className="arcade-btn w-10 h-10 rounded-xl bg-slate-950/75 backdrop-blur-md border border-white/20 text-white flex items-center justify-center shadow-lg cursor-pointer"
+            className="arcade-btn w-10 h-10 rounded-xl bg-slate-950/88 border border-white/20 text-white flex items-center justify-center shadow-lg cursor-pointer"
           >
             <Maximize2 className="w-5 h-5" />
           </button>

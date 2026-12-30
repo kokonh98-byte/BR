@@ -9,6 +9,7 @@ import {
   getEffectiveMysteryPacks,
   getEffectiveSkins,
   getLoadingScreenConfig,
+  getRuntimeItemOffsets,
   subscribeCatalog,
   type LoadingScreenConfig,
 } from '../data/catalog';
@@ -56,7 +57,7 @@ export function PreloaderScreen({ onComplete }: PreloaderScreenProps) {
     const tipTimer = window.setInterval(() => {
       setTipIndex(i => (i + 1) % LOADING_TIPS.length);
     }, 2400);
-    const skipTimer = window.setTimeout(() => setShowSkip(true), 5500);
+    const skipTimer = window.setTimeout(() => setShowSkip(true), 3500);
     return () => {
       clearInterval(tipTimer);
       clearTimeout(skipTimer);
@@ -79,7 +80,7 @@ export function PreloaderScreen({ onComplete }: PreloaderScreenProps) {
     };
 
     // Absolute hard failsafe so the loading screen can NEVER stall under any condition
-    const failsafeTimer = window.setTimeout(() => finishNow(), 11000);
+    const failsafeTimer = window.setTimeout(() => finishNow(), 14000);
 
     const run = async () => {
       try {
@@ -109,28 +110,32 @@ export function PreloaderScreen({ onComplete }: PreloaderScreenProps) {
         if (latestBg.url) urls.push(resolveServerUrl(latestBg.url));
         if (MYSTERY_PACK_IMAGE_URL) urls.push(resolveServerUrl(MYSTERY_PACK_IMAGE_URL));
 
-        for (const pack of getEffectiveMysteryPacks(false).slice(0, 12)) {
+        for (const pack of getEffectiveMysteryPacks(false)) {
           if (pack.imageUrl) urls.push(resolveServerUrl(pack.imageUrl));
         }
-        for (const skin of getEffectiveSkins().slice(0, 28)) {
+        for (const skin of getEffectiveSkins()) {
           if (skin.imageUrl) urls.push(resolveServerUrl(skin.imageUrl));
+          if (skin.shopImageUrl) urls.push(resolveServerUrl(skin.shopImageUrl));
         }
-        for (const bg of getEffectiveBgs().slice(0, 14)) {
+        for (const bg of getEffectiveBgs()) {
           if (bg.imageUrl) urls.push(resolveServerUrl(bg.imageUrl));
         }
         const allItems = getEffectiveItems();
         for (const cat of Object.keys(allItems) as OutfitCategory[]) {
-          for (const item of (allItems[cat] || []).slice(0, 10)) {
+          for (const item of allItems[cat] || []) {
             if (item.imageUrl) urls.push(resolveServerUrl(item.imageUrl));
           }
         }
-        for (const dog of DOGS.slice(0, 8)) {
+        for (const off of Object.values(getRuntimeItemOffsets())) {
+          if (off?.imageUrl) urls.push(resolveServerUrl(off.imageUrl));
+        }
+        for (const dog of DOGS) {
           const d = dog as { imageUrl?: string };
           if (d.imageUrl) urls.push(resolveServerUrl(d.imageUrl));
         }
 
         setStage(urls.length > 0 ? 'Preloading textures & cosmetics...' : 'Preparing game arena...');
-        const hardCap = new Promise<number>(res => window.setTimeout(() => res(0), 5000));
+        const hardCap = new Promise<number>(res => window.setTimeout(() => res(0), 9000));
         await Promise.race([
           preloadImagesBatched(
             urls,
@@ -140,7 +145,7 @@ export function PreloaderScreen({ onComplete }: PreloaderScreenProps) {
               setProgress(Math.min(90, mapped));
               if (p.percent > 55) setStage('Caching mystery packs & pets...');
             },
-            6,
+            10,
           ),
           hardCap,
         ]);

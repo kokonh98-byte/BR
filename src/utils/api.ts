@@ -24,9 +24,34 @@ export const SERVER_URL = (
 // Backwards-compatible alias used across components.
 export const SERVER_BASE = SERVER_URL;
 
+const APP_BASE_URL = (import.meta.env?.BASE_URL || '/').replace(/\/?$/, '/');
+
 export function resolveServerUrl(url: string): string {
-  if (!url || /^https?:\/\//i.test(url) || url.startsWith('data:')) return url;
-  return `${SERVER_URL}${url.startsWith('/') ? url : `/${url}`}`;
+  if (!url) return '';
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  if (/^(https?:\/\/|data:|blob:)/i.test(trimmed)) return trimmed;
+
+  // Backend-served routes (Supabase uploads via Railway, API, Socket.IO)
+  if (/^\/?(uploads|api|socket\.io)(\/|$)/i.test(trimmed)) {
+    const pathPart = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+    return `${SERVER_URL}${pathPart}`;
+  }
+
+  // Already-relative frontend asset URLs (e.g. ./assets/images/...)
+  if (trimmed.startsWith('./') || trimmed.startsWith('../')) return trimmed;
+
+  // Static bundled frontend assets (e.g. /assets/aistudio/... or /src/assets/...)
+  if (/^\/?(src\/)?assets\//i.test(trimmed)) {
+    return `${APP_BASE_URL}${trimmed.replace(/^\/+/, '')}`;
+  }
+
+  // Already prefixed with Vite BASE_URL (e.g. /BR/assets/...)
+  if (APP_BASE_URL !== '/' && trimmed.startsWith(APP_BASE_URL)) {
+    return trimmed;
+  }
+
+  return `${SERVER_URL}${trimmed.startsWith('/') ? trimmed : `/${trimmed}`}`;
 }
 
 export async function apiFetch<T>(

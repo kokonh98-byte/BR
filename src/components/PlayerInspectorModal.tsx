@@ -23,6 +23,7 @@ import {
   getAchievementBadgeMeta,
   getBgDef,
   getItemDef,
+  getMysteryPackDef,
   getSkinDef,
 } from '../data/catalog';
 import {
@@ -36,7 +37,7 @@ import {
   type TradeItemRef,
   type UserProfile,
 } from '../types/game';
-import { apiFetch } from '../utils/api';
+import { apiFetch, resolveServerUrl } from '../utils/api';
 import { getRarityMeta } from '../utils/rarity';
 import { sound } from '../utils/sound';
 import { CharacterPreview, ItemThumb, SkinThumb } from './CharacterPreview';
@@ -68,10 +69,14 @@ function InspectedItemTile({ item, qty }: { item: TradeItemRef; qty: number }) {
   const rarityMeta = getRarityMeta(getInspectedRarity(item));
   let thumb: React.ReactNode = null;
   if (item.kind === 'pack') {
+    const pack = getMysteryPackDef(item.id);
     thumb = (
       <img
-        src={MYSTERY_PACK_IMAGE_URL}
-        alt={item.name || 'Mystery Pack'}
+        src={resolveServerUrl(pack.imageUrl || MYSTERY_PACK_IMAGE_URL)}
+        alt={item.name || pack.name || 'Mystery Pack'}
+        crossOrigin="anonymous"
+        decoding="async"
+        referrerPolicy="no-referrer"
         className="w-8 h-8 rounded-md object-cover border border-amber-400/80 shrink-0"
       />
     );
@@ -81,8 +86,10 @@ function InspectedItemTile({ item, qty }: { item: TradeItemRef; qty: number }) {
     const bg = getBgDef(item.id);
     thumb = bg?.imageUrl ? (
       <img
-        src={bg.imageUrl}
+        src={resolveServerUrl(bg.imageUrl)}
         alt={item.name}
+        crossOrigin="anonymous"
+        decoding="async"
         referrerPolicy="no-referrer"
         className="w-8 h-8 rounded-md object-cover border border-slate-900 shrink-0"
       />

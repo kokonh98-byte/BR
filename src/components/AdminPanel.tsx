@@ -1913,8 +1913,11 @@ export function AdminPanel({
       const pDef = getMysteryPackDef(id);
       return (
         <img
-          src={pDef.imageUrl || MYSTERY_PACK_IMAGE_URL}
+          src={resolveServerUrl(pDef.imageUrl || MYSTERY_PACK_IMAGE_URL)}
           alt={pDef.name || 'Mystery Pack'}
+          crossOrigin="anonymous"
+          decoding="async"
+          referrerPolicy="no-referrer"
           style={{ width: size, height: size, borderColor: pDef.color || '#f59e0b' }}
           className="rounded-lg object-cover border shrink-0"
         />
@@ -4200,8 +4203,11 @@ export function AdminPanel({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
                   <img
-                    src={MYSTERY_PACK_IMAGE_URL}
+                    src={resolveServerUrl(MYSTERY_PACK_IMAGE_URL)}
                     alt="Mystery Packs"
+                    crossOrigin="anonymous"
+                    decoding="async"
+                    referrerPolicy="no-referrer"
                     className="w-10 h-10 rounded-xl border border-amber-300 object-cover shrink-0"
                   />
                   <div>
@@ -4272,8 +4278,11 @@ export function AdminPanel({
                           >
                             <div className="flex items-center gap-2.5 min-w-0">
                               <img
-                                src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+                                src={resolveServerUrl(pack.imageUrl || MYSTERY_PACK_IMAGE_URL)}
                                 alt={pack.name}
+                                crossOrigin="anonymous"
+                                decoding="async"
+                                referrerPolicy="no-referrer"
                                 className="w-11 h-11 rounded-lg object-cover border border-white/25 shrink-0"
                               />
                               <div className="min-w-0">
@@ -4439,8 +4448,11 @@ export function AdminPanel({
                   {/* Artwork & Bonus Roll Config */}
                   <div className="flex flex-wrap items-center gap-2 bg-slate-900/75 border border-slate-800 rounded-xl p-2.5">
                     <img
-                      src={packDraft.imageUrl || MYSTERY_PACK_IMAGE_URL}
+                      src={resolveServerUrl(packDraft.imageUrl || MYSTERY_PACK_IMAGE_URL)}
                       alt="Pack Artwork"
+                      crossOrigin="anonymous"
+                      decoding="async"
+                      referrerPolicy="no-referrer"
                       className="w-10 h-10 rounded-lg border border-amber-300 object-cover shrink-0"
                     />
                     <input

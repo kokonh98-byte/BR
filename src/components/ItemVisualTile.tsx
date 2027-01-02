@@ -67,13 +67,13 @@ export function ItemVisualTile({
 
   
   const renderArtwork = () => {
-        if (item.kind === 'pack') {
-      const rawSrc = pack.imageUrl || MYSTERY_PACK_IMAGE_URL;
-const src = rawSrc ? resolveServerUrl(rawSrc) : undefined;
+    if (item.kind === 'pack') {
+      const pack = getMysteryPackDef(item.id);
+      const src = resolveServerUrl(pack.imageUrl || MYSTERY_PACK_IMAGE_URL);
 
       return (
         <img
-          src={rawPackUrl ? resolveServerUrl(rawPackUrl) : undefined}
+          src={src || undefined}
           alt={item.name || pack.name || 'Mystery Pack'}
           crossOrigin="anonymous"
           decoding="async"

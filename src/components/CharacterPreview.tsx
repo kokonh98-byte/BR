@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { getItemDef, getItemOffset, getSkinDef, subscribeCatalog } from '../data/catalog';
 import type { CustomSkinColors, EquippedOutfit, OutfitCategory } from '../types/game';
 import { resolveServerUrl } from '../utils/api';
+import { subscribeAssetLoaded } from '../utils/assetCache';
 import { drawItemGlyph, drawRunnerCharacter, type OverrideItemPreview } from '../utils/drawCharacter';
 
 interface CharacterPreviewProps {
@@ -41,7 +42,12 @@ export function CharacterPreview({
   const [catTick, setCatTick] = useState(0);
 
   useEffect(() => {
-    return subscribeCatalog(() => setCatTick(v => v + 1));
+    const unsubCat = subscribeCatalog(() => setCatTick(v => v + 1));
+    const unsubAsset = subscribeAssetLoaded(() => setCatTick(v => v + 1));
+    return () => {
+      unsubCat();
+      unsubAsset();
+    };
   }, []);
 
   useEffect(() => {
@@ -116,7 +122,12 @@ export function ItemThumb({ category, itemId, size = 38 }: ItemThumbProps) {
   const [catTick, setCatTick] = useState(0);
 
   useEffect(() => {
-    return subscribeCatalog(() => setCatTick(v => v + 1));
+    const unsubCat = subscribeCatalog(() => setCatTick(v => v + 1));
+    const unsubAsset = subscribeAssetLoaded(() => setCatTick(v => v + 1));
+    return () => {
+      unsubCat();
+      unsubAsset();
+    };
   }, []);
 
   const def = getItemDef(category, itemId);

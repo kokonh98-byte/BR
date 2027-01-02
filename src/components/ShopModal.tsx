@@ -23,7 +23,7 @@ import type {
   StripePublicConfig,
   UserProfile,
 } from '../types/game';
-import { apiFetch } from '../utils/api';
+import { apiFetch, resolveServerUrl } from '../utils/api';
 import { getRarityMeta } from '../utils/rarity';
 import { sound } from '../utils/sound';
 import { ItemThumb, SkinThumb } from './CharacterPreview';
@@ -470,8 +470,11 @@ export function ShopModal({ user, token, onUserUpdate, onClose }: ShopModalProps
                                   className="relative w-12 h-12 rounded-xl bg-slate-900 border-2 flex items-center justify-center shrink-0 overflow-hidden"
                                 >
                                   <img
-                                    src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+                                    src={resolveServerUrl(pack.imageUrl || MYSTERY_PACK_IMAGE_URL)}
                                     alt={pack.name}
+                                    crossOrigin="anonymous"
+                                    decoding="async"
+                                    referrerPolicy="no-referrer"
                                     className="w-full h-full object-cover"
                                   />
                                   {count > 0 && (

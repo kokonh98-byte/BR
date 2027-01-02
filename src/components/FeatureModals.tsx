@@ -11,7 +11,7 @@ import {
   subscribeCatalog,
 } from '../data/catalog';
 import type { AchievementBadgeTier, TradeItemRef, UserProfile } from '../types/game';
-import { apiFetch } from '../utils/api';
+import { apiFetch, resolveServerUrl } from '../utils/api';
 import { sound } from '../utils/sound';
 import { DailyCheckInModal } from './DailyCheckInModal';
 import { ItemVisualTile } from './ItemVisualTile';
@@ -205,8 +205,11 @@ export function FeatureModals({
                               className="relative w-14 h-14 rounded-xl border-2 overflow-hidden bg-slate-900 shrink-0"
                             >
                               <img
-                                src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+                                src={resolveServerUrl(pack.imageUrl || MYSTERY_PACK_IMAGE_URL)}
                                 alt={pack.name}
+                                crossOrigin="anonymous"
+                                decoding="async"
+                                referrerPolicy="no-referrer"
                                 className="w-full h-full object-cover"
                               />
                               <span className="absolute bottom-0 right-0 px-1 bg-black/85 text-amber-300 font-num text-[10px] font-extrabold rounded-tl">
@@ -237,8 +240,11 @@ export function FeatureModals({
                 ) : (
                   <div className="rounded-2xl bg-slate-950/75 border border-slate-700 p-5 text-center space-y-2">
                     <img
-                      src={MYSTERY_PACK_IMAGE_URL}
+                      src={resolveServerUrl(MYSTERY_PACK_IMAGE_URL)}
                       alt="Mystery Pack"
+                      crossOrigin="anonymous"
+                      decoding="async"
+                      referrerPolicy="no-referrer"
                       className="w-16 h-16 mx-auto rounded-xl border border-amber-400/60 object-cover opacity-75"
                     />
                     <div className="font-display text-base font-bold text-slate-300">No Mystery Packs in Inventory</div>

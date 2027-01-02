@@ -23,10 +23,6 @@ const BASE_URL = (import.meta.env?.BASE_URL || '/').replace(/\/?$/, '/');
 function resolveAssetUrl(path: string): string {
   if (!path) return '';
   if (/^(https?:\/\/|data:|blob:)/i.test(path)) return path;
-  if (path.startsWith('/src/')) {
-    const clean = path.replace(/^\/src\//, '');
-    return `${BASE_URL}${clean}`;
-  }
   return `${BASE_URL}${path.replace(/^\/+/, '')}`;
 }
 

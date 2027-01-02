@@ -7,7 +7,7 @@ import {
   MYSTERY_PACK_IMAGE_URL,
   subscribeCatalog,
 } from '../data/catalog';
-import { apiFetch } from '../utils/api';
+import { apiFetch, resolveServerUrl } from '../utils/api';
 import { sound } from '../utils/sound';
 import { SkinThumb } from './CharacterPreview';
 import { useSpringClose } from '../hooks/useSpringClose';
@@ -275,8 +275,11 @@ export const DailyLuckySpinModal: React.FC<Props> = ({ user, token, onClose, onU
               return (
                 <div className="flex items-center justify-center gap-2.5 bg-slate-900/80 rounded-xl p-2 border border-amber-400/50">
                   <img
-                    src={pDef.imageUrl || MYSTERY_PACK_IMAGE_URL}
+                    src={resolveServerUrl(pDef.imageUrl || MYSTERY_PACK_IMAGE_URL)}
                     alt={rewardDetail.packName || pDef.name}
+                    crossOrigin="anonymous"
+                    decoding="async"
+                    referrerPolicy="no-referrer"
                     className="w-11 h-11 rounded-xl border border-amber-300 object-cover shrink-0"
                   />
                   <div className="text-left">

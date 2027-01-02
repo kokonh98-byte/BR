@@ -73,7 +73,7 @@ export function InventoryScreen({
     let tick = 0;
     const loop = () => {
       tick += 0.4;
-      const dpr = window.devicePixelRatio || 1;
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
       const w = window.innerWidth;
       const h = window.innerHeight;
       if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
@@ -260,6 +260,8 @@ export function InventoryScreen({
                   src={resolveServerUrl(MYSTERY_PACK_IMAGE_URL)}
                   alt="Mystery Pack"
                   crossOrigin="anonymous"
+                  decoding="async"
+                  referrerPolicy="no-referrer"
                   className="w-5 h-5 rounded-md object-cover border border-slate-900"
                 />
                 <span>Packs ({user.packs})</span>
@@ -349,8 +351,10 @@ export function InventoryScreen({
                   >
                     {bg.imageUrl && (
                       <img
-                        src={bg.imageUrl}
+                        src={resolveServerUrl(bg.imageUrl)}
                         alt={bg.name}
+                        crossOrigin="anonymous"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="absolute inset-0 w-full h-full object-cover pointer-events-none"
                       />
@@ -543,6 +547,8 @@ export function InventoryScreen({
                           <img
                             src={resolveServerUrl(pack.imageUrl || MYSTERY_PACK_IMAGE_URL)}
                             alt={pack.name}
+                            crossOrigin="anonymous"
+                            decoding="async"
                             referrerPolicy="no-referrer"
                             className="w-6 h-6 rounded object-cover"
                           />

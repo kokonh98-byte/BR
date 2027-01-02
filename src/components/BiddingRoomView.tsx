@@ -3,7 +3,7 @@ import { Flame, Gavel, History, LogOut, Send, Sparkles, Timer, Users } from 'luc
 import type { Socket } from 'socket.io-client';
 import { DOGS, MYSTERY_PACK_IMAGE_URL, getBgDef, getMysteryPackDef } from '../data/catalog';
 import type { BiddingRoomState, OutfitCategory, TradeItemRef, UserProfile } from '../types/game';
-import { apiFetch } from '../utils/api';
+import { apiFetch, resolveServerUrl } from '../utils/api';
 import { drawScenery } from '../utils/drawScenery';
 import { getRarityMeta } from '../utils/rarity';
 import { sound } from '../utils/sound';
@@ -45,8 +45,10 @@ function AuctionShowcaseVisual({ item }: { item: TradeItemRef }) {
     const pack = getMysteryPackDef(item.id);
     return (
       <img
-        src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+        src={resolveServerUrl(pack.imageUrl || MYSTERY_PACK_IMAGE_URL)}
         alt={item.name}
+        crossOrigin="anonymous"
+        decoding="async"
         referrerPolicy="no-referrer"
         className="w-28 h-28 rounded-2xl object-cover border-[3px] border-amber-300 shadow-2xl"
       />
@@ -57,8 +59,10 @@ function AuctionShowcaseVisual({ item }: { item: TradeItemRef }) {
     if (bg?.imageUrl) {
       return (
         <img
-          src={bg.imageUrl}
+          src={resolveServerUrl(bg.imageUrl)}
           alt={item.name}
+          crossOrigin="anonymous"
+          decoding="async"
           referrerPolicy="no-referrer"
           className="w-36 h-24 rounded-2xl object-cover border-[3px] border-sky-300 shadow-2xl"
         />

@@ -160,6 +160,8 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: '15mb' }));
 app.use('/uploads', (_req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.removeHeader('Access-Control-Allow-Credentials');
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   next();
 }, express.static(UPLOADS_DIR));
@@ -172,6 +174,8 @@ app.get('/uploads/:filename', async (req, res) => {
     }
     res.setHeader('Content-Type', file.contentType);
     res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.removeHeader('Access-Control-Allow-Credentials');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.send(file.buffer);
   } catch {

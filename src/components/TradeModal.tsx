@@ -18,6 +18,7 @@ import type {
   TradeItemRef,
   UserProfile,
 } from '../types/game';
+import { resolveServerUrl } from '../utils/api';
 import { getRarityMeta } from '../utils/rarity';
 import { sound } from '../utils/sound';
 import { ItemThumb, SkinThumb } from './CharacterPreview';
@@ -59,8 +60,11 @@ function TradeItemBadge({ item }: { item: TradeItemRef }) {
     const pack = getMysteryPackDef(item.id);
     return (
       <img
-        src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+        src={resolveServerUrl(pack.imageUrl || MYSTERY_PACK_IMAGE_URL)}
         alt={item.name || pack.name || 'Mystery Pack'}
+        crossOrigin="anonymous"
+        decoding="async"
+        referrerPolicy="no-referrer"
         className="w-8 h-8 rounded-lg border border-amber-400/80 object-cover shrink-0"
       />
     );
@@ -73,8 +77,10 @@ function TradeItemBadge({ item }: { item: TradeItemRef }) {
     if (bg?.imageUrl) {
       return (
         <img
-          src={bg.imageUrl}
+          src={resolveServerUrl(bg.imageUrl)}
           alt={bg.name}
+          crossOrigin="anonymous"
+          decoding="async"
           referrerPolicy="no-referrer"
           className="w-8 h-8 rounded-lg border border-slate-900 object-cover"
         />

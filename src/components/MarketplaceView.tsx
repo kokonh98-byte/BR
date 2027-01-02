@@ -134,8 +134,11 @@ function ItemBadgeIcon({ item, size = 34 }: { item: TradeItemRef; size?: number 
     const pack = getMysteryPackDef(item.id);
     return (
       <img
-        src={pack.imageUrl || MYSTERY_PACK_IMAGE_URL}
+        src={resolveServerUrl(pack.imageUrl || MYSTERY_PACK_IMAGE_URL)}
         alt={item.name || pack.name || 'Mystery Pack'}
+        crossOrigin="anonymous"
+        decoding="async"
+        referrerPolicy="no-referrer"
         style={{ width: size, height: size }}
         className="rounded-lg object-cover border border-amber-400/80 shrink-0"
       />
@@ -147,8 +150,10 @@ function ItemBadgeIcon({ item, size = 34 }: { item: TradeItemRef; size?: number 
     if (bg?.imageUrl) {
       return (
         <img
-          src={bg.imageUrl}
+          src={resolveServerUrl(bg.imageUrl)}
           alt={bg.name}
+          crossOrigin="anonymous"
+          decoding="async"
           referrerPolicy="no-referrer"
           style={{ width: size, height: size }}
           className="rounded-lg object-cover border border-slate-900 shrink-0"
